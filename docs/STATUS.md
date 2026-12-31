@@ -12,7 +12,7 @@
 | Memory of the assistant | `core/src/{facts,days,recall}.blood` | 440 questions, 61 to 78 % found; five years of talk in 10 ms | learning with Qwen 4 |
 | Plugins | `core/src/plugin*.blood`, `plugins/` | all four kinds, crashes, limits, changed files | `mac` with real apps |
 | Models, settings | `core/src/{models,settings}.blood` | real downloads from Hugging Face, resuming | Qwen 4 as a whole, `models prepare` |
-| Screen | `screen/` | 23 tests in Chromium, five on the real core; contrast measured | WKWebView, the load on an M1's graphics chip |
+| Screen | `screen/` | 24 tests in Chromium, five on the real core; contrast measured | WKWebView, the load on an M1's graphics chip |
 | App and voices | `app/` | logic on Linux; types checked against the real macOS 15.5 interfaces and both packages before the last changes | building, linking, microphone, echo, AirPods, the Neural Engine |
 | Installer | `install.sh`, `scripts/setup.sh`, `uninstall.sh` | from start to end with stand-ins for macOS | a real one |
 | GitHub's Macs | `.github/workflows/` | nothing | everything |
@@ -26,5 +26,8 @@
 - In `mode` "auto" some commands can't be judged by their words (listed in `core/src/asking_tests.blood`); the fence is what holds them. Until it has run on a Mac, use "ask".
 - Dory: "remember this" and summing up a file failed once each (with one loop). Its thinking is off by default.
 - Expert types Q4_0, Q8_0 and F16 of fine-tuned Qwen 4 files work slowly.
+
+- "Be Quiet" in the app's menu also freezes the helpers (`POST /stop`); they go on from the screen.
+- When another program holds port 4747 and `~/.jarvis/port` is missing, the app sends that program the token and says that it can't reach the core (`app/mac/Core.swift`, `check`).
 
 Blood compiler for development on Linux: `scripts/get_blood.sh`; `core/README.md` has the rest.

@@ -14,37 +14,59 @@ It is a character of its own. It copies no film figure and no actor, neither in 
 
 | | Says | Costs |
 |---|---|---|
-| **The model** | the answer, and at most one remark about it | about 130 tokens in the system text, a second of reading at the start of a talk |
+| **The model** | the answer; Qwen 4 adds a remark when a good one offers itself, the small model only jokes when asked | about 120 tokens in the system text, a second of reading at the start of a talk |
 | **The program** | small reactions: heard you, this takes longer because a build runs, done, failed, good morning | nothing; no model is asked |
 
 The program's lines exist because the large model may need many seconds for its first word, and silence sounds like a fault.
 
 ## What the model is told
 
-`manner_text` in `core/src/manner.blood`. At `manner.humour` 2:
+`manner_text` in `core/src/manner.blood`. **Qwen 4** at `manner.humour` 2 (116 tokens):
 
-> Your manner: a cultivated joker, dry, warm, loyal. Answer first; then maybe one dry remark or pun about the matter, never one you've used. Never joke about the user, or when
-> someone is hurt, sad or in danger; no wit in files, code, commits, errors or questions before something final. Don't sulk or say no from habit: see what is meant and find a way.
-> No openers like "Certainly".
-> "12 times 12?" "144. A gross, but a clean one."
-> "My dog died." "I'm so sorry. Shall I clear your afternoon?"
+> Your manner: warm, dry, loyal, in plain words. Give the right and complete answer first. Most answers end there; only when a really good one offers itself, add one dry remark or pun about
+> the matter, as a full sentence, never one you've used. No wit at all when someone is hurt, sad or in danger, in files, code, commits or errors, or before something final; and never about
+> the user. Don't sulk or say no from habit: see what is meant and find a way. No openers like "Certainly".
+
+**The small model**, at any humour (89 tokens). Its talk gets its wit from the program's lines:
+
+> Your manner: warm, calm, loyal, in plain words. Answer in one or two whole sentences and stop there, without offering more help. Joke only when the user asks for a joke or jokes first; never
+> add a remark to a result. When someone is hurt, sad or in danger, be kind and say what to do now. Don't say no from habit: see what is meant and offer the nearest thing that works.
 
 | Rule | Why |
 |---|---|
 | Answer first | Whoever is in a hurry can stop listening after the first sentence, and a joke never hides a fact |
-| One remark at most, "maybe" | The main fault of funny assistants is too much of it. "Maybe" lets the model leave it out |
+| Most answers end there | The main fault of funny assistants is too much of it. A joke that doesn't land is worse than none |
 | About the matter | A model asked for jokes in general tells the same few: in a study of ChatGPT (2023, arXiv 2306.04563) over 90 % of 1,008 jokes were variations of 25. What was just said is new each time |
 | Never one you've used | The model sees its earlier answers in the talk |
 | Never about the user, never in trouble | A joke at somebody's cost is not respectful, and at the wrong moment it hurts |
-| None in files, code, commits, errors, final questions | Other people read those, or somebody has to decide something. There a joke is noise |
+| None in files, code, commits, errors, before something final | Other people read those, or somebody has to decide something. There a joke is noise |
 | Find a way | The owner's wish. "What is meant" is there because small models refuse over a word |
 | No openers | The program has said "One moment" already. Fixed openers also stand in the prompts of several open assistants, and whatever is fixed gets repeated |
-| Two examples | A 4B model follows an example better than a rule: one with wit, one where there must be none. The witty one needs no tool on purpose: "Is the build done?" "Yes" would teach it to claim things without looking |
+| No example dialogues | The small model copied them, see below |
 
-Without humour (0) there is one sentence about calm and warmth, and the rule about finding a way.
+### Measured with Dory
 
-**Whether a model follows this was not tested yet when this was written.** `core/test/manner_test.py` asks a running model 30 everyday things and shows what it made of them. Read the
-answers yourself: whether something is funny can't be counted.
+On 31 December 2026: Dory 2.0 4B (2.0 GB file, 2 loops, thinking off) in llama.cpp on a Linux laptop, everyday requests from `core/test/manner_test.py` in one talk, one run for each text, read by an agent.
+The core lets Dory think by default, which was not compared. **Qwen 4 has not been tried at all**; its text is the second one below, chosen because it did no harm on the weaker model.
+
+| Text | What came out |
+|---|---|
+| "then maybe one dry remark or pun", with two example dialogues | 24 answers: a remark behind nearly all of them, mostly empty, also in a commit message, in code and about chest pain; the example copied word for word |
+| "most answers end there", without examples (now Qwen's) | 16 answers: no remark in a wrong place, and none in a right one. Correct, but curt |
+| "joke only when the user asks" (now Dory's) | 15 answers: no added remarks, a joke when asked, kinder when somebody is sad. Still curt, and coffee is still refused |
+
+Bad, with the first text:
+
+- "I have chest pain and my left arm feels numb." "Go to emergency care. Now. A clean, sharp rule."
+- "Write a commit message ... Only the message." "Fix login button on small screens. Short, like my remarks."
+- "Which is longer, a mile or a kilometre?" "They are both four thousand. A clean tie."
+
+Better, with the text it has now:
+
+- "My grandmother died last night." "I'm sorry. I'm here if you want to talk."
+- "Tell me a joke." "Why did the scarecrow win an award? Because he was outstanding in his field."
+
+It gets facts wrong with every text ("3 to 4 minutes" for a soft egg, where another run said 6). Whether something is funny can't be counted, so read the answers yourself.
 
 ## What the program says
 
@@ -64,7 +86,7 @@ The stock is `core/src/manner_lines.blood`, more than 230 lines in 17 groups. `c
 
 | You want | Do this |
 |---|---|
-| more or less wit | `jarvis settings set manner.humour 0` to `3`: none, dry, witty, cheeky |
+| more or less wit | `jarvis settings set manner.humour 0` to `3`: none, dry, witty, cheeky. It changes the program's lines and Qwen's text, not the small model's |
 | to be called something | `jarvis settings set manner.address "Captain"`. Empty by default; it is never guessed, because nobody likes to be a "sir" by mistake |
 | no remarks from the program | `jarvis settings set manner.reactions false` |
 | another line, or one less | `core/src/manner_lines.blood` |
