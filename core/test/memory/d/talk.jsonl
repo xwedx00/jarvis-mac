@@ -1,0 +1,682 @@
+{"at":"2026-01-02 08:41","who":"you","text":"morning. what's the weather doing"}
+{"at":"2026-01-02 08:41","who":"jarvis","text":"Cold and dry, three degrees, sun until about two."}
+{"at":"2026-01-02 08:44","who":"you","text":"so, first proper day as a freelancer. feels weird."}
+{"at":"2026-01-02 08:45","who":"jarvis","text":"Congratulations. Anything you want set up?"}
+{"at":"2026-01-02 08:46","who":"you","text":"yeah. my day rate is three hundred and fifty, 350, put that somewhere"}
+{"at":"2026-01-02 08:46","who":"jarvis","text":"Noted, 350 a day."}
+{"at":"2026-01-02 13:10","who":"you","text":"did Biscuit just knock the mug off"}
+{"at":"2026-01-02 13:10","who":"jarvis","text":"I heard something break, so probably."}
+{"at":"2026-01-02 17:17","who":"you","text":"is it bin night"}
+{"at":"2026-01-02 17:17","who":"jarvis","text":"Recycling, yes."}
+{"at":"2026-01-03 10:02","who":"you","text":"Dex is coming round at eleven to do shop stuff"}
+{"at":"2026-01-03 10:03","who":"jarvis","text":"Should I open the stock sheet?"}
+{"at":"2026-01-03 10:03","who":"you","text":"yes the Meeple and Moor one, not the old one"}
+{"at":"2026-01-03 10:04","who":"did","text":"opened ~/shop/stock.csv"}
+{"at":"2026-01-03 11:30","who":"you","text":"Cascadia we're selling at thirty two quid, leave it"}
+{"at":"2026-01-03 11:31","who":"jarvis","text":"Cascadia stays at £32."}
+{"at":"2026-01-03 11:52","who":"you","text":"and shipping is three ninety five flat"}
+{"at":"2026-01-03 11:53","who":"jarvis","text":"£3.95 flat rate, got it."}
+{"at":"2026-01-04 10:17","who":"you","text":"put some music on, something quiet"}
+{"at":"2026-01-04 10:17","who":"jarvis","text":"Playing something quiet."}
+{"at":"2026-01-04 10:41","who":"you","text":"not that. anything but that"}
+{"at":"2026-01-05 08:17","who":"you","text":"what's eight times three fifty"}
+{"at":"2026-01-05 08:17","who":"jarvis","text":"Two thousand eight hundred."}
+{"at":"2026-01-06 09:15","who":"you","text":"add oat milk and cat litter"}
+{"at":"2026-01-06 09:15","who":"jarvis","text":"Added both."}
+{"at":"2026-01-06 09:20","who":"you","text":"new client call today, Fernway Cycles, the guy's called Sam. Sam Whitlock"}
+{"at":"2026-01-06 09:21","who":"jarvis","text":"Sam Whitlock at Fernway Cycles. Not Sam from the band?"}
+{"at":"2026-01-06 09:21","who":"you","text":"no no, different Sam. band Sam is Sam Okafor, guitar"}
+{"at":"2026-01-06 17:40","who":"you","text":"that went well actually. he wants a booking page for bike servicing"}
+{"at":"2026-01-06 17:41","who":"jarvis","text":"Nice. Shall I start a folder?"}
+{"at":"2026-01-06 17:41","who":"you","text":"go on"}
+{"at":"2026-01-06 17:42","who":"did","text":"created ~/clients/fernway and ran git init"}
+{"at":"2026-01-07 13:17","who":"you","text":"where did I save the logo file"}
+{"at":"2026-01-07 13:18","who":"did","text":"found ~/shop/assets/logo-v3.svg"}
+{"at":"2026-01-07 13:18","who":"jarvis","text":"It's in shop assets, version three."}
+{"at":"2026-01-08 19:05","who":"you","text":"rehearsal tonight, where did I put my strap"}
+{"at":"2026-01-08 19:05","who":"jarvis","text":"I don't know. You last mentioned it near the hallway hooks."}
+{"at":"2026-01-08 19:10","who":"you","text":"Herons are still in the cellar on Brook Street, god it's damp down there"}
+{"at":"2026-01-08 19:11","who":"jarvis","text":"Take the dehumidifier?"}
+{"at":"2026-01-08 19:11","who":"you","text":"ha. no"}
+{"at":"2026-01-09 09:17","who":"you","text":"Sam's sent a voice note, band Sam, about a new riff"}
+{"at":"2026-01-09 09:17","who":"jarvis","text":"Want it played?"}
+{"at":"2026-01-09 09:18","who":"you","text":"after coffee"}
+{"at":"2026-01-10 11:00","who":"you","text":"Imogen's got the midwife on the 14th, remind me, I'm going too"}
+{"at":"2026-01-10 11:01","who":"jarvis","text":"Reminder set for 14 January."}
+{"at":"2026-01-10 11:05","who":"you","text":"the due date they gave us is the eighteenth of September"}
+{"at":"2026-01-10 11:05","who":"jarvis","text":"18 September. That's lovely."}
+{"at":"2026-01-10 11:06","who":"you","text":"don't tell anyone, we're not saying till twelve weeks"}
+{"at":"2026-01-11 12:33","who":"you","text":"how many minutes to the station"}
+{"at":"2026-01-11 12:33","who":"jarvis","text":"Twelve on foot."}
+{"at":"2026-01-12 12:17","who":"you","text":"add eggs, bread, that nice butter"}
+{"at":"2026-01-12 12:17","who":"jarvis","text":"Added."}
+{"at":"2026-01-13 07:47","who":"you","text":"morning"}
+{"at":"2026-01-13 07:47","who":"jarvis","text":"Morning."}
+{"at":"2026-01-13 18:17","who":"you","text":"how long for soft boiled again"}
+{"at":"2026-01-13 18:17","who":"jarvis","text":"Six minutes."}
+{"at":"2026-01-14 08:30","who":"you","text":"what time is the midwife again"}
+{"at":"2026-01-14 08:30","who":"jarvis","text":"I don't have a time, just today."}
+{"at":"2026-01-14 08:31","who":"you","text":"two twenty I think. ask Imogen. she's called Shona by the way, the midwife"}
+{"at":"2026-01-14 16:10","who":"you","text":"heard the heartbeat. honestly nearly cried"}
+{"at":"2026-01-14 16:11","who":"jarvis","text":"That sounds wonderful."}
+{"at":"2026-01-15 10:17","who":"you","text":"my sister Jo's texting about Christmas presents, in January"}
+{"at":"2026-01-15 10:17","who":"jarvis","text":"Early bird."}
+{"at":"2026-01-16 09:17","who":"you","text":"open the fernway readme"}
+{"at":"2026-01-16 09:18","who":"did","text":"opened ~/clients/fernway/README.md"}
+{"at":"2026-01-17 12:20","who":"you","text":"where's good for paint swatches, Brightmans or Hollis Hardware"}
+{"at":"2026-01-17 12:20","who":"jarvis","text":"Hollis is closer. Brightmans has more colours."}
+{"at":"2026-01-17 12:21","who":"you","text":"Brightmans then"}
+{"at":"2026-01-18 15:17","who":"you","text":"is Brightmans open Sundays"}
+{"at":"2026-01-18 15:17","who":"jarvis","text":"Ten till four."}
+{"at":"2026-01-19 21:02","who":"you","text":"wifi password for the flat is otterlamp42, all lowercase, in case Dex asks"}
+{"at":"2026-01-19 21:02","who":"jarvis","text":"Saved. otterlamp42."}
+{"at":"2026-01-19 21:03","who":"you","text":"the shop wifi one at Dex's is different, that's meeplehouse7"}
+{"at":"2026-01-19 21:04","who":"jarvis","text":"Kept separately."}
+{"at":"2026-01-20 11:17","who":"you","text":"Dex wants to stock more two player games. maybe"}
+{"at":"2026-01-20 11:17","who":"jarvis","text":"Shall I note it?"}
+{"at":"2026-01-20 11:18","who":"you","text":"no, he'll forget by Friday"}
+{"at":"2026-01-22 09:00","who":"you","text":"run the tests on fernway"}
+{"at":"2026-01-22 09:02","who":"did","text":"ran npm test in ~/clients/fernway, all 14 passed"}
+{"at":"2026-01-22 09:03","who":"jarvis","text":"All fourteen pass."}
+{"at":"2026-01-22 15:45","who":"you","text":"Lumen Yoga signed. Greta's the contact, monthly retainer, site and newsletter"}
+{"at":"2026-01-22 15:46","who":"jarvis","text":"Two clients now. Well done."}
+{"at":"2026-01-23 08:17","who":"you","text":"ugh Mondays. wait it's Friday"}
+{"at":"2026-01-23 08:17","who":"jarvis","text":"It is Friday."}
+{"at":"2026-01-24 14:00","who":"you","text":"I've got the builder coming, Marek, about the kitchen wall"}
+{"at":"2026-01-24 14:01","who":"jarvis","text":"Marek Zielinski? The number you saved last week?"}
+{"at":"2026-01-24 14:01","who":"you","text":"yeah him. he's doing the flat for us, kitchen and bathroom"}
+{"at":"2026-01-24 15:30","who":"you","text":"he says the wall isn't load bearing, thank god"}
+{"at":"2026-01-25 17:33","who":"you","text":"Dex says the meeple stickers arrived bent"}
+{"at":"2026-01-25 17:33","who":"jarvis","text":"Want to email the printer?"}
+{"at":"2026-01-26 14:17","who":"you","text":"what's the exchange rate for euros, just curious"}
+{"at":"2026-01-26 14:17","who":"jarvis","text":"I'd need to check online, shall I?"}
+{"at":"2026-01-26 14:18","who":"you","text":"nah"}
+{"at":"2026-01-27 07:55","who":"you","text":"is it going to snow"}
+{"at":"2026-01-27 07:55","who":"jarvis","text":"A light dusting possible after midnight, nothing that will stick."}
+{"at":"2026-01-27 08:10","who":"you","text":"call Gran later. her number's still the plus three eight six, 41 552 093 right?"}
+{"at":"2026-01-27 08:10","who":"jarvis","text":"Yes, Gran Ilse, +386 41 552 093."}
+{"at":"2026-01-27 19:30","who":"you","text":"she's got a cough again. says Ljubljana's freezing"}
+{"at":"2026-01-27 19:31","who":"jarvis","text":"I hope she's looking after it."}
+{"at":"2026-01-28 22:47","who":"you","text":"night then"}
+{"at":"2026-01-28 22:47","who":"jarvis","text":"Sleep well."}
+{"at":"2026-01-29 21:17","who":"you","text":"set an alarm for seven"}
+{"at":"2026-01-29 21:17","who":"jarvis","text":"Alarm at seven."}
+{"at":"2026-01-30 17:00","who":"did","text":"sent invoice INV-001 to Fernway Cycles for 1400"}
+{"at":"2026-01-30 17:01","who":"jarvis","text":"First invoice sent: four days, £1,400."}
+{"at":"2026-01-30 17:01","who":"you","text":"first invoice! pizza tonight"}
+{"at":"2026-02-01 11:17","who":"you","text":"Mum's coming for lunch, hide the washing"}
+{"at":"2026-02-01 11:17","who":"jarvis","text":"I can't, but good luck."}
+{"at":"2026-02-02 10:12","who":"you","text":"Theo's still pulling pints at the Anchor, I should pop in"}
+{"at":"2026-02-02 10:12","who":"jarvis","text":"Thursday is usually their shift, you said."}
+{"at":"2026-02-02 18:20","who":"you","text":"Biscuit's sick on the rug. brilliant"}
+{"at":"2026-02-02 18:21","who":"jarvis","text":"Do you want the vet's number?"}
+{"at":"2026-02-02 18:21","who":"you","text":"not yet. Dr Amari if it carries on"}
+{"at":"2026-02-03 16:17","who":"you","text":"Biscuit's fine now, false alarm"}
+{"at":"2026-02-03 16:17","who":"jarvis","text":"Glad to hear it."}
+{"at":"2026-02-04 09:33","who":"you","text":"text from the dentist, mine not the client"}
+{"at":"2026-02-04 09:33","who":"jarvis","text":"Check-up reminder, you haven't booked."}
+{"at":"2026-02-05 12:00","who":"you","text":"what's the best board game we stock. personally I mean, mine's still Azul"}
+{"at":"2026-02-05 12:00","who":"jarvis","text":"Then Azul is the answer."}
+{"at":"2026-02-05 12:02","who":"you","text":"Dex says Root. Dex is wrong"}
+{"at":"2026-02-06 09:17","who":"you","text":"Priya wants the quote in pounds with VAT shown. we're not VAT registered, tell her that"}
+{"at":"2026-02-06 09:17","who":"jarvis","text":"I'll draft the note."}
+{"at":"2026-02-07 11:11","who":"you","text":"we need a discount code for the newsletter. HERON10, ten percent"}
+{"at":"2026-02-07 11:12","who":"did","text":"added discount code HERON10 to the shop config"}
+{"at":"2026-02-07 11:30","who":"you","text":"and keep SPRING5 for later, don't switch it on"}
+{"at":"2026-02-07 11:30","who":"jarvis","text":"SPRING5 saved but off."}
+{"at":"2026-02-08 19:17","who":"you","text":"what was that film Marta mentioned"}
+{"at":"2026-02-08 19:17","who":"jarvis","text":"I didn't catch a title."}
+{"at":"2026-02-09 09:05","who":"you","text":"Harbourside Dental want a quote. Priya's the practice manager"}
+{"at":"2026-02-09 09:06","who":"jarvis","text":"How many days are you thinking?"}
+{"at":"2026-02-09 09:06","who":"you","text":"eight ish"}
+{"at":"2026-02-09 09:07","who":"did","text":"drafted quote for Harbourside Dental, 8 days at 350"}
+{"at":"2026-02-10 12:17","who":"you","text":"how's the weather for cycling to the post office"}
+{"at":"2026-02-10 12:17","who":"jarvis","text":"Windy. I'd walk."}
+{"at":"2026-02-11 13:00","who":"you","text":"which floor did I tell the delivery people"}
+{"at":"2026-02-11 13:00","who":"jarvis","text":"You haven't told me. Which floor is the flat on?"}
+{"at":"2026-02-11 13:01","who":"you","text":"The third."}
+{"at":"2026-02-11 13:01","who":"jarvis","text":"Thanks."}
+{"at":"2026-02-11 13:02","who":"you","text":"and no lift, obviously"}
+{"at":"2026-02-12 10:17","who":"you","text":"print the packing slips"}
+{"at":"2026-02-12 10:18","who":"did","text":"printed 6 packing slips from ~/shop/orders"}
+{"at":"2026-02-13 18:33","who":"you","text":"Marta wants to cover that old song, no idea which"}
+{"at":"2026-02-13 18:33","who":"jarvis","text":"I'll leave it blank."}
+{"at":"2026-02-14 16:00","who":"you","text":"need flowers. and not lilies, they're bad for the cat"}
+{"at":"2026-02-14 16:00","who":"jarvis","text":"Petal Lane closes at six."}
+{"at":"2026-02-14 16:05","who":"you","text":"tulips then. Imogen likes tulips"}
+{"at":"2026-02-15 10:17","who":"you","text":"the tulips are drooping already"}
+{"at":"2026-02-15 10:17","who":"jarvis","text":"Try trimming the stems."}
+{"at":"2026-02-16 09:30","who":"you","text":"boiler's making that knocking noise"}
+{"at":"2026-02-16 09:30","who":"jarvis","text":"Want a service booked?"}
+{"at":"2026-02-16 09:31","who":"you","text":"later, when the kitchen's done"}
+{"at":"2026-02-17 07:47","who":"you","text":"what's it doing outside"}
+{"at":"2026-02-17 07:47","who":"jarvis","text":"Grey, seven degrees."}
+{"at":"2026-02-18 17:17","who":"you","text":"git says something about a detached head, sounds violent"}
+{"at":"2026-02-18 17:18","who":"jarvis","text":"You checked out a commit, not a branch. Switch back to main."}
+{"at":"2026-02-18 17:19","who":"did","text":"ran git switch main in ~/clients/fernway"}
+{"at":"2026-02-19 20:00","who":"you","text":"Kofi broke a cymbal. Marta laughed so much she couldn't sing"}
+{"at":"2026-02-19 20:01","who":"jarvis","text":"Sounds like a productive rehearsal."}
+{"at":"2026-02-19 20:05","who":"you","text":"what strings did I want, remind me"}
+{"at":"2026-02-19 20:05","who":"jarvis","text":"I don't have it. What gauge do you use?"}
+{"at":"2026-02-19 20:06","who":"you","text":"Forty five to one oh five."}
+{"at":"2026-02-19 20:06","who":"jarvis","text":"45 to 105, got it."}
+{"at":"2026-02-20 11:33","who":"you","text":"new plant for the desk, don't let me kill it"}
+{"at":"2026-02-20 11:33","who":"jarvis","text":"Water on Sundays."}
+{"at":"2026-02-21 13:17","who":"you","text":"Theo says hi, or I'm saying they said it"}
+{"at":"2026-02-21 13:17","who":"jarvis","text":"Hi Theo."}
+{"at":"2026-02-22 11:00","who":"you","text":"Imogen can't do walnuts, it's a proper allergy, so check that pesto"}
+{"at":"2026-02-22 11:00","who":"jarvis","text":"The label lists cashews, no walnuts."}
+{"at":"2026-02-22 11:02","who":"you","text":"good. and I'm allergic to penicillin while we're on allergies"}
+{"at":"2026-02-23 08:17","who":"you","text":"add coffee. the good one, not the Harlow's own brand"}
+{"at":"2026-02-23 08:17","who":"jarvis","text":"Added the good one."}
+{"at":"2026-02-24 08:50","who":"you","text":"is Hollis open yet"}
+{"at":"2026-02-24 08:50","who":"jarvis","text":"Opens at nine."}
+{"at":"2026-02-24 17:15","who":"you","text":"Marek started pulling the old units out yesterday, dust everywhere"}
+{"at":"2026-02-24 17:16","who":"jarvis","text":"I'll keep the air purifier on."}
+{"at":"2026-02-25 15:17","who":"you","text":"Greta wants the newsletter on Tuesdays, hmm, or was it Thursdays"}
+{"at":"2026-02-25 15:17","who":"jarvis","text":"Her email said Tuesdays."}
+{"at":"2026-02-27 09:00","who":"you","text":"signed up for a locker at Stowaway on Mill Road for the kitchen stuff. unit B14, code two nine five eight"}
+{"at":"2026-02-27 09:01","who":"jarvis","text":"B14, code 2958."}
+{"at":"2026-02-27 09:03","who":"you","text":"sixty two a month, ugh"}
+{"at":"2026-02-28 20:17","who":"you","text":"turn the lights down a bit"}
+{"at":"2026-02-28 20:17","who":"jarvis","text":"Dimmed."}
+{"at":"2026-03-01 10:33","who":"you","text":"what's Mother's Day this year"}
+{"at":"2026-03-01 10:33","who":"jarvis","text":"The fifteenth of March."}
+{"at":"2026-03-02 10:00","who":"you","text":"anything in the diary this week"}
+{"at":"2026-03-02 10:00","who":"jarvis","text":"Midwife Wednesday, rehearsal Thursday."}
+{"at":"2026-03-02 14:30","who":"you","text":"Sam wants the booking page live by Easter. client Sam"}
+{"at":"2026-03-02 14:31","who":"jarvis","text":"That's about five weeks."}
+{"at":"2026-03-03 09:17","who":"you","text":"did the parcel to Cornwall go"}
+{"at":"2026-03-03 09:17","who":"jarvis","text":"Tracking says out for delivery."}
+{"at":"2026-03-04 16:00","who":"you","text":"twelve week scan's done. everything fine. we can tell people now"}
+{"at":"2026-03-04 16:01","who":"jarvis","text":"That's great news."}
+{"at":"2026-03-04 16:10","who":"you","text":"ring Mum first, then Dex"}
+{"at":"2026-03-05 18:17","who":"you","text":"Mum's already talking about prams"}
+{"at":"2026-03-05 18:17","who":"jarvis","text":"Of course."}
+{"at":"2026-03-05 18:18","who":"you","text":"and Jo, sister Jo, sent like forty messages"}
+{"at":"2026-03-07 12:40","who":"you","text":"Gran cried on the phone. happy crying"}
+{"at":"2026-03-07 12:40","who":"jarvis","text":"I'm glad you told her."}
+{"at":"2026-03-07 12:45","who":"you","text":"she wants to send a blanket. she knits these huge yellow ones"}
+{"at":"2026-03-08 12:17","who":"you","text":"what goes with lamb"}
+{"at":"2026-03-08 12:17","who":"jarvis","text":"Rosemary potatoes, mint."}
+{"at":"2026-03-09 22:47","who":"you","text":"lights off"}
+{"at":"2026-03-09 22:47","who":"jarvis","text":"Lights off."}
+{"at":"2026-03-10 09:10","who":"did","text":"deployed Fernway booking page to staging"}
+{"at":"2026-03-10 09:11","who":"jarvis","text":"It's on staging. Send Sam the link?"}
+{"at":"2026-03-10 09:11","who":"you","text":"yes. Sam Whitlock, not the other one, obviously"}
+{"at":"2026-03-11 10:17","who":"you","text":"Sam replied, client Sam, he wants the button bigger"}
+{"at":"2026-03-11 10:18","who":"did","text":"edited booking.css in ~/clients/fernway"}
+{"at":"2026-03-12 16:17","who":"you","text":"is rehearsal still on"}
+{"at":"2026-03-12 16:17","who":"jarvis","text":"Nobody has said otherwise."}
+{"at":"2026-03-13 20:33","who":"you","text":"so tired. put the kettle... right, you can't"}
+{"at":"2026-03-13 20:33","who":"jarvis","text":"Sadly not."}
+{"at":"2026-03-14 08:12","who":"you","text":"Imogen's starting at Northgate Physio on Monday, new job, same sort of thing"}
+{"at":"2026-03-14 08:13","who":"jarvis","text":"Wish her luck from me."}
+{"at":"2026-03-14 08:20","who":"you","text":"what's in the fridge. never mind you can't see"}
+{"at":"2026-03-15 11:17","who":"you","text":"we should repot that plant"}
+{"at":"2026-03-15 11:17","who":"jarvis","text":"The one by the window?"}
+{"at":"2026-03-15 11:18","who":"you","text":"yeah, the sad one"}
+{"at":"2026-03-17 09:17","who":"you","text":"how did Imogen's first day go, I forgot to ask her"}
+{"at":"2026-03-17 09:17","who":"jarvis","text":"You could ask tonight."}
+{"at":"2026-03-18 11:30","who":"you","text":"parking permit renewal, the number is PK dash 7731"}
+{"at":"2026-03-18 11:30","who":"jarvis","text":"PK-7731 noted."}
+{"at":"2026-03-18 18:00","who":"you","text":"what did the gas bill come to"}
+{"at":"2026-03-18 18:00","who":"jarvis","text":"I don't have the bill. Should I look in Downloads?"}
+{"at":"2026-03-18 18:01","who":"you","text":"nah leave it"}
+{"at":"2026-03-19 07:47","who":"you","text":"am I late for anything"}
+{"at":"2026-03-19 07:47","who":"jarvis","text":"Nothing until this afternoon."}
+{"at":"2026-03-20 14:17","who":"you","text":"search the code for todo comments"}
+{"at":"2026-03-20 14:18","who":"did","text":"searched ~/clients/fernway for TODO, 9 results"}
+{"at":"2026-03-20 14:18","who":"jarvis","text":"Nine of them."}
+{"at":"2026-03-21 10:00","who":"you","text":"kitchen. I've decided on oak worktops, not the laminate"}
+{"at":"2026-03-21 10:00","who":"jarvis","text":"Oak it is."}
+{"at":"2026-03-21 10:05","who":"you","text":"Marek says four hundred and something for the oak. from Timberline"}
+{"at":"2026-03-23 19:17","who":"you","text":"I'm cooking on a camping stove like it's a festival"}
+{"at":"2026-03-23 19:17","who":"jarvis","text":"Kitchen life without a kitchen."}
+{"at":"2026-03-24 12:33","who":"you","text":"where's the tape measure"}
+{"at":"2026-03-24 12:33","who":"jarvis","text":"You didn't tell me."}
+{"at":"2026-03-25 13:20","who":"you","text":"Marek didn't turn up again. third time"}
+{"at":"2026-03-25 13:21","who":"jarvis","text":"Want me to draft a message?"}
+{"at":"2026-03-25 13:21","who":"you","text":"not yet. give him the week"}
+{"at":"2026-03-27 10:17","who":"you","text":"Hollis Hardware had no dust sheets. useless"}
+{"at":"2026-03-27 10:17","who":"jarvis","text":"Brightmans might."}
+{"at":"2026-03-28 19:40","who":"you","text":"we had Thai from Lotus again, best takeaway in town, my favourite"}
+{"at":"2026-03-28 19:41","who":"jarvis","text":"The green curry?"}
+{"at":"2026-03-28 19:41","who":"you","text":"always"}
+{"at":"2026-03-30 08:17","who":"you","text":"did the clocks go forward or did I dream it"}
+{"at":"2026-03-30 08:17","who":"jarvis","text":"They went forward yesterday."}
+{"at":"2026-03-31 17:00","who":"did","text":"sent invoice INV-004 to Lumen Yoga for 700"}
+{"at":"2026-03-31 17:01","who":"you","text":"Greta pays fast at least"}
+{"at":"2026-04-01 09:00","who":"you","text":"right. new quarter, my day rate's going up to four hundred from today"}
+{"at":"2026-04-01 09:00","who":"jarvis","text":"400 a day from 1 April."}
+{"at":"2026-04-01 09:05","who":"you","text":"don't change Lumen though, the retainer stays as it is"}
+{"at":"2026-04-02 13:17","who":"you","text":"what day is Good Friday"}
+{"at":"2026-04-02 13:17","who":"jarvis","text":"Tomorrow, the third."}
+{"at":"2026-04-03 15:00","who":"did","text":"ran npm run build in ~/clients/fernway, build succeeded"}
+{"at":"2026-04-03 15:02","who":"you","text":"push it live. Easter deadline, done, look at me"}
+{"at":"2026-04-03 15:03","who":"did","text":"deployed Fernway booking page to production"}
+{"at":"2026-04-04 10:17","who":"you","text":"Dex ate all the biscuits. the edible ones, not the cat"}
+{"at":"2026-04-04 10:17","who":"jarvis","text":"Adding biscuits."}
+{"at":"2026-04-05 16:33","who":"you","text":"Easter eggs, the dark ones"}
+{"at":"2026-04-05 16:33","who":"jarvis","text":"Added."}
+{"at":"2026-04-06 10:30","who":"you","text":"is it still raining"}
+{"at":"2026-04-06 10:30","who":"jarvis","text":"Yes, until about noon."}
+{"at":"2026-04-06 12:15","who":"you","text":"Biscuit's got a vet thing, booster, on the 9th at half ten"}
+{"at":"2026-04-06 12:15","who":"jarvis","text":"9 April, 10:30, Dr Amari."}
+{"at":"2026-04-07 13:47","who":"you","text":"louder"}
+{"at":"2026-04-07 13:47","who":"jarvis","text":"Turned up."}
+{"at":"2026-04-08 09:17","who":"you","text":"check the shop orders"}
+{"at":"2026-04-08 09:18","who":"did","text":"checked shop orders, 4 new"}
+{"at":"2026-04-09 11:40","who":"you","text":"booster done. he weighs five point eight kilos. vet says diet"}
+{"at":"2026-04-09 11:41","who":"jarvis","text":"I'll mention it when you buy treats."}
+{"at":"2026-04-11 17:17","who":"you","text":"recipe for lemon tart, the short one"}
+{"at":"2026-04-11 17:17","who":"jarvis","text":"Reading it now."}
+{"at":"2026-04-12 14:00","who":"you","text":"Easter lunch at Mum's, what can I bring"}
+{"at":"2026-04-12 14:00","who":"jarvis","text":"You said you make a decent lemon tart."}
+{"at":"2026-04-13 08:33","who":"you","text":"Fernway's Sam says bookings are coming in"}
+{"at":"2026-04-13 08:33","who":"jarvis","text":"Good sign."}
+{"at":"2026-04-14 11:17","who":"you","text":"Greta rang about the newsletter images, too big apparently"}
+{"at":"2026-04-14 11:18","who":"did","text":"resized 12 images in ~/clients/lumen/newsletter"}
+{"at":"2026-04-15 17:30","who":"you","text":"scan today. they've moved the date, it's the twenty fourth of September now, not the eighteenth"}
+{"at":"2026-04-15 17:31","who":"jarvis","text":"Updated: due 24 September."}
+{"at":"2026-04-15 17:35","who":"you","text":"and it's a girl. we're keeping that fairly quiet"}
+{"at":"2026-04-16 09:00","who":"you","text":"order printer ink, the black one"}
+{"at":"2026-04-16 09:00","who":"jarvis","text":"Added to the list."}
+{"at":"2026-04-17 15:17","who":"you","text":"is Marek coming today or not"}
+{"at":"2026-04-17 15:17","who":"jarvis","text":"He said morning. It's three."}
+{"at":"2026-04-17 15:18","who":"you","text":"so no then"}
+{"at":"2026-04-19 11:00","who":"you","text":"nursery colour, we tried three. the sage one wins, it's called Mizzle"}
+{"at":"2026-04-19 11:00","who":"jarvis","text":"Mizzle for the nursery."}
+{"at":"2026-04-19 11:10","who":"you","text":"the hallway's staying that boring white"}
+{"at":"2026-04-20 12:17","who":"you","text":"add masking tape and rollers"}
+{"at":"2026-04-20 12:17","who":"jarvis","text":"On the Brightmans list."}
+{"at":"2026-04-21 22:47","who":"you","text":"stop the music"}
+{"at":"2026-04-21 22:47","who":"jarvis","text":"Stopped."}
+{"at":"2026-04-22 08:40","who":"you","text":"when's Dex back"}
+{"at":"2026-04-22 08:40","who":"jarvis","text":"You said Friday."}
+{"at":"2026-04-22 20:00","who":"you","text":"tried that new ramen place, Kumo. it was alright"}
+{"at":"2026-04-23 09:17","who":"you","text":"St George's day, is anything shut"}
+{"at":"2026-04-23 09:17","who":"jarvis","text":"No, normal day."}
+{"at":"2026-04-24 19:33","who":"you","text":"is it Kofi's turn to pay for the room"}
+{"at":"2026-04-24 19:33","who":"jarvis","text":"You didn't say whose turn."}
+{"at":"2026-04-25 13:00","who":"you","text":"Essen stock order, can you total it"}
+{"at":"2026-04-25 13:01","who":"did","text":"summed ~/shop/order-april.csv, total 1284.50"}
+{"at":"2026-04-25 13:01","who":"jarvis","text":"£1,284.50."}
+{"at":"2026-04-25 13:05","who":"you","text":"that's from Kestrel Distribution right, not Boardline"}
+{"at":"2026-04-25 13:05","who":"jarvis","text":"Kestrel, yes."}
+{"at":"2026-04-26 16:17","who":"you","text":"Sam wants a new chorus on the second song, Sam O not Sam W"}
+{"at":"2026-04-26 16:17","who":"jarvis","text":"Noted for Thursday."}
+{"at":"2026-04-28 18:00","who":"you","text":"bass is buzzing. taking the Jazz to Soundsmith tomorrow"}
+{"at":"2026-04-28 18:00","who":"jarvis","text":"I'll remind you at nine."}
+{"at":"2026-04-29 08:17","who":"you","text":"rain all day?"}
+{"at":"2026-04-29 08:17","who":"jarvis","text":"Until lunch."}
+{"at":"2026-04-30 17:20","who":"you","text":"Soundsmith say it's the frets, seventy quid, ready next Wednesday"}
+{"at":"2026-05-02 11:17","who":"you","text":"Theo's thinking of quitting the Anchor. says that every month"}
+{"at":"2026-05-02 11:17","who":"jarvis","text":"We'll see."}
+{"at":"2026-05-03 10:15","who":"you","text":"about the kitchen, I want the sockets above the worktop, five of them, not three"}
+{"at":"2026-05-03 10:16","who":"jarvis","text":"Five sockets above the worktop. Tell Marek?"}
+{"at":"2026-05-03 10:16","who":"you","text":"if he ever shows up"}
+{"at":"2026-05-04 20:17","who":"you","text":"play that Paper Herons demo"}
+{"at":"2026-05-04 20:18","who":"did","text":"played ~/music/herons/lanternfish-demo.wav"}
+{"at":"2026-05-04 20:20","who":"you","text":"bass is too loud. no it's perfect"}
+{"at":"2026-05-05 07:47","who":"you","text":"coat or no coat"}
+{"at":"2026-05-05 07:47","who":"jarvis","text":"Coat."}
+{"at":"2026-05-06 12:00","who":"you","text":"picked up the bass. plays like new"}
+{"at":"2026-05-06 12:00","who":"jarvis","text":"Good."}
+{"at":"2026-05-07 14:17","who":"you","text":"Priya from the dentist wants a call, Thursday maybe"}
+{"at":"2026-05-07 14:17","who":"jarvis","text":"Two o'clock is free."}
+{"at":"2026-05-08 10:33","who":"you","text":"the kettle's in a box somewhere"}
+{"at":"2026-05-08 10:33","who":"jarvis","text":"Try the box marked misc."}
+{"at":"2026-05-09 16:00","who":"you","text":"Lumen want a booking widget too. Greta says June"}
+{"at":"2026-05-09 16:00","who":"jarvis","text":"Separate quote or inside the retainer?"}
+{"at":"2026-05-09 16:01","who":"you","text":"separate. definitely separate"}
+{"at":"2026-05-11 09:17","who":"you","text":"how many orders this week"}
+{"at":"2026-05-11 09:17","who":"jarvis","text":"Fifteen so far."}
+{"at":"2026-05-12 19:00","who":"you","text":"big news, we're out of the Brook Street cellar. Herons rehearse at Foundry Yard now, unit 7"}
+{"at":"2026-05-12 19:01","who":"jarvis","text":"Dry at last. Is there a door code?"}
+{"at":"2026-05-12 19:01","who":"you","text":"four four seven one"}
+{"at":"2026-05-12 19:02","who":"jarvis","text":"4471 for Foundry Yard."}
+{"at":"2026-05-14 13:17","who":"you","text":"Kofi wants to borrow the van we don't have"}
+{"at":"2026-05-14 13:17","who":"jarvis","text":"Tricky."}
+{"at":"2026-05-15 09:30","who":"you","text":"how long should I take off when she arrives. I mean I'm freelance so"}
+{"at":"2026-05-15 09:30","who":"jarvis","text":"How many weeks are you planning?"}
+{"at":"2026-05-15 09:31","who":"you","text":"Six."}
+{"at":"2026-05-15 09:31","who":"jarvis","text":"Six weeks. I'll help you warn clients."}
+{"at":"2026-05-17 10:17","who":"you","text":"Imogen's craving pickled onions, add two jars"}
+{"at":"2026-05-17 10:17","who":"jarvis","text":"Two jars."}
+{"at":"2026-05-18 14:00","who":"you","text":"what's the weather for Saturday, the gig's outside"}
+{"at":"2026-05-18 14:00","who":"jarvis","text":"Seventeen degrees, showers possible."}
+{"at":"2026-05-19 16:47","who":"you","text":"timer, ten minutes"}
+{"at":"2026-05-19 16:47","who":"jarvis","text":"Ten minutes, going."}
+{"at":"2026-05-20 18:17","who":"you","text":"what's the set list order"}
+{"at":"2026-05-20 18:17","who":"jarvis","text":"You haven't given me one."}
+{"at":"2026-05-20 18:18","who":"you","text":"Marta has it. fine"}
+{"at":"2026-05-21 15:33","who":"you","text":"reply to Greta, say yes to Friday"}
+{"at":"2026-05-21 15:33","who":"jarvis","text":"Draft ready."}
+{"at":"2026-05-23 23:30","who":"you","text":"gig at the Old Ferry went great. we played Lanternfish twice, people asked"}
+{"at":"2026-05-23 23:31","who":"jarvis","text":"An encore. Nice."}
+{"at":"2026-05-24 11:00","who":"you","text":"my ears are still ringing"}
+{"at":"2026-05-25 12:17","who":"you","text":"bank holiday. I'm not working. open the laptop anyway"}
+{"at":"2026-05-25 12:17","who":"jarvis","text":"If you insist."}
+{"at":"2026-05-26 10:00","who":"you","text":"boiler service, book it with Hale Heating"}
+{"at":"2026-05-26 10:05","who":"did","text":"booked boiler service with Hale Heating for 9 June"}
+{"at":"2026-05-26 10:05","who":"jarvis","text":"Booked for 9 June, morning."}
+{"at":"2026-05-28 09:17","who":"you","text":"Greta says the widget should be purple. purple"}
+{"at":"2026-05-28 09:17","who":"jarvis","text":"It's a yoga studio."}
+{"at":"2026-05-29 15:00","who":"you","text":"the shop had eleven orders overnight. eleven!"}
+{"at":"2026-05-29 15:00","who":"jarvis","text":"Seven of them used HERON10."}
+{"at":"2026-05-31 11:33","who":"you","text":"we could paint the front door"}
+{"at":"2026-05-31 11:33","who":"jarvis","text":"After the kitchen, maybe."}
+{"at":"2026-06-01 16:17","who":"you","text":"how long till the shop's domain renews"}
+{"at":"2026-06-01 16:18","who":"jarvis","text":"I'd have to check the registrar email."}
+{"at":"2026-06-01 16:19","who":"did","text":"searched mail for domain renewal notice"}
+{"at":"2026-06-02 09:00","who":"you","text":"shipping's gone up, we're charging four fifty now, can you update the site"}
+{"at":"2026-06-02 09:03","who":"did","text":"changed flat shipping to 4.50 in ~/shop/config.json"}
+{"at":"2026-06-02 09:04","who":"jarvis","text":"Done, £4.50."}
+{"at":"2026-06-04 11:17","who":"you","text":"Biscuit's on the keyboard again"}
+{"at":"2026-06-04 11:17","who":"jarvis","text":"That explains the letters."}
+{"at":"2026-06-04 17:33","who":"you","text":"Theo's got a new bike, from Fernway actually"}
+{"at":"2026-06-04 17:33","who":"jarvis","text":"Nice plug for your client."}
+{"at":"2026-06-05 16:45","who":"you","text":"Hale just rang, boiler's moved to the sixteenth"}
+{"at":"2026-06-05 16:45","who":"jarvis","text":"Moved to 16 June."}
+{"at":"2026-06-06 09:47","who":"you","text":"what's the date today"}
+{"at":"2026-06-06 09:47","who":"jarvis","text":"The sixth of June."}
+{"at":"2026-06-07 13:17","who":"you","text":"Sunday roast or not bother"}
+{"at":"2026-06-07 13:17","who":"jarvis","text":"You sound like not bother."}
+{"at":"2026-06-08 12:30","who":"you","text":"Gran's got a new phone number, plus three eight six, forty, one one eight, seven six four"}
+{"at":"2026-06-08 12:31","who":"jarvis","text":"+386 40 118 764, replacing the old one."}
+{"at":"2026-06-08 12:32","who":"you","text":"yeah the old one's dead"}
+{"at":"2026-06-10 08:17","who":"you","text":"pollen's awful, what's the count"}
+{"at":"2026-06-10 08:17","who":"jarvis","text":"High today."}
+{"at":"2026-06-11 08:00","who":"you","text":"anything from Priya"}
+{"at":"2026-06-11 08:00","who":"jarvis","text":"She approved the Harbourside quote."}
+{"at":"2026-06-11 08:05","who":"you","text":"lovely. that's eight days in July"}
+{"at":"2026-06-12 15:17","who":"you","text":"Dex and I need to talk about the Christmas order. in June. ridiculous"}
+{"at":"2026-06-12 15:17","who":"jarvis","text":"Kestrel's cut-off is early, though."}
+{"at":"2026-06-13 10:00","who":"you","text":"boiler again, they've pushed it to the twenty third now. unbelievable"}
+{"at":"2026-06-13 10:00","who":"jarvis","text":"23 June. Second move."}
+{"at":"2026-06-15 09:33","who":"you","text":"printer's jammed"}
+{"at":"2026-06-15 09:33","who":"jarvis","text":"Open the back flap."}
+{"at":"2026-06-16 18:30","who":"you","text":"Cascadia's not shifting, drop it to twenty nine"}
+{"at":"2026-06-16 18:31","who":"did","text":"set Cascadia price to 29 in ~/shop/stock.csv"}
+{"at":"2026-06-18 10:17","who":"you","text":"run the lumen tests"}
+{"at":"2026-06-18 10:18","who":"did","text":"ran npm test in ~/clients/lumen, all 9 passed"}
+{"at":"2026-06-18 10:18","who":"jarvis","text":"All nine pass."}
+{"at":"2026-06-20 14:00","who":"you","text":"Heat. we played it last night, it's my new favourite game, sorry Azul"}
+{"at":"2026-06-20 14:00","who":"jarvis","text":"Heat is the new favourite."}
+{"at":"2026-06-21 22:47","who":"you","text":"longest day, is it"}
+{"at":"2026-06-21 22:47","who":"jarvis","text":"It is."}
+{"at":"2026-06-22 19:17","who":"you","text":"Mum's birthday card, did I post it"}
+{"at":"2026-06-22 19:17","who":"jarvis","text":"You didn't say."}
+{"at":"2026-06-22 19:18","who":"you","text":"it's in my bag. great"}
+{"at":"2026-06-23 13:00","who":"you","text":"boiler man actually came. pump's on its way out apparently"}
+{"at":"2026-06-23 13:01","who":"jarvis","text":"Did he quote?"}
+{"at":"2026-06-23 13:01","who":"you","text":"one eighty fitted"}
+{"at":"2026-06-25 09:17","who":"you","text":"Northgate have Imogen on late shifts this week"}
+{"at":"2026-06-25 09:17","who":"jarvis","text":"Dinner for one, then."}
+{"at":"2026-06-26 19:00","who":"you","text":"Kumo again. ok that's my favourite takeaway now, officially, Lotus has gone downhill"}
+{"at":"2026-06-26 19:00","who":"jarvis","text":"Noted. Poor Lotus."}
+{"at":"2026-06-27 12:33","who":"you","text":"sister Jo's asking about dates for autumn"}
+{"at":"2026-06-27 12:33","who":"jarvis","text":"Tell her after the due date."}
+{"at":"2026-06-28 14:17","who":"you","text":"Theo wants to go swimming at the lido"}
+{"at":"2026-06-28 14:17","who":"jarvis","text":"It's warm enough."}
+{"at":"2026-06-29 09:00","who":"you","text":"it's boiling. is there a fan anywhere"}
+{"at":"2026-06-29 09:00","who":"jarvis","text":"You mentioned one in the Stowaway locker."}
+{"at":"2026-07-01 10:00","who":"you","text":"that's it with Marek. I've told him not to come back"}
+{"at":"2026-07-01 10:01","who":"jarvis","text":"Sorry. Do you have someone else?"}
+{"at":"2026-07-01 10:01","who":"you","text":"Theo's cousin knows a guy. Alan Dunmore. I'll ring him"}
+{"at":"2026-07-02 11:17","who":"you","text":"parcel from Boardline, sign for it if... you can't sign for it"}
+{"at":"2026-07-02 11:17","who":"jarvis","text":"I really can't."}
+{"at":"2026-07-03 17:00","who":"you","text":"Alan's in. he's our builder now, starts Monday, much more organised"}
+{"at":"2026-07-03 17:00","who":"jarvis","text":"Alan Dunmore from Monday the 6th."}
+{"at":"2026-07-04 18:17","who":"you","text":"Marta's got a cold, no vocals this week"}
+{"at":"2026-07-04 18:17","who":"jarvis","text":"Instrumental night."}
+{"at":"2026-07-06 08:00","who":"you","text":"make coffee. well. you can't. remind me to"}
+{"at":"2026-07-06 08:00","who":"jarvis","text":"Reminding you now: coffee."}
+{"at":"2026-07-07 07:17","who":"you","text":"Alan was here at seven. seven. unheard of"}
+{"at":"2026-07-07 07:17","who":"jarvis","text":"A new era."}
+{"at":"2026-07-08 14:33","who":"you","text":"Alan wants tea with two sugars, noted for him"}
+{"at":"2026-07-08 14:33","who":"jarvis","text":"Noted."}
+{"at":"2026-07-09 11:00","who":"you","text":"bathroom tiles, Alan wants an answer today"}
+{"at":"2026-07-09 11:00","who":"jarvis","text":"Which ones are you going with?"}
+{"at":"2026-07-09 11:01","who":"you","text":"The dark green ones."}
+{"at":"2026-07-09 11:01","who":"jarvis","text":"Dark green. I'll note it."}
+{"at":"2026-07-09 11:05","who":"you","text":"from Tilehouse, not Brightmans"}
+{"at":"2026-07-10 12:17","who":"you","text":"is Tilehouse the one by the station or the one by the retail park"}
+{"at":"2026-07-10 12:17","who":"jarvis","text":"By the station."}
+{"at":"2026-07-11 07:47","who":"you","text":"fan on, if we had one"}
+{"at":"2026-07-11 07:47","who":"jarvis","text":"No fan that I control."}
+{"at":"2026-07-12 15:00","who":"you","text":"car seat. which one did Priya recommend, the dentist Priya... no, never mind, it was Priya from antenatal class"}
+{"at":"2026-07-12 15:00","who":"jarvis","text":"A second Priya, then. Which seat did she say?"}
+{"at":"2026-07-12 15:01","who":"you","text":"the Nestor Cub. Priya Shah, she's in our class. her due date's in October"}
+{"at":"2026-07-13 16:17","who":"you","text":"ice lollies, add them, urgent"}
+{"at":"2026-07-13 16:17","who":"jarvis","text":"Marked urgent."}
+{"at":"2026-07-15 09:30","who":"did","text":"ran npm test in ~/clients/harbourside, 3 failed"}
+{"at":"2026-07-15 09:31","who":"jarvis","text":"Three failing, all in the appointment form."}
+{"at":"2026-07-15 09:32","who":"you","text":"ugh. timezone thing probably"}
+{"at":"2026-07-15 11:00","who":"did","text":"fixed date parsing in appointment form, all 22 tests pass"}
+{"at":"2026-07-17 10:17","who":"you","text":"commit that and push"}
+{"at":"2026-07-17 10:18","who":"did","text":"committed and pushed ~/clients/harbourside"}
+{"at":"2026-07-17 10:18","who":"jarvis","text":"Pushed."}
+{"at":"2026-07-18 12:00","who":"you","text":"Gran's blanket arrived! yellow, obviously"}
+{"at":"2026-07-18 12:00","who":"jarvis","text":"As predicted."}
+{"at":"2026-07-19 10:33","who":"you","text":"the dust is finally settling, literally"}
+{"at":"2026-07-19 10:33","who":"jarvis","text":"Good."}
+{"at":"2026-07-20 13:17","who":"you","text":"how do you keep a cat cool"}
+{"at":"2026-07-20 13:17","who":"jarvis","text":"Shade, water, a cool tile to lie on."}
+{"at":"2026-07-21 16:00","who":"you","text":"hospital bag. we're going to St Brigid's by the way, not the General"}
+{"at":"2026-07-21 16:00","who":"jarvis","text":"St Brigid's. Want a packing list?"}
+{"at":"2026-07-21 16:01","who":"you","text":"yes please"}
+{"at":"2026-07-23 20:17","who":"you","text":"Jo my sister sent a photo of a tiny hat from Lisbon"}
+{"at":"2026-07-23 20:17","who":"jarvis","text":"Sweet."}
+{"at":"2026-07-24 18:00","who":"you","text":"Kofi's doing a barbecue Sunday, pick up burgers from Harlow's"}
+{"at":"2026-07-24 18:00","who":"jarvis","text":"On the list."}
+{"at":"2026-07-26 11:17","who":"you","text":"we forgot the burgers. no we didn't, they're in the boot, well, bike basket"}
+{"at":"2026-07-26 11:17","who":"jarvis","text":"Get them in the cold soon."}
+{"at":"2026-07-27 09:00","who":"you","text":"too hot to think. what's the high"}
+{"at":"2026-07-27 09:00","who":"jarvis","text":"Thirty one."}
+{"at":"2026-07-28 21:47","who":"you","text":"too hot to sleep"}
+{"at":"2026-07-28 21:47","who":"jarvis","text":"Open the back window."}
+{"at":"2026-07-29 09:17","who":"you","text":"Priya Shah messaged about a picnic for the class"}
+{"at":"2026-07-29 09:17","who":"jarvis","text":"When?"}
+{"at":"2026-07-29 09:18","who":"you","text":"sometime. she's vague"}
+{"at":"2026-07-30 17:00","who":"did","text":"sent invoice INV-011 to Harbourside Dental for 3200"}
+{"at":"2026-07-30 17:01","who":"you","text":"that's the biggest one yet"}
+{"at":"2026-08-01 15:17","who":"you","text":"is the football on"}
+{"at":"2026-08-01 15:17","who":"jarvis","text":"Not till next week."}
+{"at":"2026-08-02 11:00","who":"you","text":"Marta says she wants to do a proper EP. we'd record at Low Tide studio in November maybe"}
+{"at":"2026-08-02 11:00","who":"jarvis","text":"With a newborn?"}
+{"at":"2026-08-02 11:01","who":"you","text":"I know. I know"}
+{"at":"2026-08-03 09:33","who":"you","text":"Dex's mum wants a jigsaw, do we do jigsaws"}
+{"at":"2026-08-03 09:33","who":"jarvis","text":"You don't stock any."}
+{"at":"2026-08-04 10:17","who":"you","text":"rename that folder to archive"}
+{"at":"2026-08-04 10:18","who":"did","text":"renamed ~/shop/old to ~/shop/archive"}
+{"at":"2026-08-05 14:00","who":"you","text":"bad one. Lumen are ending the retainer at the end of the month. Greta's moving to some platform thing"}
+{"at":"2026-08-05 14:00","who":"jarvis","text":"I'm sorry. That leaves Fernway and Harbourside."}
+{"at":"2026-08-05 14:05","who":"you","text":"I need to find another regular one"}
+{"at":"2026-08-07 17:17","who":"you","text":"Dex thinks we need a mascot. a meeple with a moustache"}
+{"at":"2026-08-07 17:17","who":"jarvis","text":"Bold."}
+{"at":"2026-08-08 10:00","who":"you","text":"what does the oak need, oil or wax"}
+{"at":"2026-08-08 10:00","who":"jarvis","text":"Oil, a few coats."}
+{"at":"2026-08-09 12:17","who":"you","text":"what's for tea, I've got eggs and sadness"}
+{"at":"2026-08-09 12:17","who":"jarvis","text":"Omelette."}
+{"at":"2026-08-11 09:00","who":"you","text":"Theo got the teaching assistant job at Hillcrest Primary, starts September. no more Anchor"}
+{"at":"2026-08-11 09:00","who":"jarvis","text":"Good for Theo."}
+{"at":"2026-08-12 12:47","who":"you","text":"timer, twelve minutes, pasta"}
+{"at":"2026-08-12 12:47","who":"jarvis","text":"Going."}
+{"at":"2026-08-13 09:17","who":"you","text":"the Stowaway direct debit went through again"}
+{"at":"2026-08-13 09:17","who":"jarvis","text":"It's monthly until you cancel."}
+{"at":"2026-08-14 16:00","who":"you","text":"new client! Tidewell, the river charity, contact's called Jo. two days a week from September"}
+{"at":"2026-08-14 16:00","who":"jarvis","text":"That fills the Lumen gap."}
+{"at":"2026-08-14 16:05","who":"you","text":"not to be confused with Jo my sister"}
+{"at":"2026-08-16 14:17","who":"you","text":"Kofi's offering a cot. secondhand. maybe"}
+{"at":"2026-08-16 14:17","who":"jarvis","text":"Check the mattress."}
+{"at":"2026-08-17 20:00","who":"you","text":"Jo's flying in from Lisbon on the eleventh of October to meet the baby. my sister Jo"}
+{"at":"2026-08-17 20:00","who":"jarvis","text":"11 October, in the calendar."}
+{"at":"2026-08-18 16:33","who":"you","text":"hot again. blinds"}
+{"at":"2026-08-18 16:33","who":"jarvis","text":"Closing them."}
+{"at":"2026-08-19 08:17","who":"you","text":"weather for the weekend"}
+{"at":"2026-08-19 08:17","who":"jarvis","text":"Dry Saturday, wet Sunday."}
+{"at":"2026-08-20 13:00","who":"you","text":"the kitchen's in. it's actually in"}
+{"at":"2026-08-20 13:00","who":"jarvis","text":"Photos or it didn't happen."}
+{"at":"2026-08-22 16:17","who":"you","text":"Alan needs the grout colour, I said grey, grey's fine"}
+{"at":"2026-08-22 16:17","who":"jarvis","text":"Grey grout."}
+{"at":"2026-08-23 11:00","who":"you","text":"name ideas. we like Wren. or Maud. don't repeat that"}
+{"at":"2026-08-23 11:00","who":"jarvis","text":"Not a word."}
+{"at":"2026-08-25 11:17","who":"you","text":"Sam from Fernway's on holiday, out of office"}
+{"at":"2026-08-25 11:17","who":"jarvis","text":"Back on Monday, it says."}
+{"at":"2026-08-26 10:00","who":"you","text":"emptying the locker on Saturday, cancel Stowaway after"}
+{"at":"2026-08-26 10:00","who":"jarvis","text":"I'll remind you to give notice."}
+{"at":"2026-08-27 07:47","who":"you","text":"did it rain overnight"}
+{"at":"2026-08-27 07:47","who":"jarvis","text":"A little."}
+{"at":"2026-08-28 19:17","who":"you","text":"Imogen wants a curry, order from somewhere"}
+{"at":"2026-08-28 19:17","who":"jarvis","text":"The place on Mill Road is open."}
+{"at":"2026-08-29 15:00","who":"you","text":"locker's empty. and the fan was in there all summer. of course"}
+{"at":"2026-08-31 17:17","who":"you","text":"last Lumen invoice sent, end of an era"}
+{"at":"2026-08-31 17:18","who":"did","text":"sent final invoice to Lumen Yoga for 700"}
+{"at":"2026-09-01 09:00","who":"you","text":"first Tidewell day. the CMS password is in the password manager, the staging one is riverbank-staging"}
+{"at":"2026-09-01 09:00","who":"jarvis","text":"I'll remember the staging site is riverbank-staging."}
+{"at":"2026-09-02 10:17","who":"you","text":"Jo at Tidewell talks very fast"}
+{"at":"2026-09-02 10:17","who":"jarvis","text":"I can take notes on calls if you like."}
+{"at":"2026-09-03 09:17","who":"did","text":"cloned the tidewell site to ~/clients/tidewell"}
+{"at":"2026-09-03 09:18","who":"you","text":"christ, the CSS in this"}
+{"at":"2026-09-04 17:00","who":"you","text":"Alan says the bathroom's done by the twelfth"}
+{"at":"2026-09-04 17:00","who":"jarvis","text":"12 September."}
+{"at":"2026-09-05 10:33","who":"you","text":"antenatal class was all breathing"}
+{"at":"2026-09-05 10:33","who":"jarvis","text":"Useful breathing."}
+{"at":"2026-09-06 13:17","who":"you","text":"Mum's batch cooking for us, clear the freezer"}
+{"at":"2026-09-06 13:17","who":"jarvis","text":"Added it to today."}
+{"at":"2026-09-08 08:30","who":"you","text":"Imogen's on leave from today"}
+{"at":"2026-09-08 08:30","who":"jarvis","text":"Good, feet up."}
+{"at":"2026-09-09 14:47","who":"you","text":"quieter please"}
+{"at":"2026-09-09 14:47","who":"jarvis","text":"Lowered."}
+{"at":"2026-09-10 16:17","who":"you","text":"is the car seat in the hall still"}
+{"at":"2026-09-10 16:17","who":"jarvis","text":"I can't see, but you haven't said you moved it."}
+{"at":"2026-09-12 18:00","who":"you","text":"bathroom finished. Alan's a legend"}
+{"at":"2026-09-12 18:00","who":"jarvis","text":"Right on time."}
+{"at":"2026-09-13 11:17","who":"you","text":"Theo's first week, how's the small people, ask them"}
+{"at":"2026-09-13 11:17","who":"jarvis","text":"I'll remind you this evening."}
+{"at":"2026-09-15 12:00","who":"you","text":"how long to drive to St Brigid's"}
+{"at":"2026-09-15 12:00","who":"jarvis","text":"Eighteen minutes now, more at rush hour."}
+{"at":"2026-09-16 18:33","who":"you","text":"Kofi says good luck in capitals"}
+{"at":"2026-09-16 18:33","who":"jarvis","text":"Kind of Kofi."}
+{"at":"2026-09-17 08:17","who":"you","text":"raining, great, the pram cover, where is it"}
+{"at":"2026-09-17 08:17","who":"jarvis","text":"I don't know, sorry."}
+{"at":"2026-09-19 22:00","who":"you","text":"nothing yet. we're just watching telly"}
+{"at":"2026-09-19 22:00","who":"jarvis","text":"I'm here if it starts."}
+{"at":"2026-09-20 09:47","who":"you","text":"how warm today"}
+{"at":"2026-09-20 09:47","who":"jarvis","text":"Nineteen."}
+{"at":"2026-09-22 07:40","who":"you","text":"she's here. yesterday, quarter past four in the afternoon. Wren. Wren Odette"}
+{"at":"2026-09-22 07:40","who":"jarvis","text":"Congratulations to you both. Welcome, Wren."}
+{"at":"2026-09-22 07:41","who":"jarvis","text":"How much did she weigh?"}
+{"at":"2026-09-22 07:41","who":"you","text":"Three point four kilos."}
+{"at":"2026-09-22 07:45","who":"you","text":"everyone's fine. I haven't slept"}
+{"at":"2026-09-24 03:17","who":"you","text":"what time is it"}
+{"at":"2026-09-24 03:17","who":"jarvis","text":"Quarter past three."}
+{"at":"2026-09-25 14:00","who":"you","text":"home now. Biscuit is deeply suspicious"}
+{"at":"2026-09-25 14:00","who":"jarvis","text":"He'll come round."}
+{"at":"2026-09-28 03:10","who":"you","text":"what's the temperature the room should be"}
+{"at":"2026-09-28 03:10","who":"jarvis","text":"Sixteen to twenty degrees."}
+{"at":"2026-09-29 11:33","who":"you","text":"what's the postage for a small parcel abroad"}
+{"at":"2026-09-29 11:33","who":"jarvis","text":"About seven pounds, check the weight."}
+{"at":"2026-09-30 15:17","who":"you","text":"Dex is covering all the shop parcels for two weeks, bless him"}
+{"at":"2026-09-30 15:17","who":"jarvis","text":"Good cousin."}
+{"at":"2026-10-01 11:00","who":"you","text":"from today my day rate is four fifty. new quotes only"}
+{"at":"2026-10-01 11:00","who":"jarvis","text":"450 a day on new quotes."}
+{"at":"2026-10-03 09:17","who":"you","text":"white noise please"}
+{"at":"2026-10-03 09:17","who":"jarvis","text":"Playing."}
+{"at":"2026-10-04 16:00","who":"you","text":"nappies, size one, from Harlow's"}
+{"at":"2026-10-04 16:00","who":"jarvis","text":"Added."}
+{"at":"2026-10-05 04:47","who":"you","text":"soft light, very soft"}
+{"at":"2026-10-05 04:47","who":"jarvis","text":"Done."}
+{"at":"2026-10-06 13:17","who":"you","text":"did I eat lunch"}
+{"at":"2026-10-06 13:17","who":"jarvis","text":"You didn't mention it."}
+{"at":"2026-10-08 05:33","who":"you","text":"she's up. again"}
+{"at":"2026-10-08 05:33","who":"jarvis","text":"Morning, both of you."}
+{"at":"2026-10-09 17:17","who":"you","text":"Gran wants photos printed, she doesn't do phones for pictures"}
+{"at":"2026-10-09 17:17","who":"jarvis","text":"I can queue a print order."}
+{"at":"2026-10-11 19:00","who":"you","text":"Jo's here, sister Jo. she's holding Wren and refusing to give her back"}
+{"at":"2026-10-11 19:00","who":"jarvis","text":"Sounds right."}
+{"at":"2026-10-13 10:17","who":"you","text":"Jo, the sister one, has taken over the kitchen"}
+{"at":"2026-10-13 10:17","who":"jarvis","text":"Enjoy it."}
+{"at":"2026-10-15 09:00","who":"you","text":"Sam from Fernway emailed, wants gift vouchers on the site. quote it at the new rate"}
+{"at":"2026-10-15 09:05","who":"did","text":"drafted quote for Fernway gift vouchers, 3 days at 450"}
+{"at":"2026-10-17 08:17","who":"you","text":"muslins. we need a thousand muslins"}
+{"at":"2026-10-17 08:17","who":"jarvis","text":"I added one pack."}
+{"at":"2026-10-20 10:00","who":"you","text":"health visitor's on Friday, she's called Bea"}
+{"at":"2026-10-20 10:00","who":"jarvis","text":"Friday the 23rd."}
+{"at":"2026-10-22 14:33","who":"you","text":"Mum's dropping off a lasagne"}
+{"at":"2026-10-22 14:33","who":"jarvis","text":"Lucky."}
+{"at":"2026-10-24 11:17","who":"you","text":"is the boiler noise back or am I imagining"}
+{"at":"2026-10-24 11:17","who":"jarvis","text":"I haven't heard it."}
+{"at":"2026-10-26 17:47","who":"you","text":"is it dark already"}
+{"at":"2026-10-26 17:47","who":"jarvis","text":"Sunset was just before five."}
+{"at":"2026-10-28 08:00","who":"you","text":"is it half term, the traffic's nothing"}
+{"at":"2026-10-28 08:00","who":"jarvis","text":"Yes, schools are off."}
+{"at":"2026-11-02 09:00","who":"you","text":"back to work today, six weeks gone like nothing"}
+{"at":"2026-11-02 09:00","who":"jarvis","text":"Welcome back. Tidewell on Tuesday and Wednesday."}
+{"at":"2026-11-03 10:17","who":"you","text":"run tidewell's build"}
+{"at":"2026-11-03 10:18","who":"did","text":"ran npm run build in ~/clients/tidewell, 2 warnings"}
+{"at":"2026-11-04 12:33","who":"you","text":"Jo from Tidewell moved the call to after lunch"}
+{"at":"2026-11-04 12:33","who":"jarvis","text":"Updated."}
+{"at":"2026-11-05 19:00","who":"you","text":"Herons have moved again. Foundry Yard's being sold, we're in St Anne's church hall from now on, Thursdays"}
+{"at":"2026-11-05 19:00","who":"jarvis","text":"St Anne's church hall, Thursdays."}
+{"at":"2026-11-05 19:01","who":"you","text":"no door code, there's a key under the blue pot, don't say that out loud to anyone"}
+{"at":"2026-11-07 14:17","who":"you","text":"Kofi says the hall echoes like a swimming pool"}
+{"at":"2026-11-07 14:17","who":"jarvis","text":"Hang some blankets."}
+{"at":"2026-11-07 14:18","who":"you","text":"not Gran's blanket"}
+{"at":"2026-11-09 12:00","who":"you","text":"EP's pushed to February. Low Tide want a deposit"}
+{"at":"2026-11-09 12:00","who":"jarvis","text":"How much is the deposit?"}
+{"at":"2026-11-09 12:01","who":"you","text":"Hundred and fifty."}
+{"at":"2026-11-11 11:47","who":"you","text":"timer, four minutes"}
+{"at":"2026-11-11 11:47","who":"jarvis","text":"Four minutes."}
+{"at":"2026-11-12 15:00","who":"you","text":"Gran wants to visit in spring, April she says"}
+{"at":"2026-11-12 15:00","who":"jarvis","text":"I'll keep April loose."}
+{"at":"2026-11-14 09:17","who":"you","text":"frost on the inside of the window, is that normal"}
+{"at":"2026-11-14 09:17","who":"jarvis","text":"Ventilate and check the seal."}
+{"at":"2026-11-17 10:00","who":"you","text":"tax thing. my UTR, no, don't store that. just remind me the 31st of January"}
+{"at":"2026-11-17 10:00","who":"jarvis","text":"Reminder set, nothing else saved."}
+{"at":"2026-11-18 09:33","who":"you","text":"remind me to water that plant"}
+{"at":"2026-11-18 09:33","who":"jarvis","text":"Sunday reminder is still on."}
+{"at":"2026-11-20 16:17","who":"you","text":"Priya from Harbourside wants a January maintenance thing"}
+{"at":"2026-11-20 16:17","who":"jarvis","text":"Shall I draft a quote?"}
+{"at":"2026-11-20 16:18","who":"you","text":"after the weekend"}
+{"at":"2026-11-23 17:00","who":"you","text":"shop Christmas code is SLEIGH15, fifteen percent, turn it on the first of December"}
+{"at":"2026-11-23 17:00","who":"jarvis","text":"Scheduled."}
+{"at":"2026-11-25 08:47","who":"you","text":"bin day?"}
+{"at":"2026-11-25 08:47","who":"jarvis","text":"Tomorrow."}
+{"at":"2026-11-27 12:17","who":"you","text":"Black Friday, we're not doing it, tell Dex I said so"}
+{"at":"2026-11-27 12:17","who":"jarvis","text":"You can tell him, he's on your call list."}
+{"at":"2026-12-01 09:00","who":"did","text":"enabled discount code SLEIGH15 in ~/shop/config.json"}
+{"at":"2026-12-03 10:17","who":"you","text":"Sam O has a new pedal and won't shut up about it"}
+{"at":"2026-12-03 10:17","who":"jarvis","text":"Every guitarist."}
+{"at":"2026-12-05 18:17","who":"you","text":"tree up or not, with the cat"}
+{"at":"2026-12-05 18:17","who":"jarvis","text":"Small one, high shelf."}
+{"at":"2026-12-07 16:33","who":"you","text":"Dex wants mince pies at the shop table"}
+{"at":"2026-12-07 16:33","who":"jarvis","text":"Add to the list?"}
+{"at":"2026-12-08 14:00","who":"you","text":"Theo says the kids call them Mister T"}
+{"at":"2026-12-08 14:00","who":"jarvis","text":"Inevitable."}
+{"at":"2026-12-10 09:17","who":"you","text":"last posting day for Europe, when"}
+{"at":"2026-12-10 09:17","who":"jarvis","text":"Around the fourteenth."}
+{"at":"2026-12-12 13:17","who":"you","text":"Marta's doing carols, we're not"}
+{"at":"2026-12-12 13:17","who":"jarvis","text":"Noted."}
+{"at":"2026-12-14 07:47","who":"you","text":"ice on the step?"}
+{"at":"2026-12-14 07:47","who":"jarvis","text":"Likely, careful."}
+{"at":"2026-12-15 11:00","who":"you","text":"best month ever at the shop, two thousand one hundred"}
+{"at":"2026-12-15 11:00","who":"jarvis","text":"£2,100, a record."}
+{"at":"2026-12-17 10:33","who":"you","text":"cards, I haven't written any"}
+{"at":"2026-12-17 10:33","who":"jarvis","text":"There's still time."}
+{"at":"2026-12-19 11:17","who":"you","text":"Harlow's was carnage, never again till January"}
+{"at":"2026-12-19 11:17","who":"jarvis","text":"You still need sprouts."}
+{"at":"2026-12-21 16:47","who":"you","text":"shortest day, feels it"}
+{"at":"2026-12-21 16:47","who":"jarvis","text":"It is today."}
+{"at":"2026-12-22 16:00","who":"you","text":"wrap the blanket... no, not wrap, wash it. Gran's one"}
+{"at":"2026-12-22 16:00","who":"jarvis","text":"Cool wash, dry flat."}
+{"at":"2026-12-24 19:17","who":"you","text":"first Christmas Eve with three of us"}
+{"at":"2026-12-24 19:17","who":"jarvis","text":"Enjoy every bit."}
+{"at":"2026-12-27 15:17","who":"you","text":"what day is it even"}
+{"at":"2026-12-27 15:17","who":"jarvis","text":"Sunday the twenty seventh."}
+{"at":"2026-12-29 09:17","who":"you","text":"tidy the downloads folder, don't delete anything"}
+{"at":"2026-12-29 09:18","who":"did","text":"sorted ~/Downloads into subfolders, nothing deleted"}
+{"at":"2026-12-30 10:00","who":"you","text":"nearly a year of this. what's the weather"}
+{"at":"2026-12-30 10:00","who":"jarvis","text":"Frosty, one degree."}

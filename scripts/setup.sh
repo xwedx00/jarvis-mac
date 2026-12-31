@@ -62,7 +62,8 @@ core() {
     quiet "Fetching the Blood compiler (150 MB)" scripts/get_blood.sh
     quiet "Building the core" scripts/build_core.sh
   fi
-  place build/dist/jarvis-core "$B/jarvis-core"; place screen "$B/screen"; ln -sf jarvis-core "$B/jarvis"
+  place build/dist/jarvis-core "$B/jarvis-core"; place screen "$B/screen"; cp core/settings.schema.json "$B/settings.schema.json"
+  mkdir -p "$B/screen/docs"; cp docs/SETTINGS.md "$B/screen/docs/SETTINGS.md"; ln -sf jarvis-core "$B/jarvis"
   mkdir -p "$HOME/.local/bin"; ln -sf "$B/jarvis" "$HOME/.local/bin/jarvis"
 }
 app() { [ -n "${READY:-}" ] || quiet "Building the app (about 4 min)" app/build.sh; mkdir -p "$HOME/Applications"; place build/dist/Jarvis.app "$A"; }

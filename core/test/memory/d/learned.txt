@@ -1,0 +1,129 @@
+=== job 1
+2 | user | day rate | three hundred and fifty | | pay rate money fee charge work income price
+3 | Dex | helps with | shop stuff | 2026-01-03 | shop helper visit colleague partner worker
+4 | user | stock sheet | the Meeple and Moor one, not the old one | | spreadsheet inventory stock list shop file sheet
+5 | user | shipping charge | three ninety five flat | | postage delivery fee price shipping cost
+8 | Fernway Cycles | client status | new client | 2026-01-06 | customer account business client company firm
+8 | Sam Whitlock | contact at | Fernway Cycles | 2026-01-06 | client customer contact person guy name
+9 | Sam Okafor | plays | guitar in the band | | bandmate musician guitarist friend music band
+16 | Imogen | midwife appointment | midwife on the 14th | 2026-01-14 | appointment pregnancy clinic scan reminder maternity
+17 | Imogen | baby due date | the eighteenth of September | 2026-09-18 | pregnancy due birth date baby expected
+18 | pregnancy announcement | timing | not saying till twelve weeks | | secret news keep quiet tell timing
+19 | Shona | job | the midwife | | nurse midwife name pregnancy Imogen appointment
+20 | Jo | relation | my sister | | sister sibling family relative Christmas
+25 | Lumen Yoga | client status | signed | 2026-01-22 | customer retainer contract client signed business
+25 | Greta | contact at | Lumen Yoga | | contact person client account manager named
+25 | Lumen Yoga | retainer | monthly retainer, site and newsletter | 2026-01-22 | monthly contract website newsletter service fee
+=== job 2
+3 | Marek Zielinski | hired for | kitchen and bathroom | | builder tradesman flat renovation contractor kitchen
+7 | user | mother | Mum | | mum family parent lunch relative
+8 | Theo | works at | pulling pints at the Anchor | | pub bar bartender barman job friend
+13 | user | favourite board game | Azul | | games favourite like personal fave board
+15 | user | VAT registered | not VAT registered | | tax business invoice pounds quote company
+16 | newsletter discount | code | HERON10, ten percent | | promo coupon offer discount newsletter sale
+17 | SPRING5 | status | keep for later, don't switch it on | | promo discount code saved offer off later
+18 | Priya at Harbourside Dental | job | practice manager | | dentist clinic contact role practice Priya
+18 | Harbourside Dental | status | want a quote | 2026-02-09 | dentist client quote prospect practice business
+19 | Harbourside Dental | quote length | eight ish | 2026-02-09 | days work estimate job size quote length
+22 | user flat | floor | the third | | flat apartment delivery storey address home
+23 | cat | avoid | lilies | | flowers plants toxic pet bad lily
+24 | Imogen | likes | tulips | | flowers favourite gift loves likes tulip
+=== job 3
+1 | boiler | problem | knocking noise | | heating fault boiler repair noise service
+4 | Marta | sings | laughed so much she couldn't sing | | singer vocals band singing voice laughed
+6 | user | string gauge | Forty five to one oh five | | strings gauge guitar bass set gauge
+8 | Imogen | allergy | walnuts | | allergic food nuts pesto diet medical
+9 | user | allergy | allergic to penicillin | | allergic medicine drugs health medication allergy
+10 | user | coffee brand | not the Harlow's own brand | | coffee brand shopping preference drink good
+11 | Greta | newsletter day | Tuesdays or Thursdays | | newsletter schedule day unsure weekly email
+12 | Stowaway locker | location | Stowaway on Mill Road, unit B14 | 2026-02-27 | locker storage kitchen unit place
+14 | Sam Whitlock | wants | booking page live by Easter | | client deadline website project booking
+15 | Imogen | twelve week scan | everything fine | 2026-03-04 | pregnancy scan result baby health check
+19 | booking page | status | on staging | 2026-03-10 | website test link environment preview
+20 | Sam Whitlock | requested | wants the button bigger | 2026-03-11 | client feedback design change button website
+21 | Imogen | works at | Northgate Physio | 2026-03-16 | job new physio work starting employer
+=== job 4
+1 | user | parking permit number | PK dash 7731 | | parking permit renewal car permit number renewal
+4 | user | kitchen worktops | oak worktops, not the laminate | 2026-03-21 | kitchen worktop countertop material decision laminate oak
+5 | oak worktops | quoted price | four hundred and something | 2026-03-21 | price quote cost oak Marek estimate worktop
+5 | Timberline | supplies | the oak | | supplier wood company oak timber worktops
+10 | user | favourite takeaway | Thai from Lotus | 2026-03-28 | takeaway food restaurant favourite curry dinner Lotus
+11 | user | usual order | green curry | | takeaway food order usual favourite curry
+12 | user | day rate | four hundred | 2026-04-01 | pay rate money fee charge work income price
+13 | Lumen Yoga | retainer | the retainer stays as it is | 2026-04-01 | retainer unchanged monthly contract stays client
+14 | booking page | status | live | 2026-04-03 | website deadline Easter done published launch
+16 | Biscuit | vet appointment | booster on the 9th at half ten | 2026-04-09 | vet pet booster appointment cat health
+18 | Sam Whitlock | says | bookings are coming in | 2026-04-13 | client bookings news update Fernway
+19 | Imogen | baby due date | the twenty fourth of September now | 2026-09-24 | pregnancy due date moved birth baby changed
+20 | Imogen | baby is | a girl | 2026-04-15 | baby girl daughter sex pregnancy
+21 | nursery | colour | the sage one wins, it's called Mizzle | 2026-04-19 | room paint colour decision baby nursery sage
+22 | hallway | paint | staying that boring white | 2026-04-19 | hall paint colour decision white house
+=== job 5
+2 | Sam Okafor | wants | a new chorus on the second song | | song chorus band music lyrics request
+3 | user | bass guitar | the Jazz | | instrument jazz bass buzzing guitar repair
+4 | Soundsmith | repair quote | the frets, seventy quid | 2026-05-06 | repair fix bass frets price ready shop
+5 | Theo | works at | thinking of quitting the Anchor | | pub bar job quitting leaving Anchor bartender
+6 | user | kitchen sockets above worktop | five, not three | 2026-05-03 | sockets electrics kitchen count plugs worktop outlet
+11 | Lumen Yoga | wants | a booking widget too | | booking widget web website request client
+12 | Lumen Yoga | booking widget quote | separate, definitely separate | | quote pricing separate retainer booking widget billing
+13 | Herons | rehearsal place | Foundry Yard, unit 7 | 2026-05-12 | rehearsal band practice room location unit moved
+22 | Old Ferry | gig | went great, we played Lanternfish twice | 2026-05-23 | gig concert show played performance venue band
+25 | user | boiler servicer | Hale Heating | 2026-05-26 | heating boiler service plumber company book
+=== job 6
+2 | user | shipping charge | four fifty now | 2026-06-02 | postage delivery fee price shipping cost raised
+5 | Hale Heating | boiler appointment | moved to the sixteenth | 2026-06-16 | boiler appointment heating service date visit
+8 | Gran | phone number | +386 40 118 764 | 2026-06-08 | number phone mobile contact new
+12 | Harbourside Dental | quote length | eight days in July | | work job booked days July dates
+14 | Cascadia | price | twenty nine | 2026-06-16 | product price drop cheaper stock sell
+15 | user | favourite board game | Heat | | games favourite like new board Azul
+19 | Hale Heating | boiler appointment | came, pump's on its way out | 2026-06-23 | boiler pump fault repair heating visit failing
+20 | Hale Heating | boiler quote | one eighty fitted | 2026-06-23 | quote price cost estimate fitted repair boiler
+22 | user | favourite takeaway | Kumo | 2026-06-26 | takeaway food favourite restaurant officially Lotus ramen
+25 | Marek Zielinski | status | told not to come back | 2026-07-01 | builder dismissed fired sacked ended contract
+=== job 7
+1 | Alan Dunmore | referred by | Theo's cousin | 2026-07-01 | builder contact recommended knows referral new
+3 | Alan Dunmore | role | our builder now | 2026-07-06 | builder starts work job contractor
+7 | user | bathroom tiles | the dark green ones | 2026-07-09 | tiles colour bathroom green choice decision
+8 | user | tile supplier | Tilehouse, not Brightmans | 2026-07-09 | tiles shop supplier store buy bathroom
+11 | car seat | recommended by Priya Shah | the Nestor Cub | 2026-07-12 | car seat baby recommendation Priya product
+11 | Priya Shah | antenatal class | she's in our class | | classmate friend group class Priya antenatal
+11 | Priya Shah | baby due date | her due date's in October | | due date birth baby October pregnancy
+12 | Gran's blanket | colour | yellow | 2026-07-18 | blanket gift baby colour Gran
+14 | user | hospital | St Brigid's, not the General | 2026-07-21 | hospital birth maternity delivery place bag
+23 | EP | recording | Low Tide studio in November maybe | | album record studio Marta music plan
+=== job 8
+1 | Lumen Yoga | retainer | ending the retainer at the end of the month | 2026-08-31 | retainer ending end cancel contract stopping
+1 | Greta | moving to | some platform thing | 2026-08-05 | leaving job moving platform contact Lumen
+4 | Theo | works at | teaching assistant job at Hillcrest Primary | | teaching assistant school job Hillcrest primary new
+6 | Tidewell | client status | river charity, two days a week from September | | client charity river new customer work days
+6 | Jo at Tidewell | role | contact | | contact person Tidewell charity name
+9 | Jo | visit | flying in from Lisbon on the eleventh of October | 2026-10-11 | sister visit flight Lisbon baby arrive meet
+10 | kitchen | status | it's actually in | 2026-08-20 | kitchen fitted done installed finished
+11 | grout | colour | grey | 2026-08-22 | grout colour bathroom tiles decision tiles
+14 | Stowaway locker | status | emptying the locker on Saturday, cancel Stowaway after | 2026-08-29 | locker storage cancel subscription kitchen empty
+15 | Stowaway locker | status | the locker's empty | 2026-08-29 | locker empty cleared storage done
+16 | Lumen Yoga | client status | last invoice sent, end of an era | 2026-08-31 | invoice client ending finished final billing
+17 | Tidewell | work start | first day | 2026-09-01 | charity started first day work begin
+17 | CMS password | stored in | the password manager | | login credentials website password storage manager
+20 | Alan Dunmore | bathroom finish | done by the twelfth | 2026-09-12 | bathroom builder finish date works
+23 | Imogen | work status | on leave from today | 2026-09-08 | leave work job maternity time off
+24 | Alan Dunmore | bathroom finish | bathroom finished | 2026-09-12 | bathroom finished done builder completed
+=== job 9
+2 | Wren Odette | born | quarter past four in the afternoon | 2026-09-21 | baby daughter born birth girl arrived
+3 | Wren Odette | birth weight | Three point four kilos | 2026-09-21 | weight kilos born baby weighed
+5 | Wren Odette | status | home now | 2026-09-25 | home baby discharged back at
+8 | Dex | covers | all the shop parcels for two weeks | 2026-09-30 | parcels shop cover helping two weeks
+9 | user | day rate | four fifty, new quotes only | 2026-10-01 | pay rate money fee price increase quotes
+12 | Jo | visit | here, holding Wren | 2026-10-11 | sister visit baby family staying
+14 | Sam Whitlock | wants | gift vouchers on the site | 2026-10-15 | client request feature website vouchers gift
+16 | Bea | role | health visitor, she's called Bea | 2026-10-23 | health visitor nurse baby check clinic visit
+20 | Herons | rehearsal place | St Anne's church hall, Thursdays | 2026-11-05 | rehearsal band practice hall location moved Thursday
+23 | EP | recording | pushed to February | | album record studio delayed date moved
+24 | Low Tide studio | deposit | Hundred and fifty | 2026-11-09 | deposit payment studio money fee recording
+25 | Gran | visit | in spring, April she says | | visit family coming spring April
+=== job 10
+2 | tax return | deadline | the 31st of January | 2027-01-31 | tax reminder HMRC self-assessment deadline filing date
+3 | Priya at Harbourside Dental | wants | a January maintenance thing | | maintenance dentist client work quote January contract
+5 | SLEIGH15 | discount | fifteen percent, on the first of December | 2026-12-01 | promo code Christmas shop discount sale
+6 | shop | black friday | not doing it | 2026-11-27 | sale discount promotion decision Black Friday
+14 | user | household | three of us | 2026-12-24 | family baby people members partner household

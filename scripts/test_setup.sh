@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."; W=$(mktemp -d); BASHX=${BASHX:-bash}
 mkdir -p "$W/fake" "$W/home" "$W/repo"; git ls-files -co --exclude-standard scripts install.sh uninstall.sh | tar -cf - -T - | tar -xf - -C "$W/repo"
-mkdir -p "$W/repo/screen" "$W/repo/app"; echo page > "$W/repo/screen/index.html"
+mkdir -p "$W/repo/screen" "$W/repo/app"; echo page > "$W/repo/screen/index.html"; mkdir -p "$W/repo/core" "$W/repo/docs"; cp core/settings.schema.json "$W/repo/core/"; cp docs/SETTINGS.md "$W/repo/docs/"
 f() { cat > "$W/fake/$1"; chmod +x "$W/fake/$1"; }
 f uname <<<'#!/bin/sh
 echo "Darwin arm64"'

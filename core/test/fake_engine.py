@@ -127,6 +127,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def chat(self, body):
         r = rule_for(body)
+        if r.get("mute"):
+            time.sleep(r["mute"])
+            return
         if "status" in r: return self.answer(r["status"], {"error": {"message": r.get("text", "refused")}})
         end = time.time() + r.get("wait", 0)
         while time.time() < end:

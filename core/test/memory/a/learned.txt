@@ -1,0 +1,160 @@
+=== job 1
+3 | user | hourly rate | seventy eight an hour | | rate price charge fee pay quote
+8 | studio door | door code | four four seven one | | entry keypad access lock code studio
+9 | user | favourite lunch place | Olive and Ash | | restaurant favourite eat food liking
+12 | user | phone number | 0160 448 902 | | contact telephone number invoice mobile
+13 | Pia | dentist | Doctor Brandt | 2026-01-20 | child kids teeth appointment daughter
+17 | user | car | green Skoda | | vehicle automobile drive rattle
+20 | user | dentist | Doctor Sayeed | | own teeth dental appointment
+22 | Marta (climbing) | works at | pharmacy on Hollis Road | | friend climbing pharmacist job colleague
+24 | Lindqvists | terrace deadline | done before Easter | | client garden project timing
+25 | bike lock | combination | three one eight | | code padlock bicycle lock
+=== job 2
+4 | user | thyroid dose | fifty micrograms | | medicine medication tablets health dose morning
+5 | home wifi | network name | mossy gate 19 | | internet password router network
+6 | Kasper | moving to | might move to Ghent | | friend son move city Belgium
+10 | Emil | swimming day | Wednesdays | | child son kids lessons pool sport
+12 | Pia | allergy | hazelnuts, not peanuts | | allergic food nuts child daughter form
+13 | Mrs Okonjo-Bell | garden | gravel garden, no lawn | | client customer design wants lawn
+17 | Tobias | birthday dinner | Trattoria Lupa | 2026-02-14 | celebration party restaurant table son
+19 | user | vet | Doctor Amari at Fern Lane | | veterinarian animal pet clinic dog
+20 | Tobias | opinion of Lupa | liked Lupa, a bit loud | | restaurant likes dislikes place opinion
+23 | Marta Quill | contact | prefers email, never phone | | school teacher contact email phone reach
+24 | Kasper | moving to | Ghent, for real, in March | 2026-03-01 | friend move city Belgium
+24 | Kasper | job | the print museum | | work employer career museum
+=== job 3
+6 | user | interest | birdwatching | | hobby birds hobbies nuthatch pastime
+7 | Harbour school courtyard | contact | Marta Quill | | project client school brief contact
+9 | Harbour school courtyard | budget | thirty two thousand | | money cost funding spend courtyard
+11 | user | passport expiry | third of November twenty twenty seven | 2027-11-03 | passport id document expires travel
+14 | council pocket park presentation | date | twelfth of June | 2026-06-12 | meeting council event presentation date
+15 | user | sourdough starter | Gerald | | bread baking pet named starter
+16 | Hannelore | birthday | the ninth of April | 2026-04-09 | friend birthday date present
+16 | Hannelore | wants | a proper pair of secateurs | | gift present wish garden friend
+18 | user | knee injury | knee, from bouldering on Saturday | 2026-03-07 | health sore pain physio injury
+20 | user | physio | Jonah Reyes | | physiotherapist therapist knee treatment
+20 | Marta Sorensen | knows user from | climbing | | friend climbing partner social
+22 | Pia | tooth | wobbly | | child daughter teeth dentist health
+23 | user | Lisbon trip | conference in April, fly the sixteenth | 2026-04-16 | travel trip flight conference abroad
+24 | Tobias | allotment plot | plot number twenty three | | garden plot allotment vegetables son husband
+=== job 4
+2 | Pia | instrument | clarinet, not violin | | music learning lessons child daughter
+3 | Fennimore gravel quote | quoted | twelve hundred | | price estimate client gravel cost
+8 | Kasper | lives in | Ghent, 8 Sint-Veerle lane, flat 3 | | home address flat residence son friend
+11 | mum | gift | Japanese secateurs | | mother present ordered family gift
+14 | mum | likes | secateurs | | mother loves gift present liking
+16 | user | talk | rain gardens, the seventeenth at three | 2026-04-17 | event speaking presentation conference
+17 | user | hotel | Casa Marmelo, near the river | | accommodation stay lodging Lisbon booked
+18 | Ursel | minds | the kids one of the days | | grandmother childcare babysitting family
+19 | Beatriz Fonte | wants | to collaborate | | collaborator partner contact project talk
+23 | climbing gym locker | number | fifty seven | | locker gym key code climbing
+25 | user | car inspection | failed, welding more than it's worth | | vehicle MOT repair scrap failed
+=== job 5
+2 | Harbour school courtyard | review | moved to Monday | 2026-04-27 | meeting review schedule date
+4 | Harbour school courtyard | review feedback | wants more shade | | feedback design school shade
+8 | Mrs Okonjo-Bell | fence | hazel hurdles, one metre twenty high | | boundary garden height wood spec
+10 | Mrs Okonjo-Bell | wants | a bird bath too | | garden feature wish birds client
+12 | van | type | grey Kangoo, second hand | 2026-05-09 | vehicle car transport used
+13 | van | registration | ends in seven KD | | plate number car licence
+14 | van | insurance | Alder Mutual | | insurer insured cover policy company
+15 | Marta (climbing) | works at | leaving pharmacy, applied to botanical garden | | job pharmacy leaving career applied
+16 | user | knee injury | much better, Jonah says two more sessions | | health physio recovery sore
+18 | Emil | dentist check | just a check, July some time | | child son dental appointment
+20 | council pocket park presentation | date | nineteenth of June | 2026-06-19 | meeting presentation moved council date
+21 | council pocket park presentation | contact | Mr Dunmore | | council officer person contact
+22 | user | medication | cetirizine, one a day | | pill tablets hay fever antihistamine daily
+23 | Emil | party | thirtieth at the wall | 2026-05-30 | birthday celebration party son child
+24 | Lindqvists | wants | a water feature | | client pond garden feature
+=== job 6
+2 | user | thyroid dose | seventy five now not fifty | | medicine dose medication change tablets
+3 | user | blood test | again in August | | health medical lab check appointment
+6 | Marta | job | education officer, botanical garden, starts July | | new work role career garden
+7 | user | hourly rate | eighty five, new quotes only | 2026-06-01 | rate price charge fee quotes
+8 | Osric | works for | Fennimore's gardener | | gardener contact nice man client slow
+10 | user | cabin booking | Lake Orra, second to sixteenth of August | 2026-08-02 | holiday lake stay booked accommodation trip
+11 | Mrs Pettersen | rents | the cabin | | landlord owner rents lake host
+12 | Pia school gate | code | 6620, for late pickup | | access entry code school pickup gate
+13 | council pocket park presentation | date | third of July now, two o'clock | 2026-07-03 | meeting moved council presentation time
+14 | Harbour school courtyard | planting | rowan trees, three of them | | trees planting design courtyard
+15 | Ursel | relation | Tobias's mum | | mother-in-law family Tobias's mother
+15 | Ursel | visit | coming to stay in July | | guest family visit stay mother
+16 | user | favourite lunch place | Mamma Tuk on Bell Street | | restaurant favourite Thai eat food liking
+19 | Beatriz | visit | wants to visit in September | | visitor contact collaborator visit
+20 | user | accountant | Gwen Halloran | | accounting tax finance bookkeeper quarter
+22 | Fennimore | project status | paused everything, money reasons | | client project pause halt money
+23 | Fennimore | project status | on hold | | client project paused hold
+=== job 7
+1 | Emil | favourite dinosaur | ankylosaurus | | child son dinosaur likes toy favourite
+2 | council pocket park presentation | outcome | Dunmore liked it, want fewer benches | | feedback council review reaction
+4 | Marta Sorensen | works at | botanical garden | 2026-07-06 | new job colleague friend climbing education
+5 | Brackwater | owner | Silas Ndlovu, a winery | | client winery owner vineyard business
+6 | Ursel | visit | arrives Saturday on the train | 2026-07-11 | mother guest arrival train stay
+9 | Brackwater | first visit | Wednesday, half an hour drive | 2026-07-15 | site meeting appointment winery visit
+11 | Brackwater | site | floods at the bottom corner | | drainage water flooding land problem
+12 | van | fuel | diesel | | petrol gas fuel type vehicle
+15 | user | blood group | A negative | | medical health form type
+16 | spare key | holder | Mrs Abara next door | | neighbour house access key keeps
+18 | app | name | Bedline | | product project title brand called
+21 | Kasper | visit | coming to the lake, second week | | friend visit stay lake holiday
+23 | cabin | wifi | heron kettle 42 | 2026-08-02 | internet password network lake
+24 | cabin | key box code | 0934 | 2026-08-02 | access lockbox entry key code
+=== job 8
+2 | Kasper | diet | vegetarian, again | | food vegetarian eating meals
+6 | Emil | injury | stung by a wasp, not bee | | sting bite health child son
+9 | user | blood test | Friday at eight fifteen | 2026-08-21 | medical appointment test health lab
+12 | Brackwater | bottom corner | a metre lower | | site land level flood drainage
+13 | user | thyroid dose | sixty two and a half micrograms now | | medicine dose tablets change health
+15 | user | studio | Copper Lane, number fourteen, above the framer | | workspace office address place rented
+16 | user | move to studio | first of September, if the lease goes through | 2026-09-01 | moving date lease studio
+17 | user | studio | got the keys to Copper Lane | 2026-09-01 | keys moving premises studio
+18 | studio door | door code | 2096 | | entry keypad access lock code
+20 | user | invoice address | 14 Copper Lane | | address billing business office
+21 | user | phone number | 0160 771 315, work phone | | contact telephone work mobile number
+25 | Pia | clarinet teacher | Mr Vantongeren | 2026-09-07 | music lessons teacher child daughter
+=== job 9
+1 | Harbour school courtyard | planting | rowans planted by the kids | | trees planting kids school courtyard
+3 | Pia | dentist | Doctor Brandt | 2026-10-08 | appointment child daughter teeth orthodontist
+4 | user | dentist | Doctor Sayeed | 2026-10-14 | appointment own teeth dental
+6 | Tobias | job | head of the lab | | promotion work role career
+9 | user | instrument | cello | | music playing hobby practice
+10 | Beatriz | suggested | a book of rain gardens | | collaborator idea book project suggestion
+12 | Noor | is | Pia's friend | | friend child sleepover guest
+13 | Lindqvists | water feature pump | Oase something | | pond pump equipment garden fountain
+14 | Pia | dentist | moved to the fifteenth | 2026-10-15 | appointment moved date child teeth
+15 | user | trip to Ghent | train leaves the twenty ninth | 2026-10-29 | travel train trip Ghent
+16 | user | trip to Ghent | eight fifty two | 2026-10-29 | train time travel departure
+17 | Mrs Okonjo-Bell | fence | hurdles are in, look great | | fence installed hurdles garden client
+18 | Harbour school courtyard | plaque | with my name | | school plaque recognition honour
+22 | Brackwater | walkthrough | moved to November | | site visit client date
+23 | Biscuit | weight | seventeen and a half | | dog pet health weight
+24 | user | crown | needed, lower left | | tooth dental teeth treatment
+25 | user | dentist follow-up | the second of December, ten thirty | 2026-12-02 | appointment dental follow up
+=== job 10
+1 | Pia | dentist | visit fine, no fillings | | child teeth check appointment daughter
+2 | user | favourite pen | brown fineliner, discontinued | | pen stationery likes writing favourite
+5 | Ursel | christmas | not coming this year, Austria | | Christmas family mother visit travel
+6 | Fen | role | dog walker, Mondays and Thursdays | | pet dog walks walker
+7 | Hannelore | hip operation | hip done in January | | hospital surgery operation friend health
+12 | Kasper | home | flat is tiny | 2026-10-30 | flat home lives small Ghent
+17 | Brackwater | rate | day rate, six hundred a day | | price rate charge fee day
+18 | Brackwater | walkthrough | the eighteenth | 2026-11-18 | site visit meeting date
+21 | Emil | allergy | nothing as far as we know | | allergies food health camp child
+23 | user | knee injury | fine, haven't thought about it in weeks | | health knee recovery sore
+24 | council pocket park presentation | benches | back to five | | furniture seats council Dunmore
+25 | Brackwater | pond | Silas wants the pond bigger | | water feature client size
+25 | Brackwater | walkthrough | done | | site visit meeting complete
+=== job 11
+2 | Pia | christmas wish | a microscope | | gift present wants child daughter
+3 | Emil | christmas wish | something with dinosaurs, a pterodactyl now maybe | | gift present wants dinosaur child
+4 | user | hourly rate | ninety two an hour from January | 2027-01-01 | rate price charge fee quotes
+5 | Bedline | users | first stranger user, in Norway | | app product customer launch Norway
+7 | Beatriz | wants | chapter one by February | | book writing deadline manuscript
+10 | user | crown | fitted | | tooth dental teeth done
+13 | studio wifi | network | copper dot 5512 | | internet password framer studio
+14 | user | mum visit | the twenty third | 2026-12-23 | mother family christmas arrival
+15 | Pia | concert | the eighteenth at six, St Olave's hall | 2026-12-18 | recital event school music hall
+20 | user | landlord | Mr Brannigan | | owner rent studio landlord
+23 | Silas | pond drawings | sent the drawings this morning | 2026-12-21 | drawings sent client pond revised
+24 | Hannelore | hip operation | the twelfth of January now | 2027-01-12 | hospital surgery operation friend
+=== job 12
+3 | user | climbing goal | the blue routes next year | | plan climbing goal aim routes bouldering

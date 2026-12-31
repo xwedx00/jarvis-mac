@@ -1,0 +1,13 @@
+namespace jarvis
+
+test "calls and thoughts written as text" {
+    for t in ["<tool_call>{\"name\": \"x\"}", "Sure.\n<tool_call>", " {\"name\": \"shell\"}", "<think>hm", "</tool_call>"] { assert is_garbled(t) }
+    for t in ["Use the <b> tag.", "{ \"a\": 1 }", "I think so."] { assert !is_garbled(t) }
+    assert may_become_garbled("<tool_c") && may_become_garbled("{\"na") && !may_become_garbled("") && !may_become_garbled("Hello")
+}
+
+test "what only looks and what changes something" {
+    for t in ["ls -la", "cat a | grep b", "grep -r x . 2>/dev/null", "git status", "git log -3", "npm test", "sed -n 1,5p a", "cargo check", "ls > /tmp/x"] { assert changes_something(t) == "" }
+    for t in ["echo x > a", "echo x >> a/b", "rm a", "cp a b", "sed -i s/a/b/ c", "git commit -m x", "npm install", "sh -c 'touch a'", "ls | tee a", "env A=1 rm b", "xargs rm", "a && mv b c"] { assert changes_something(t) != "" }
+    assert patience_ms(0) == 120_000 && patience_ms(30_000) > 3_000_000
+}

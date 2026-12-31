@@ -88,8 +88,10 @@ pub fn Core.tend_guard(mut c: Core) needs { World } {
     let w = c.work(now)
     let l = c.limits(w)
     c.balance.now = r.clone()
+    // What is decided counts as done, so nothing is decided while everything stands still.
+    if c.mic.still { return }
     let plan = decide(mut c.balance.guard, r, w, l)
-    if !c.mic.still { for a in plan.acts { c.act(a, plan.why, w) } }
+    for a in plan.acts { c.act(a, plan.why, w) }
     c.start_waiting(w, l, now)
     c.tell_memory(w, l)
 }

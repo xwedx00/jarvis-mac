@@ -73,6 +73,33 @@ pub fn deleted_paths(command: str) -> Option<Vec<str>> {
     .Some(out)
 }
 
+/// Whether a command uses this program to change this program. What only reads is free, and everything else asks, so a new
+/// word is safe by itself.
+fn changes_jarvis(command: str) -> bool {
+    let words = [std.text.lower(leaf(w)) for w in loose_words(command)]
+    for i in 0..words.len() {
+        if !(words[i] is "jarvis" | "jarvis-core") && !words[i].starts_with("jarvis-core-") { continue }
+        for k in i + 1..words.len() {
+            if words[k] is "jarvis" | "jarvis-core" { break }
+            if !(words[k] is "plugins" | "settings" | "models" | "memory") { continue }
+            let verb = ""
+            for n in k + 1..words.len() { if !words[n].starts_with("-") { verb = words[n].clone(); break } }
+            let reads = match words[k] { "plugins" | "models" => verb is "" | "list", "settings" => verb is "" | "list" | "get", _ => verb is "" | "list" | "search" | "check" | "export" }
+            if !reads { return true }
+            break
+        }
+    }
+    false
+}
+
+/// Whether a command names a hidden folder in a way that hides which one: with quotes, patterns or braces in it.
+fn names_hidden(command: str) -> bool {
+    let c = std.text.lower(command).replace("'", "").replace("\"", "").replace("\\", "")
+    for s in [".jarvis", "jarvis_home", "/.j*", "/.j?", "/.j[", "/.*", "/.?", "/.[", "/.{", "{.j"] { if c.contains(s) { return true } }
+    for w in c.replace("\n", " ").replace("\t", " ").split(" ") { for s in [".j*", ".j?", ".j[", ".*", ".?", ".["] { if w.starts_with(s) { return true } } }
+    false
+}
+
 /// Why a command needs a yes in every mode, or "". `deletes_outside` is what the caller found out about `deleted_paths`.
 pub fn Ground.always_asks(g: Ground, command: str, deletes_outside: bool) -> str {
     let words = [leaf(w) for w in loose_words(command)]
@@ -80,6 +107,8 @@ pub fn Ground.always_asks(g: Ground, command: str, deletes_outside: bool) -> str
     if words.contains("git") && words.contains("push") { return "Needs your yes every time: git push" }
     if deletes_outside || words.contains("-delete") { return "Needs your yes every time: it may delete outside the workspace" }
     let low = std.text.lower(command)
+    if changes_jarvis(command) { return "Needs your yes every time: it changes Jarvis" }
+    if names_hidden(command) { return "Needs your yes every time: it names a protected folder" }
     if low.contains(".ssh") || low.contains(".jarvis") || g.guarded.any({ f => low.contains(std.text.lower(f)) }) { return "Needs your yes every time: it names a protected folder" }
     let line = read_line(command)
     // What comes out of a pipe can't be read here.

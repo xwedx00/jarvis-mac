@@ -72,6 +72,8 @@ for bundle in "$BIN"/*.bundle; do [ -e "$bundle" ] && cp -R "$bundle" "$NEW/Cont
 if [ -x "$ROOT/build/dist/jarvis-core" ]; then
   cp "$ROOT/build/dist/jarvis-core" "$NEW/Contents/Resources/"
   cp -R "$ROOT/screen" "$NEW/Contents/Resources/screen"
+  cp "$ROOT/core/settings.schema.json" "$NEW/Contents/Resources/settings.schema.json"
+  mkdir -p "$NEW/Contents/Resources/screen/docs"; cp "$ROOT/docs/SETTINGS.md" "$NEW/Contents/Resources/screen/docs/SETTINGS.md"
   codesign --force --sign - "$NEW/Contents/Resources/jarvis-core"
 fi
 

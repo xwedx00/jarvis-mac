@@ -28,7 +28,8 @@ pub fn moment_from(s: str) -> Option<Moment> {
     if s.len() < 10 || !s.is_char_boundary(10) { return .None }
     let d = std.time.parse_date(s[..10]) ?? return .None
     let minute: u64 = if s.len() >= 16 { minute_at(s, 11) ?? return .None } else { 0 }
-    .Some(Moment { day: std.time.days_from_civil(d), minute })
+    let day = std.time.days_from_civil(d)
+    if day < 0 || day > DAY_MOST { .None } else { .Some(Moment { day, minute }) }
 }
 
 priv fn minute_at(b: [u8], at: u64) -> Option<u64> {
@@ -543,6 +544,7 @@ priv fn collect_hits(t: Tally, rows: [u8], month: u64, first: i64, before: Momen
 
 // --- All days ---
 
+@derive(Copy)
 priv struct Volume { month: u64, count: u64 }
 
 pub struct Days {

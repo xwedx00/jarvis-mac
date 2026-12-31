@@ -86,7 +86,7 @@ pub struct Limits {
     pub workers: u64 = 4
     /// The rest after each token in an emergency.
     pub rest_ms: u64 = 50
-    pub server_idle_ms: u64 = 300_000
+    pub server_idle_ms: u64 = 30_000
     pub freeze: bool = true
     pub pause: bool = true
     /// An unknown tool that is larger than this and only grows is taken for a leak.
@@ -494,7 +494,7 @@ priv fn Guard.emergency(mut g: Guard, w: Work, l: Limits, m: Now) -> Plan {
     g.step = m.at
     if w.model == .Big && g.rest == 0 && l.rest_ms > 0 && !w.user_waits { g.rest = l.rest_ms; acts.push(.Rest(l.rest_ms)) }
     let before = acts.len()
-    for t in w.tools { if t.kind == .Server && !g.is_paused(t.pid) && t.idle_ms >= 10_000 { acts.push(.Pause(t.pid)); g.paused.push(Paused { pid: t.pid, cause: .Idle }) } }
+    for t in w.tools { if t.kind == .Server && !g.is_paused(t.pid) && t.idle_ms >= l.server_idle_ms { acts.push(.Pause(t.pid)); g.paused.push(Paused { pid: t.pid, cause: .Idle }) } }
     if acts.len() > before { return Plan { acts, why: "macOS is out of memory; servers that nobody uses are paused" } }
     let can_sleep = w.model != .None && !w.changing && !w.user_waits
     if can_sleep && lasted(g.unwanted, m.at, 30_000) { return g.then(move acts, g.change_model(.None, w, l, m, "macOS is out of memory and I have nothing to do; the model sleeps")) }

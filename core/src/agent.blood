@@ -41,6 +41,7 @@ pub struct Agent {
     pub turns: u64 = 0
     /// Turns since somebody said something to it.
     pub alone: u64 = 0
+    pub counted: Counted = Counted {}
     pub tokens: u64 = 0
     pub priority: u64 = 5
     /// Whether it answers words of the user.

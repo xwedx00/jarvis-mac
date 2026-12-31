@@ -24,6 +24,7 @@ test "days that a question speaks of" {
         assert span_words(m, "may I ask what this costs") == "none"
         assert span_words(m, "every Tuesday I swim") == "none"
         assert span_words(m, "is it on the 31st of February") == "none"
+        assert span_words(m, "9223372036854775807 weeks ago") == "none"
     }
 }
 
@@ -132,6 +133,58 @@ test "learning goes on where it stopped and leaves out what was forgotten" {
         assert m.learn_job_at(clock_at("2026-01-08 22:00")).is_none()
         let again = Memory.open_at("/m", clock_at("2026-01-09 09:00"))
         assert again.learn_job_at(clock_at("2026-01-09 09:00")).is_none()
-        assert again.core_at(clock_at("2026-01-09 09:00")) == ""
+        assert again.core_at(clock_at("2026-01-09 09:00")) == "sibling: Ilse\n"
+    }
+}
+
+test "what stands in the conversation isn't said again" {
+    provide { std.sys.MemFs } {
+        let m = Memory.open_at("/m", clock_at("2026-03-01 09:00"))
+        talk_line(mut m, "2026-03-01 09:00", .You, "the spare key is with Mrs Abara")
+        for k in 0..20 { talk_line(mut m, "2026-03-01 10:10", .You, "bread and butter number $k") }
+        let ask = "who has the spare key?"
+        assert m.hint_at(ask, clock_at("2026-03-01 11:00")).contains("Abara")
+        m.began = .Some(clock_at("2026-03-01 08:30"))
+        assert m.hint_at(ask, clock_at("2026-03-01 11:00")) == ""
+        assert m.recall_at("{\"words\":\"spare key\"}", clock_at("2026-03-01 11:00")).text.contains("Abara")
+        m.began = .Some(clock_at("2026-03-01 10:30"))
+        assert m.hint_at(ask, clock_at("2026-03-01 11:00")).contains("Abara")
+    }
+}
+
+/// Texts that nobody says but that arrive all the same.
+priv fn nasty(mut x: u64) -> str {
+    let parts: Vec<str> = ["", " ", "\n", "\n  ", "é", "ß", "\u{1f600}", "\u{0}", "日本語", "'s", "it's", "''", "3.", ".5", "62.5", "twenty", "one", "twenty one", "the 31st of February", "last", "week", "ago", "0 days ago", "99999999999999999999", "18446744073709551615 weeks ago", "9223372036854775807 weeks ago", "10:42 you: ", "# 2026-01-01", "before", "May", "Monday the 99th", "who", "?", "phone number", "code", "|", "\"", "\\", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "Marta", "MARTA", "in", "spring", "\u{301}", "Ã", "-", "forget"]
+    let out = ""
+    let n = x % 9
+    for _ in 0..n + 1 {
+        x = (x * 6364136223 + 1442695041) % 1_000_000_007
+        out.push(parts[x % parts.len()])
+        if x % 3 != 0 { out.push(" ") }
+    }
+    out
+}
+
+test "nothing that is said can stop the program" {
+    provide { std.sys.MemFs } {
+        let m = Memory.open_at("/m", clock_at("2026-02-27 09:00"))
+        let x: u64 = 12345
+        for k in 0..600 {
+            let text = nasty(mut x)
+            let when = Moment { day: clock_at("2026-02-27").day + (k / 100).to_i64(), minute: k % 1440 }
+            let hint = m.hint_at(text, when)
+            assert tokens_of(hint) <= 125
+            assert m.note_at(if k % 2 == 0 { .You } else { .Jarvis }, text, when)
+            if k % 7 == 0 { let _ = m.recall_at("{\"learn\":{\"subject\":${q(nasty(mut x))},\"relation\":${q(nasty(mut x))},\"value\":${q(text)}}}", when) }
+            if k % 11 == 0 { let _ = m.recall_at("{\"words\":${q(text)}}", when) }
+            if k % 50 == 0 { let _ = m.recall_at("{\"forget\":${q(text)}}", when) }
+            if k % 97 == 0 { if m.learn_job_at(when) is .Some(job) { let _ = m.learned(job, "1 | ${nasty(mut x)} | ${nasty(mut x)} | ${job.lines[0].text}\n${nasty(mut x)}") } }
+            let _ = m.recall_at(nasty(mut x), when)
+        }
+        while m.tend() {}
+        let again = Memory.open_at("/m", clock_at("2026-03-05 09:00"))
+        while again.tend() {}
+        assert again.days.count() == m.days.count()
+        assert m.core_at(clock_at("2026-03-05 09:00")) == again.core_at(clock_at("2026-03-05 09:00"))
     }
 }

@@ -1,0 +1,180 @@
+namespace jarvis
+
+// Measures the memory with made-up years of talk; `run.sh` builds and starts it. Not part of the program.
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        match a[0] {
+            "jobs" => jobs(a[1]),
+            "speed" => speed(a[1], a[2]),
+            "recall" => recall_all(a[1], a[2], a[3]),
+            _ => measure(a[1], a[2]),
+        }
+    }
+}
+
+/// Writes the learning jobs of a set, about a fortnight each.
+fn jobs(set: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let w = Words.new()
+    let fs = Facts.open("/nonexistent", w)
+    let lines: Vec<LearnLine> = []
+    let asked = ""
+    let n: u64 = 0
+    let out = "$LEARN_SYSTEM\n"
+    let all = [l.clone() for l in read_or_empty("$set/talk.jsonl").split("\n") if !l.is_empty()]
+    for k in 0..all.len() {
+        let text = field_text(all[k], "text")
+        if field_text(all[k], "who") == "you" { if may_state(text) || (asked.ends_with("?") && !text.ends_with("?")) { lines.push(LearnLine { at: moment_from(field_text(all[k], "at")) ?? return 1, text, asked: if asked.ends_with("?") { asked.clone() } else { "" } }) }; asked = "" } else { asked = text }
+        if lines.len() == 25 || k + 1 == all.len() {
+            n += 1
+            let j = fs.learn_job(std.mem.replace(mut lines, []), Moment { day: 0, minute: 0 }, w)
+            out.push("\n=== job $n\n${j.user}")
+        }
+    }
+    std.sys.Stdio.write_out(out) ?? ()
+    0
+}
+
+/// Replays a year: at each question the memory knows only what was said until then. Writes a line of JSON for each question,
+/// and one for each ordinary message that got a hint.
+fn measure(set: str, home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let talk = [l.clone() for l in read_or_empty("$set/talk.jsonl").split("\n") if !l.is_empty()]
+    let facts = [l.clone() for l in read_or_empty("$set/facts.jsonl").split("\n") if !l.is_empty()]
+    let asks = [l.clone() for l in read_or_empty("$set/questions.jsonl").split("\n") if !l.is_empty()]
+    asks.sort_by { a, b => field_text(a, "at").cmp(field_text(b, "at")) }
+    // With LEARN the facts come from what a model answered to the learning jobs.
+    let learn = std.sys.Env.var("LEARN").is_some()
+    let answers = read_or_empty("$set/learned.txt").split("=== job ")
+    let m = Memory.open_at(home, moment_from(field_text(talk[0], "at")) ?? return 1)
+    if std.sys.Env.var("Q") is .Some(x) { m.limits.question = std.num.parse_f64(x) ?? 0.4 }
+    if std.sys.Env.var("S") is .Some(x) { m.limits.statement = std.num.parse_f64(x) ?? 0.4 }
+    let t: u64 = 0
+    let f: u64 = 0
+    let out = ""
+    let asked = ""
+    let job: u64 = 1
+    let line_in_job: u64 = 0
+    let lines: Vec<LearnLine> = []
+    let quiet: u64 = 0
+    let quiet_tokens: u64 = 0
+    let statements: u64 = 0
+    let ns: u64 = 0
+    let kept: u64 = 0
+    let changed: u64 = 0
+    for a in asks {
+        let at = field_text(a, "at")
+        while t < talk.len() && field_text(talk[t], "at") <= at {
+            let who: Who = match field_text(talk[t], "who") { "you" => .You, "jarvis" => .Jarvis, _ => .Did }
+            let when = moment_from(field_text(talk[t], "at")) ?? return 1
+            let text = field_text(talk[t], "text")
+            if who == .You {
+                statements += 1
+                let h = m.hint_at(text, when)
+                if !h.is_empty() { quiet += 1; quiet_tokens += tokens_of(h); out.push("{\"ordinary\":${q(text)},\"hint\":${q(h)}}\n") }
+            }
+            let _ = m.note_at(who, text, when)
+            t += 1
+            if learn {
+                if who != .You { asked = text.clone(); continue }
+                if may_state(text) || (asked.ends_with("?") && !text.ends_with("?")) {
+                    line_in_job += 1
+                    while lines.len() < line_in_job { lines.push(LearnLine { at: when, text: "" }) }
+                    lines[line_in_job - 1] = LearnLine { at: when, text: text.clone(), asked: if asked.ends_with("?") { asked.clone() } else { "" } }
+                    let mine = ""
+                    if job < answers.len() { for l in answers[job].split("\n") { if l.contains("|") && (std.num.parse_u64(l.split("|")[0].trim()) ?? 0) == line_in_job { mine.push(l); mine.push("\n") } } }
+                    if !mine.is_empty() {
+                        let r = m.facts.learned(LearnJob { system: "", user: "", lines: lines.clone(), upto: when }, mine, m.days.words) catch { std.sys.IoError { .. } => return 1 }
+                        kept += r.kept.len()
+                        for x in r.asks { std.sys.Stdio.eprintln("asks: $x   <- $text") }
+                        for x in r.refused { std.sys.Stdio.eprintln("refused: $x   <- $text") }
+                    }
+                    if line_in_job == 25 { job += 1; line_in_job = 0; lines.clear() }
+                }
+                asked = ""
+                continue
+            }
+            while f < facts.len() && field_text(facts[f], "source") <= field_text(talk[t - 1], "at") {
+                let src = field_text(facts[f], "source")
+                let fact = Fact { subject: field_text(facts[f], "subject"), relation: field_text(facts[f], "relation"), value: field_text(facts[f], "value"), since: field_text(facts[f], "since"), source: src }
+                let _ = m.facts.keep(fact, true, m.days.words) catch { std.sys.IoError { .. } => return 1 }
+                f += 1
+            }
+        }
+        while m.tend() {}
+        let from = std.sys.Clock.now()
+        let h = m.hint_at(field_text(a, "q"), moment_from(at) ?? return 1)
+        ns += std.sys.Clock.now() - from
+        out.push("{\"n\":${field_number(a, "n")},\"hint\":${q(h)},\"tokens\":${tokens_of(h)}}\n")
+    }
+    let ended: u64 = 0
+    for x in m.facts.all { if !x.until.is_empty() { ended += 1 } }
+    std.sys.Stdio.eprintln("${m.facts.all.len()} facts, $ended of them ended; $statements ordinary lines, $quiet with a hint, $quiet_tokens tokens; ${ns / 1000 / asks.len()} us a question; ${m.days.count()} rows")
+    std.sys.Stdio.write_out(out) ?? ()
+    0
+}
+
+priv fn status_of(what: str) -> str needs { std.sys.Fs } { for l in read_or_empty("/proc/self/status").split("\n") { if l.starts_with(what) { return l[what.len() + 1..].trim() } }; "" }
+
+/// Opens a memory, makes what is missing, and times the questions of a set.
+fn speed(home: str, set: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let at = moment_from("2026-12-30 23:00") ?? return 1
+    let before = status_of("VmRSS")
+    let a = std.sys.Clock.now()
+    let m = Memory.open_at(home, at)
+    let b = std.sys.Clock.now()
+    let slices: Vec<u64> = []
+    while m.days.is_behind() { let x = std.sys.Clock.now(); let _ = m.tend(); slices.push((std.sys.Clock.now() - x) / 1000) }
+    let c = std.sys.Clock.now()
+    slices.sort()
+    let times: Vec<u64> = []
+    let notes: Vec<u64> = []
+    for round in 0..3 {
+        for l in read_or_empty("$set/questions.jsonl").split("\n") {
+            if l.is_empty() { continue }
+            let x = std.sys.Clock.now()
+            let h = m.hint_at(field_text(l, "q"), at)
+            times.push((std.sys.Clock.now() - x) / 1000)
+            let y = std.sys.Clock.now()
+            let _ = m.note_at(.Did, "looked something up, round $round, ${h.len()} letters", at)
+            notes.push((std.sys.Clock.now() - y) / 1000)
+        }
+    }
+    times.sort()
+    notes.sort()
+    let out = ""
+    for l in read_or_empty("$set/questions.jsonl").split("\n") {
+        if l.is_empty() { continue }
+        let h = m.hint_at(field_text(l, "q"), moment_from(field_text(l, "at")) ?? at)
+        out.push("{\"n\":${field_number(l, "n")},\"hint\":${q(h)},\"tokens\":${tokens_of(h)}}\n")
+    }
+    std.sys.Stdio.write_out(out) ?? ()
+    std.sys.Stdio.eprintln("$home: ${m.days.count()} pieces; open ${(b - a) / 1000} us; made ${slices.len()} indexes in ${(c - b) / 1000000} ms, slowest ${if slices.is_empty() { 0 } else { slices[slices.len() - 1] }} us; question median ${times[times.len() / 2]} us, 95% ${times[times.len() * 95 / 100]} us, worst ${times[times.len() - 1]} us; note median ${notes[notes.len() / 2]} us, worst ${notes[notes.len() - 1]} us; memory $before before, ${status_of("VmRSS")} after, peak ${status_of("VmHWM")}")
+    0
+}
+
+/// The tool `recall` with the words that a small model chose for each question, on a memory that `measure` has filled.
+fn recall_all(home: str, set: str, words: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let m = Memory.open_at(home, moment_from("2026-12-30 23:00") ?? return 1)
+    while m.tend() {}
+    let by: Map<str, str> = Map.new()
+    for l in read_or_empty(words).split("\n") { let two = l.split("|"); if two.len() == 2 { by.insert(two[0].trim(), two[1].trim()) } }
+    let out = ""
+    for l in read_or_empty("$set/questions.jsonl").split("\n") {
+        if l.is_empty() { continue }
+        let n = field_number(l, "n")
+        let r = m.recall_at("{\"words\":${q(by.get_cloned("$n") ?? "")}}", moment_from(field_text(l, "at")) ?? return 1)
+        out.push("{\"n\":$n,\"hint\":${q(r.text)},\"tokens\":${tokens_of(r.text)}}\n")
+    }
+    std.sys.Stdio.write_out(out) ?? ()
+    0
+}
+
+// These two stand in system.blood, which needs more than this program has.
+pub fn read_or_empty(path: str) -> str needs { std.sys.Fs } { if (try std.sys.Fs.read(path)).ok() is .Some(b) { std.text.from_utf8_lossy(b) } else { "" } }
+pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic(path, bytes)? }
+pub fn append_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}

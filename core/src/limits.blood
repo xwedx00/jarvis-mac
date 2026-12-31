@@ -1,0 +1,133 @@
+namespace jarvis
+
+// What a model may not do for ever: talk, repeat itself, call the same tool, or say nothing.
+
+/// Bytes of one answer, and sentences of it that are spoken.
+const MOST_ANSWER: u64 = 32_000
+const MOST_SPOKEN: u64 = 40
+const SAME_CALLS: u64 = 4
+/// So long after the start of a turn without a word, the user hears that it goes on.
+const QUIET_MS: u64 = 20_000
+
+/// What is counted during one turn of an agent.
+pub struct Counted {
+    pub bytes: u64 = 0
+    pub spoken: u64 = 0
+    /// The last sentences, to notice when it repeats itself.
+    pub sentences: Vec<str> = []
+    /// The last call, and how often it came in a row.
+    pub call: str = ""
+    pub calls: u64 = 0
+    /// Whether the answer holds a tool call written as text, and how often it was told so.
+    pub garbled: bool = false
+    pub told: u64 = 0
+    pub still_said: bool = false
+    /// How often the model said nothing at all since the last words.
+    pub silent: u64 = 0
+}
+
+/// Marks of a tool call or of thoughts that a model wrote into its answer.
+pub fn is_garbled(text: str) -> bool {
+    let t = text.trim()
+    t.contains("<tool_call") || t.contains("</tool_call") || t.contains("<think>") || t.contains("<function=") || t.starts_with("{\"name\"") || t.starts_with("{\"function\"")
+}
+
+/// Whether a text could still become such a mark, so that it isn't spoken yet.
+pub fn may_become_garbled(text: str) -> bool {
+    let t = text.trim()
+    for m in ["<tool_call", "<think>", "<function=", "{\"name\"", "{\"function\""] { if t.len() < m.len() && !t.is_empty() && m.starts_with(t) { return true } }
+    false
+}
+
+/// Says a sentence of `main`, unless it is one too many or a repetition. False when the answer should end here.
+pub fn Core.speak(mut c: Core, i: u64, sentence: str) -> bool needs { World } {
+    if c.agents[i].counted.garbled { return true }
+    let same = c.agents[i].counted.sentences.count({ s => s == sentence })
+    if same >= 2 && sentence.len() > 8 { return false }
+    c.agents[i].counted.sentences.push(sentence.clone())
+    if c.agents[i].counted.sentences.len() > 60 { let _ = c.agents[i].counted.sentences.remove(0) ?? return true }
+    c.agents[i].counted.spoken += 1
+    if c.agents[i].counted.spoken == MOST_SPOKEN + 1 { c.say("The rest is on your screen.") }
+    if c.agents[i].counted.spoken <= MOST_SPOKEN { c.say(sentence) }
+    true
+}
+
+/// Ends an answer that has no end.
+pub fn Core.end_answer(mut c: Core, i: u64, why: str) needs { World } {
+    let sid = c.agents[i].sid.clone()
+    c.log("${c.agents[i].id}: $why")
+    c.agents[i].muted = true
+    c.call("post", "/api/session/$sid/interrupt", "", .Nothing)
+    if !c.agents[i].is_main() { c.fail_agent(i, why); return }
+    c.tell("error", "\"text\":${q(why)},\"id\":\"main\"")
+    c.end_speech()
+}
+
+/// Counts a call. False when the same one has come too often.
+pub fn Core.count_call(mut c: Core, i: u64, name: str, args: str) -> bool {
+    let call = "$name $args"
+    c.agents[i].counted.calls = if call == c.agents[i].counted.call { c.agents[i].counted.calls + 1 } else { 1 }
+    c.agents[i].counted.call = call
+    c.agents[i].counted.calls < SAME_CALLS
+}
+
+/// How long a model may read before its first word: long prompts take their time, and slow ones more.
+pub fn patience_ms(tokens: u64) -> u64 { 120_000 + tokens * 100 }
+
+/// Looks after turns that say nothing.
+pub fn Core.tend_silence(mut c: Core) needs { World } {
+    let now = now_ms()
+    for i in 0..c.agents.len() {
+        if c.agents[i].doing != .Thinking || c.agents[i].bare { continue }
+        // Time in which everything stands still doesn't count.
+        if c.mic.still || c.agents[i].held || !c.keeper.is_ready() { c.agents[i].began = now; continue }
+        let quiet = now.saturating_sub(c.agents[i].began)
+        if quiet >= QUIET_MS && !c.agents[i].counted.still_said {
+            c.agents[i].counted.still_said = true
+            c.keeper.why = "it reads what it was given"
+            if c.agents[i].is_main() && !c.speaking { c.say("I'm still on it."); c.end_speech() }
+        }
+        if quiet < c.patience(i) { continue }
+        c.agents[i].began = now
+        c.agents[i].counted.silent += 1
+        let sid = c.agents[i].sid.clone()
+        if c.agents[i].counted.silent < 2 {
+            c.log("the model said nothing for ${quiet / 1000} s; it starts anew")
+            c.tell("engine", "\"state\":\"starting\",\"agent\":${q(c.agents[i].id)},\"cache_mib\":0,\"why\":\"it said nothing, so it starts anew and is asked again\"")
+            c.call("post", "/api/session/$sid/cut", "", .Nothing)
+            c.keeper.restart("it said nothing for ${quiet / 1000} s")
+        } else {
+            c.call("post", "/api/session/$sid/interrupt", "", .Nothing)
+            c.fail_agent(i, "The model doesn't answer.")
+        }
+    }
+}
+
+priv fn Core.patience(c: Core, i: u64) -> u64 { if c.patience_ms > 0 { c.patience_ms } else { patience_ms(c.agents[i].tokens) } }
+
+// --- Helpers that may only look ---
+
+priv fn writes(p: str, words: Vec<str>) -> bool {
+    if p is "rm" | "rmdir" | "unlink" | "mv" | "cp" | "touch" | "mkdir" | "tee" | "dd" | "truncate" | "ln" | "chmod" | "chown" | "install" | "rsync" | "patch" | "shred" | "unzip" | "sponge" | "mkfifo" { return true }
+    if p is "sed" | "perl" | "ruby" { return words.any({ w => w.starts_with("-i") || w.starts_with("-pi") || w.starts_with("--in-place") }) }
+    if p == "tar" { return words.any({ w => w.starts_with("x") || w.starts_with("-x") || w.contains("extract") }) }
+    if p == "git" { return words.any({ w => w is "commit" | "checkout" | "reset" | "apply" | "stash" | "merge" | "rebase" | "pull" | "add" | "clean" | "restore" | "switch" | "rm" | "mv" | "cherry-pick" | "revert" | "init" | "am" }) }
+    if p is "npm" | "pnpm" | "yarn" | "bun" | "pip" | "pip3" | "brew" | "cargo" { return words.any({ w => w is "install" | "i" | "ci" | "add" | "remove" | "uninstall" | "update" | "upgrade" | "init" | "fmt" | "fix" }) }
+    false
+}
+
+/// What a command would change, for a helper that may only look, or "". It is a net for mistakes: a program can still write
+/// what it likes.
+pub fn changes_something(command: str) -> str {
+    let line = read_line(command)
+    for s in line.parts {
+        for t in s.targets { if !(t.text.starts_with("/dev/") || t.text.starts_with("/tmp/") || t.text.starts_with("/private/tmp/")) { return "it writes to ${t.text}" } }
+        let words = [w.text.clone() for w in s.words]
+        while words.len() > 1 && is_starter(leaf(words[0])) { let _ = words.remove(0) ?? ""; while words.len() > 1 && (words[0].starts_with("-") || words[0].contains("=")) { let _ = words.remove(0) ?? "" } }
+        if words.is_empty() { continue }
+        let p = leaf(words[0])
+        if writes(p, words) { return "`$p` changes files" }
+        if is_shell(p) { for k in 1..words.len() { if words[k - 1] == "-c" && words[k] != command { let inner = changes_something(words[k]); if !inner.is_empty() { return inner } } } }
+    }
+    ""
+}

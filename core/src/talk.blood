@@ -2,6 +2,9 @@ namespace jarvis
 
 // What the user does with agents: speak to them, stop, freeze and thaw them.
 
+/// What is known of the talk itself, for as long as the program runs.
+pub struct Talk {}
+
 /// Makes a session for an agent and tells the engine what it is told and offered.
 pub fn Core.open_session(mut c: Core, i: u64) needs { World } {
     c.give_profile(i)

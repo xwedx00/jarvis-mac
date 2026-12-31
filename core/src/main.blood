@@ -47,18 +47,13 @@ fn prepare(o: Options) -> Result<Prepared, str> needs { World } {
         make_private_dir(dir)?
         dir = std.sys.Fs.resolve(dir)?
         for d in ["agents", "agents/old", "memory", "memory/days", "memory/index", "memory/cues", "skills", "plugins", "ocb", "config", "config/opencode"] { make_private_dir("$dir/$d")? }
-        let token = read_or_empty("$dir/token").trim()
-        if token.len() < 32 {
-            token = std.text.to_hex(std.sys.Random.bytes(32) catch { _ => return .Err("the system gives no random numbers") })
-            write_private("$dir/token", token)?
-        }
         let wrong: Vec<str> = []
         let set = load_settings(dir, mut wrong)
         for w in wrong { std.sys.Stdio.eprintln("jarvis: settings.json: $w") }
         let workspace = if !o.workspace.is_empty() { o.workspace.clone() } else if !set.text("workspace").is_empty() { set.text("workspace") } else { "$home/Jarvis" }
         std.sys.Fs.make_dir_all(workspace)?
         let _ = set.merge("{\"workspace\":${q(std.sys.Fs.resolve(workspace)?)}}")
-        .Ok(Prepared { dir, home: std.sys.Fs.resolve(home)?, token, screen: find_screen(o.screen), set, config: read_or_empty("$dir/config.json") })
+        .Ok(Prepared { dir: dir.clone(), home: std.sys.Fs.resolve(home)?, token: read_or_empty("$dir/token").trim(), screen: find_screen(o.screen), set, config: read_or_empty("$dir/config.json") })
     } catch { std.sys.IoError { kind, path } => .Err(io_words(if path.is_empty() { dir } else { path }, kind)) }
 }
 
@@ -124,13 +119,23 @@ fn run(o: Options, p: Prepared) -> u8 needs { World, std.sys.Signals, std.tasks.
     append_private("${p.dir}/.running.lock", "") ?? ()
     let lock = std.sys.Fs.try_lock_path("${p.dir}/running") ?? .None
     let .Some(held) = move lock else {
+        // The other one may only just have begun, and its address isn't known before it listens.
+        let until = now_ms() + 5000
+        while number_of(read_or_empty("${p.dir}/port")) == 0 && now_ms() < until { std.sys.Clock.sleep(std.time.millis(50)) }
         let port = number_of(read_or_empty("${p.dir}/port"))
-        let url = "http://127.0.0.1:$port/?t=${p.token}"
-        if o.print_url { std.sys.Stdio.write_out(std.bytes.of_str("$url\n")) ?? (); return 0 }
+        if port == 0 { std.sys.Stdio.eprintln("jarvis: another one is starting with ${p.dir}, but it doesn't say on which port"); return 1 }
+        if o.print_url { out_line("http://127.0.0.1:$port/?t=${read_or_empty("${p.dir}/token").trim()}"); return 0 }
         std.sys.Stdio.eprintln("jarvis: already running with ${p.dir}, on port $port")
         return 1
     }
     defer std.sys.Fs.Lock.release(move held)
+    // Only whoever has the lock makes the token, so that all know the same one.
+    let token = p.token.clone()
+    std.sys.Fs.remove("${p.dir}/port") ?? ()
+    if token.len() < 32 {
+        token = std.text.to_hex(std.sys.Random.bytes(32) catch { _ => { std.sys.Stdio.eprintln("jarvis: the system gives no random numbers"); return 1 } })
+        write_private("${p.dir}/token", token) catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("jarvis: the token can't be stored: ${kind.message()}"); return 1 } }
+    }
     let keeper = match keeper_of(o, p) { .Ok(k) => k.clone(), .Err(e) => { std.sys.Stdio.eprintln("jarvis: $e"); return 1 } }
     try {
         let here = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), o.port.to_u16())
@@ -161,10 +166,10 @@ fn run(o: Options, p: Prepared) -> u8 needs { World, std.sys.Signals, std.tasks.
         scope {
             let base = fork { engine.run_engine(setup, calls, out, .Some(bell)) }
             let c = Core {
-                dir: p.dir.clone(), home: p.home.clone(), screen: p.screen.clone(), port: o.port, token: p.token.clone(), set: p.set.clone(),
+                dir: p.dir.clone(), home: p.home.clone(), screen: p.screen.clone(), port: o.port, token: token.clone(), set: p.set.clone(),
                 events: Events.new(wall_ms()), poll, calls, out, helm, keeper, plugins: Plugins.open(PluginPlaces { dir: p.dir.clone(), home: p.home.clone(), workspace: p.set.text("workspace") }, mark_of(FROM_PLUGIN, 0), PluginLimits {}),
                 memory: Memory.open("${p.dir}/memory", wall_ms()),
-                quiet_since: now_ms(), learn_after: number_of(std.sys.Env.var("JARVIS_TEST_LEARN_MS") ?? "$IDLE_MS"),
+                quiet_since: now_ms(), patience_ms: number_of(std.sys.Env.var("JARVIS_TEST_PATIENCE_MS") ?? "0"), learn_after: number_of(std.sys.Env.var("JARVIS_TEST_LEARN_MS") ?? "$IDLE_MS"),
             }
             for pid in end_old_processes(c.dir) { c.log("ended process $pid, which an earlier run left behind") }
             c.write_base()
@@ -172,7 +177,7 @@ fn run(o: Options, p: Prepared) -> u8 needs { World, std.sys.Signals, std.tasks.
             c.balance.guard.cache = c.set.number("engine.cache_mib")
             c.load_journal()
             c.load_agents() ?? ()
-            let url = "http://127.0.0.1:${o.port}/${if o.print_url { "?t=${p.token}" } else { "" }}"
+            let url = "http://127.0.0.1:${o.port}/${if o.print_url { "?t=$token" } else { "" }}"
             out_line(if o.print_url { url } else { "Jarvis listens on $url. Its address with the token: jarvis --print-url" })
             c.wake_model("Jarvis starts")
             c.serve(listening, watcher) ?? ()
@@ -189,6 +194,7 @@ const PING_MS: u64 = 15_000
 priv fn Core.look_around(mut c: Core) needs { World } {
     if now_ms() < c.next_look { return }
     c.next_look = now_ms() + 1000
+    c.drop_idle()
     let wrong: Vec<str> = []
     if c.set.refresh(c.dir, mut wrong) { c.settings_changed() }
     for w in wrong { c.log("settings.json: $w") }
@@ -225,6 +231,7 @@ priv fn Core.serve(mut c: Core, listening: std.os.Fd, watcher: std.sys.SignalWat
         c.tend_jobs()
         c.tend_plugins()
         c.tend_guard()
+        c.tend_silence()
         c.look_around()
         c.tend_mic()
         c.tend_awake()

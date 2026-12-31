@@ -1,0 +1,158 @@
+=== job 1
+3 | user | goal | finish the Marigold this year | | resolution boat plan promise project
+7 | Year ten set two | lesson time | Tuesday period three | | timetable class teaching schedule lesson
+7 | Year eight | lesson time | Monday first | | timetable class teaching schedule lesson
+10 | Dad | eating | didn't eat his lunch again | 2026-01-05 | lunch meals appetite health food
+11 | Dorota | work hours | weekdays, ten till two | | carer shift hours job weekday
+16 | Sam Petrie | works at | the yard | | boatyard contact friend mechanic work
+16 | Marigold | condition | garboard plank's gone soft | 2026-01-09 | boat hull plank rot damage repair
+17 | Sam Petrie | phone number | 07700 941263 | | contact mobile number call text
+19 | user | tutoring rate | thirty two pounds an hour | 2026-01-12 | pay fee charge hourly money price
+19 | Ellis | tutoring | GCSE tutoring | 2026-01-12 | pupil student lessons tutee GCSE
+25 | Gurney's | varnish price | eighteen fifty a litre | 2026-01-17 | shop chandlery cost supplier price
+=== job 2
+1 | Kofi | favourite meal | lasagne | 2026-01-17 | food dinner son liking favourite eat
+3 | Nadia | works | still on nights at the clinic | 2026-01-17 | friend colleague shifts job nurse work
+6 | Gemma Rusk | role | social worker | 2026-01-21 | social worker visits caseworker professional case
+7 | Gemma Rusk | visit frequency | every six weeks | 2026-01-21 | visits social worker schedule caseworker often
+7 | Kofi | school trip | allowed the school trip | 2026-01-21 | permission signed school trip child
+10 | boat shed | padlock code | four four one seven | 2026-01-24 | code combination lock padlock shed password
+12 | Theo | coxing | wants to cox this season | 2026-01-26 | cox rowing crew student wants
+14 | day skipper theory | starts | February, Thursday evenings | | course class sailing theory evenings
+15 | Col Brannagh | role | instructor | | sailing teacher sailing club day skipper
+21 | Dad | clinic appointment | twelfth of May, half ten, St Brannoc's | 2026-05-12 | memory clinic hospital appointment letter date
+22 | Dad | blood pressure medication | amlodipine five milligrams | 2026-02-03 | medicine tablets pills blood pressure dose
+24 | Pascoe's | sells | brass screws | 2026-02-06 | shop hardware store screws supplier
+25 | Gurney's | sells | steel screws | 2026-02-06 | shop hardware store screws supplier
+=== job 3
+3 | Theo Baskin | wellbeing | upset, passed it on | 2026-02-10 | upset pastoral school student welfare concern
+8 | girls' four | best split | under two fifteen | 2026-02-13 | rowing boat split time speed best
+9 | Nadia | birthday | next Friday | 2026-02-20 | birthday friend present date gift
+14 | Kofi | school result | merit in science | 2026-02-19 | grade science achievement award son
+16 | Nadia | age | forty one | 2026-02-20 | age years old birthday
+18 | Sam Adeyemi | works at | the school | | colleague teacher school staff duty
+20 | Marigold | location | cradle three at Petrie's yard | 2026-02-24 | boat yard storage place cradle
+21 | Theo Baskin | status | seems better | 2026-02-27 | wellbeing student mood health better
+25 | Maya Oduya | needs | can't see | 2026-03-02 | vision eyesight seat front health
+=== job 4
+5 | Marigold | new plank | larch, not oak | 2026-03-07 | wood plank timber repair boat board material
+7 | Kofi | football | Sundays at the rec, ten o'clock | 2026-03-07 | football sport Sundays pitch schedule son
+8 | Kofi | dentist appointment | second of April, quarter to four | 2026-04-02 | dentist teeth appointment check
+9 | Freya | tutoring slot | Saturdays, nine till ten | 2026-03-11 | tutoring lessons pupil Saturday schedule
+10 | user | tutoring rate | 32 an hour | 2026-03-11 | pay fee rate price money
+12 | user | mooring | Pontoon C, berth fourteen | | berth marina pontoon mooring boat place
+13 | user | mooring fee | nine hundred and forty for the year | 2026-03-14 | fee cost price yearly money mooring
+14 | Nadia | works | thinking of leaving the clinic | 2026-03-14 | job leaving clinic work friend
+19 | Jonah Pike | exam result | a seven | 2026-03-18 | mock grade year ten exam score
+20 | Priya | exam result | a nine | 2026-03-18 | mock grade year ten exam score
+24 | user | likes | lapsang, the smoked one | 2026-03-23 | tea drink favourite brew smoked
+=== job 5
+3 | Dad | memory | asks for Mum | 2026-03-28 | dementia memory confusion mother wife asks
+7 | Kofi | dentist check-up | no fillings, next in six months | 2026-04-02 | dentist teeth check-up result
+11 | user | exam date | sixth of June | 2026-04-07 | exam day skipper theory test date
+13 | Marigold | launch | not yet, stern gland first | | water launch boat stern gland plan
+14 | Marigold | launch | middle of May maybe | | launch water boat date planned
+16 | Dorota | family | daughter had a baby girl | 2026-04-11 | baby daughter family grandchild news
+19 | Dad | clinic appointment | nineteenth of May, half ten | 2026-05-19 | clinic appointment moved letter date
+24 | girls' four | regatta result | won | 2026-04-19 | regatta race won rowing result
+24 | mixed quad | regatta result | third | 2026-04-19 | regatta race third rowing result
+25 | Theo | coxing | coxed the quad | 2026-04-19 | cox quad rowing Theo crew
+=== job 6
+3 | Ellis | tutoring slot | Wednesdays at five | 2026-04-24 | tutoring lesson day time pupil schedule
+13 | user | pets | no dog | 2026-05-01 | dog pet Kofi animal decision refused
+14 | Marigold | hull colour | dark green with a cream stripe | 2026-05-03 | paint colour hull green stripe boat
+18 | Year ten set two | lesson time | Thursday period five | 2026-06-01 | timetable class lesson last schedule
+20 | Maya Trent | course | further maths | | further maths year course study maths
+23 | Dad | clinic appointment | third of June, quarter past two | 2026-06-03 | clinic appointment moved time letter
+25 | boat shed | padlock code | two eight oh six | 2026-05-14 | code padlock shed changed combination
+=== job 7
+1 | changing room | lock code | one two three | 2026-05-14 | code lock changing room combination
+3 | Dad | health | fall, bruised hip | 2026-05-18 | fall injury hip bruise health hurt
+11 | Sam Petrie | phone number | 07700 955081 | 2026-05-22 | new number phone contact mobile
+15 | Marigold | launch | in the water, floats | 2026-05-27 | launched water floats afloat
+18 | Dad | blood pressure medication | amlodipine ten milligrams | 2026-05-30 | medicine dose tablets increase pills
+21 | Nadia | works | harbour office in July | | job new notice office start leaving
+22 | Nadia | works | no more nights | 2026-05-30 | nights shifts job hours
+24 | Dad | food | liked the peas | 2026-06-01 | vegetables eat favourite liking
+=== job 8
+1 | Dad | diagnosis | vascular, a slow thing | 2026-06-03 | diagnosis condition illness health vascular
+1 | Dad | clinic appointment | back in December | | clinic appointment December return follow-up
+6 | user | exam result | passed, eighty seven percent | 2026-06-06 | exam result passed score test
+7 | user | practical exam | September | | practical exam test sailing date
+10 | Priya Nandra | leaving school | end of year, moving to Leeds | | leaving school family moving Leeds
+12 | Pascoe's | sells | eggs, honesty box | 2026-06-12 | shop eggs honesty box sells farm
+14 | Dorota | leaving | end of July, to be near the baby | 2026-06-15 | carer leaving job baby family goes
+15 | user | care agency | Tidewell | | agency carer company care provider
+=== job 9
+1 | Kofi | sports result | second in the two hundred | 2026-06-24 | race sports result second metres swim
+2 | Gemma Rusk | visit date | first of July | 2026-07-01 | visit social worker date coming July
+4 | Lady Maud | type | the lifeboat crew's gig | | boat gig lifeboat crew
+8 | Kofi | placement | long term placement looking likely | 2026-07-01 | placement foster care long term home
+11 | user | tutoring rate | 36 an hour | | pay fee rate price September increase
+15 | Benedita | role | new carer | 2026-07-27 | carer caregiver new staff Dad home
+16 | Benedita | hours | nine till two | | carer hours shift schedule time
+19 | oar | status | broken, green blade, number six | 2026-07-11 | oar boat repair broken rowing blade
+=== job 10
+2 | user | mooring | North Quay, berth seven | | marina berth mooring boat moved August
+6 | Dad | likes | radio on low when he wakes | 2026-07-25 | radio wakes morning likes routine
+7 | Dad | tea | one sugar, not two | 2026-07-25 | tea sugar drink habit preference
+8 | Dad | belief about Benedita | from the council | 2026-07-29 | Benedita council confused belief carer
+11 | Marigold | mast rake | mast rake's off | 2026-08-02 | mast rake rig Col adjustment boat
+12 | Marigold | name | Kofi painted the name | 2026-08-02 | name painted boat lettering Kofi
+21 | Kofi | favourite meal | chicken katsu curry | 2026-08-11 | favourite food meal katsu curry dinner
+=== job 11
+1 | outboard | price | three hundred | 2026-08-18 | outboard motor sold bought price Gurney's
+2 | user | practical exam | five days from the fourteenth of September | 2026-09-14 | practical exam day skipper sailing
+4 | Jonah Pike | exam result | an eight | 2026-08-20 | results grade exam score year Jonah
+8 | Lewis Carr | plans | off to university | 2026-08-24 | university leaving study plans Lewis
+8 | Lewis Dunn | plans | staying for the season | 2026-08-24 | season rowing stays club Lewis
+10 | user | practical exam | fifth of October | 2026-10-05 | practical moved rescheduled exam day skipper
+17 | Maya Lin | year group | year nine form | 2026-09-02 | year form class nine Maya new
+22 | Maya Trent | course | year eleven further maths | 2026-09-07 | further maths course class year eleven
+22 | Jonah Pike | course | year eleven further maths | 2026-09-07 | further maths course class year eleven
+23 | Ray Hollis | role | plumber | 2026-09-07 | plumber boiler plumbing trade repairs
+23 | Ray Hollis | phone number | 01632 960318 | 2026-09-07 | plumber contact number phone boiler
+25 | Jess | county squad | county squad trial | 2026-09-10 | county squad trial rowing selection
+=== job 12
+1 | Dad | memory | didn't know me for a bit | 2026-09-12 | memory confusion forgot recognise episode morning
+2 | Dad | clinic note | twelfth of September | 2026-09-12 | clinic note memory episode report
+5 | Nadia | works | harbour office, loves it | 2026-09-16 | job harbour office loves work
+8 | Ellis | tutoring slot | Mondays at six | 2026-09-21 | tutoring lesson day time pupil changed
+9 | Freya | set | moved up a set | 2026-09-21 | maths set class moved up Freya
+12 | autumn head race | date | seventh of November | 2026-11-07 | head race autumn regatta date race
+15 | Kofi | placement panel | eighteenth of November | 2026-11-18 | panel placement long term hearing review date
+18 | Kofi | dentist appointment | eighth of October, four o'clock | 2026-10-08 | dentist appointment booked teeth
+21 | user | practical exam | five days | 2026-10-05 | practical exam sailing day skipper
+23 | user | certificate | day skipper | 2026-10-09 | certificate qualification passed sailing
+=== job 13
+1 | user | job | acting head of maths | | head maths department leadership role promotion
+3 | Marigold | location | club compound, bay two | 2026-10-31 | winter storage compound bay boat location
+5 | Marigold | cover size | eight metres something | 2026-10-17 | cover measure size canvas boat metres
+9 | Kofi | family | a caravan at Porthwen | 2026-10-20 | nan grandmother caravan family memory jam
+13 | Kofi | dentist result | fine | 2026-10-27 | dentist teeth check-up result appointment
+15 | user | job | acting head of maths, starts January | | head maths job January start role
+19 | user | home | getting a door sensor | 2026-11-03 | door sensor safety home Dad wandering
+23 | Dad | wandering | wanders at tea time | 2026-11-03 | wandering confusion tea door sensor safety
+25 | Dad | blood pressure medication | losartan | 2026-11-03 | medicine tablets changed ankles swelling losartan
+=== job 14
+4 | girls' four | regatta result | second, by one point four seconds | 2026-11-07 | head race result second rowing seconds behind
+7 | Ellis | mocks | mocks start the thirtieth | 2026-11-30 | mock exams start date Ellis
+10 | Pascoe's | status | closing after Christmas | | shop closing store hardware brass screws
+16 | Kofi | placement | staying, long term | 2026-11-18 | placement staying long-term home foster
+20 | Sam Adeyemi | leaving | leaving at Easter, going to Bristol | | colleague leaving school Bristol teacher
+25 | Freya | mock result | a nine | 2026-11-26 | mock grade exam score maths Freya
+=== job 15
+6 | Dad | clinic appointment | sixteenth of December, nine forty | 2026-12-16 | clinic appointment letter time December
+10 | Ray Hollis | charge | a hundred and twenty | 2026-12-07 | cost price boiler charge plumber money
+15 | Old Bess | type | the gig, older than me | 2026-12-12 | boat gig club old leak
+15 | Old Bess | condition | sprang a leak | 2026-12-12 | leak damage boat gig repair
+17 | boat shed | padlock code | two eight oh six | 2026-12-12 | code padlock shed combination
+18 | user | health | ankle sore | 2026-12-13 | ankle injury sore health slip pain
+20 | Dad | clinic appointment | see him in June | 2026-12-16 | clinic next visit appointment June follow-up
+20 | Dad | blood pressure medication | no change to tablets | 2026-12-16 | medicine tablets no change clinic
+20 | Dad | condition | stable-ish | 2026-12-16 | condition stable health status clinic
+=== job 16
+1 | user | buys mince pies from | the Saltbox, not the Co-op | 2026-12-21 | shop mince pies Saltbox Co-op buys
+3 | user | trip | crew to Brittany in May | | Brittany sailing crew May trip Col
+3 | Kofi | trip | coming to Brittany | | Brittany trip crew May sail son
+4 | Brittany trip | status | pencilled in | 2026-12-23 | crew plan pencil booked tentative Brittany

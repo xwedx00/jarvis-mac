@@ -1,0 +1,162 @@
+=== job 1
+4 | tuner | fails when | holding the list while pushing to it |  | rust code bug project program push
+8 | user | works | seven on seven off nights at St Brannoc's |  | job shift nights hospital ward rota
+10 | user | brother | Rafe |  | sibling brother family phone call
+10 | Rafe | engaged to | Hollis |  | fiancé proposal partner wedding fiancee proposed
+11 | wedding | date and venue | Twelfth of June 2027 at Larkfield Barn | 2027-06-12 | wedding venue date June barn hall plan
+12 | user | helps plan | helping plan it |  | wedding planning helper organise brother help
+14 | user | choir rehearsals | Tuesdays, half seven, Methodist hall, Gannet Street |  | choir singing practice weekly location time hall
+15 | Sam Pettifer | is | choir Sam, not work Sam |  | choir colleague singer friend name Sam
+18 | Sam Adeyemi | swapped shift | I owe them one |  | work colleague favour shift owe debt
+21 | user | choir repertoire | the Fauré |  | choir piece music song sing Fauré
+22 | user | choir voice | Alto section, basically me and Wendeline |  | alto section part voice singing choir
+24 | front door | code | 4471 |  | door entry keypad landlord house access
+=== job 2
+5 | dentist appointment | date and time | Seventeenth of March at ten past four | 2026-03-17 | dentist dental booked teeth appointment clinic
+6 | Dr Lisle | is dentist at | Pinder Street |  | dentist dental surgery doctor clinic practice
+8 | professional register form | due | The twenty-eighth | 2026-02-28 | form registration deadline register paperwork submit
+9 | Grundig | status | came out of the loft |  | radio vintage valve set loft found
+10 | Grundig | fault | Hums like a fridge, smoothing caps |  | radio hum noise capacitors repair buzz
+11 | Bush | needs | a new dial cord |  | radio repair part cord waiting dial
+12 | Ekco | is for | Rafe, secretly, wedding present |  | gift present secret wedding radio surprise
+18 | Priyam | works at | Lumen Architects |  | job employer architects office work partner
+19 | Mo | works at | central library |  | friend job library work wants quit
+21 | user | favourite tea | lapsang souchong |  | drink brew tea favourite likes lapsang
+23 | user | diet | vegetarian |  | food meat eating recipe vegetarian gelatine
+25 | user | phone provider | Vell Mobile, eighteen quid a month |  | mobile phone contract bill network SIM cost
+=== job 3
+1 | user | phone contract ends | August sometime |  | phone contract mobile Vell ends expiry
+7 | Hollis | allergic to | walnuts |  | allergy health food nuts wedding severe
+14 | Wrenby train | boards at | Calder Bridge |  | station train journey platform catch Mum
+15 | Wrenby train | platform | Platform four |  | platform station train number journey
+17 | wedding cake | flavour | Hollis wants lemon, Rafe wants chocolate |  | cake dessert flavour disagreement sponge bakery
+19 | wedding cake | price | Three hundred and forty pounds |  | cake bakery quote cost Crumb baker
+22 | work locker | code | 0926 |  | locker combination work code pin
+24 | bike lock | code | 318, the three dial one |  | bike lock combination padlock dial code
+=== job 4
+2 | user | manager | Helen |  | boss supervisor work job lead
+9 | Bush | needs | Fixed. Dial cord's on, runs smooth |  | radio repair working restored fixed cord
+10 | Pettigrew's | sold | Cord, one pound twenty |  | shop parts supplier cord price cheap
+11 | Grundig | fault | still humming |  | radio hum noise repair working
+15 | dentist appointment | date and time | the thirty-first of March, same time | 2026-03-31 | dentist dental appointment moved rescheduled teeth
+17 | user | learning | lifetimes |  | study course learning Rust tutor lessons
+18 | Ola | is | my tutor |  | tutor teacher lessons learning coach teaching
+19 | Ola | meets user | Monday evenings, online |  | lessons tutor online Monday class session
+20 | corner newsagent | status | closing |  | shop newsagent closing corner shop store
+22 | tuner | tests | The one failing is the frequency rounding |  | test failing rounding frequency project code
+23 | wedding | calendar colour | Yellow |  | colour calendar wedding planning yellow
+24 | choir | calendar colour | blue |  | colour calendar choir singing blue
+24 | work | calendar colour | grey |  | colour calendar work job grey
+=== job 5
+4 | dentist appointment | date and time | Fourteenth of April, five to nine in the morning | 2026-04-14 | dentist dental appointment morning moved teeth
+8 | summer concert | date and venue | the twenty-seventh of June at St Olave's | 2026-06-27 | concert choir performance gig venue summer
+11 | user | works | Four on four off from Monday the sixth | 2026-04-06 | shift rota pattern schedule nights work
+18 | user | emergency contact | Mum, Beatrix |  | next of kin mother family contact house sheet
+21 | user | teeth | One filling. Dr Lisle says stop with the boiled sweets |  | dental teeth filling dentist sweets health
+22 | dentist follow-up | due | Six months. Don't book it yet |  | dental follow-up checkup booking reminder teeth
+23 | wedding | venue deposit | Fifteen hundred pound deposit by the end of May |  | deposit venue money payment Larkfield due
+24 | wedding | who pays | Rafe's paying, I'm just the admin |  | money payer brother cost admin budget
+=== job 6
+1 | Grundig | fuse | Eight hundred milliamp, slow blow |  | fuse amp size electrical spec part
+3 | Mo | interviews at | Spokehouse, on Tanner Street |  | job interview bike workshop mechanic work
+4 | Ekco | case | a crack down the side |  | case crack damage repair polish cabinet
+10 | Larkfield Barn | reliability | they keep changing the contract |  | venue trust contract distrust changing barn
+11 | Saltmarsh Boathouse | location | out at Quennell |  | venue place site option boathouse location
+12 | Priyam | has | a new boss at work |  | boss manager job employer work
+15 | Mo | works at | Starts at Spokehouse on the first of June | 2026-06-01 | job workplace work start library Spokehouse
+22 | user | choir voice | tenors for the low bit, temporarily |  | tenor section voice singing low temporary
+23 | wedding | date and venue | the Saltmarsh Boathouse |  | venue location boathouse place hall barn
+24 | wedding | date and venue | Twenty-fourth of April 2027 instead | 2027-04-24 | date wedding day April June replaced
+=== job 7
+2 | wedding | music | a string quartet, or a band, or both |  | music band quartet entertainment singers players
+3 | wedding | music | music, undecided |  | music undecided band quartet entertainment
+4 | Boathouse car park | gate code | 7702 |  | gate entry access code car park site
+5 | tuner | build status | compiles |  | build code program compile working project
+6 | Dougal | moving to | Leeds, end of June |  | housemate move moving leaving city Leeds
+8 | Dougal's room | is | the big one at the back |  | room bedroom big housemate back space
+12 | Fennel and Fig | catering price | forty-two pounds a head |  | caterer food menu catering meal cost
+13 | Saltmarsh Boathouse | seats | eighty-four |  | capacity seats guests venue room people
+20 | summer concert | dress rehearsal | the twenty-sixth | 2026-06-26 | rehearsal dress practice concert date
+21 | user | knee | being weird |  | pain injury leg joint health sore
+22 | user | knee cause | The bike. Probably the saddle's too low. |  | bike saddle cycling injury pain height
+23 | Sam Adeyemi | partner's baby | their partner is, November |  | baby pregnant colleague due work partner
+25 | tuner | output | reads the file but the numbers are nonsense |  | output numbers file reading bug wrong
+=== job 8
+2 | Ines | works as | a vet nurse |  | housemate flatmate job nurse vet tenant
+2 | Ines | moving in | the first weekend of July |  | housemate new arrival moving tenant July
+3 | Ines | owns | a tortoise |  | pet tortoise animal reptile owns
+4 | tortoise | is called | Admiral |  | pet name tortoise Admiral animal reptile
+6 | Grundig | cabinet lid | the Grundig's lid sorted |  | lid cabinet wood sanded repair
+7 | Grundig | fault | humming less. Swapped two caps |  | hum noise capacitors caps repair
+8 | Grundig | green eye | Faint, needs a new EM34 |  | green eye indicator light valve replacement
+8 | Valveyard | sells | EM34, fourteen quid |  | supplier shop valves price buy parts
+16 | summer concert | status | St Olave's was packed |  | concert performance happened packed venue done
+18 | Dougal | moving to | gone, van left an hour ago |  | housemate left van gone moved Leeds
+21 | user | phone contract ends | Vell Mobile ends in August |  | phone contract mobile ends August provider
+23 | Ines | moving in | Ines is here. Tortoise is here. |  | housemate arrived here tortoise moved
+=== job 9
+6 | Ola | status | off for two weeks |  | tutor lessons holiday away teacher
+8 | Grundig | green eye | GLOWING |  | green eye light glowing valve working
+10 | radios | restoration progress | two radios done, just the Ekco |  | radios restored finished remaining project Ekco
+11 | Gus | guest list | first on the cut list |  | guest invite cut list person wedding
+12 | wedding | guest count | Their list is ninety-one |  | guests number seats attendees list count
+17 | Sam Adeyemi | applied for | the day job |  | pharmacy job application work promotion colleague
+18 | user | prefers | I like nights |  | shift night work preference rota schedule
+19 | Ola | status | back, lesson tonight |  | tutor lesson back class return
+20 | florist | is | Marigold and Moss |  | flowers florist bouquet shop wedding vendor
+20 | florist | deposit | a hundred deposit |  | money payment deposit florist cost
+21 | Mum | wedding flowers | wants to do the flowers herself |  | mother flowers wedding mum arranging
+23 | user | phone provider | Orbit, twelve pounds a month, SIM only |  | mobile phone SIM contract network switched
+24 | user | phone cost | Seventy-two a year |  | phone cost bill price annual yearly money
+25 | house wifi | network name | Admiralty |  | wifi internet router network password Ines
+=== job 10
+1 | dentist follow-up | due | October |  | dental check-up follow-up appointment reminder dentist
+7 | Ines | diet | vegan-ish, so no cheese |  | food vegan cheese diet eating meal
+10 | wedding cake | price | four hundred and ten |  | cake price bakery Crumb cost tier
+14 | Mum | lives in | Wrenby |  | mother home town family visit house
+16 | Grandad's valves | given by | Mum |  | box valves gift Grandad stock mum
+17 | Grandad's valves | condition | Mostly duds, one EZ80 that's mint |  | valves duds mint EZ80 box stock
+18 | Grandad | name | Osric Verrell |  | grandfather grandad name family shop
+19 | Grandad | shop | Radios and televisions, Cable Street, till 1983 |  | shop business radios televisions store history
+21 | choir rehearsals | day | Thursdays from now on |  | choir practice weekly schedule Thursday night
+22 | choir rehearsals | time | Half seven, still Gannet Street |  | choir practice location hall time Gannet
+24 | winter concert | date and venue | the twelfth of December, St Olave's again | 2026-12-12 | concert choir December venue performance winter
+25 | winter concert | repertoire | Britten |  | piece music composer choir song
+=== job 11
+2 | Ola | meets user | back to Mondays |  | tutor lessons Monday traits class
+6 | user | choir voice | a tenor now, officially |  | tenor voice section choir officially singing
+7 | Wendeline | choir voice | on her own in the altos |  | alto section friend singing altos alone
+8 | Priyam | birthday | The eighteenth | 2026-09-18 | birthday present celebration date day
+13 | Hapgood's | is | a tailor on Pinder Street |  | tailor clothes suit shop jumpsuit alteration
+14 | Helen | status | leaving work |  | manager leaving boss job work
+14 | user | manager | Mr Oyelaran from the first of October | 2026-10-01 | manager boss new supervisor replacement
+15 | Mr Oyelaran | personality | Likes forms |  | manager boss likes forms character
+16 | user | outfit | Jumpsuit, bottle green, hundred and sixty-five |  | jumpsuit clothes outfit tailor wedding suit
+17 | jumpsuit fitting | date | some time in January |  | fitting alteration tailor January appointment
+21 | user | works | Fixed nights, Sunday to Wednesday, every week | 2026-10-11 | shift rota nights schedule pattern Sunday
+25 | tuner | next step | put the tuner on, a repo |  | code repository version project github plan
+=== job 12
+3 | dentist follow-up | due | the twentieth of October, twenty to three | 2026-10-20 | dentist check-up appointment dental time October
+4 | user | diet | pescatarian, I suppose |  | diet fish eating meat food pescatarian
+5 | user | iron | The iron thing, the GP said |  | iron health anaemia GP doctor fish
+8 | user | favourite tea | genmaicha, the toasty rice one |  | tea drink favourite brew genmaicha lapsang
+10 | user | teeth | Teeth fine. No fillings. |  | dental teeth fillings check health
+13 | Ekco | condition | Cleaned the chassis, the dial glass is gorgeous |  | repair restoration chassis clean radio dial
+14 | Ekco | crack repair | Not yet. Epoxy, then polish |  | crack repair epoxy polish damage radio
+15 | Ekco | deadline | Deadline's April |  | deadline finish due date restoration April
+20 | Sam Adeyemi | partner's baby | Girl, Juniper, arrived |  | baby daughter newborn girl arrived colleague
+22 | Mo | works at | Spokehouse, assistant manager |  | job promotion manager Spokehouse role work
+25 | Dougal | visiting | The weekend of the twenty-first | 2026-11-21 | visit weekend stay friend housemate Leeds
+=== job 13
+1 | Admiral | status | hibernating |  | tortoise pet hibernation sleeping box animal
+4 | wedding invitations | sent on | the fifteenth of January | 2027-01-15 | invitations invites send post date cards mail
+5 | user | doing | the addresses, in a spreadsheet |  | addresses spreadsheet invitations list writing
+6 | wedding | envelopes | square, Hollis chose square |  | envelopes stationery cards square invitations
+10 | Dougal | visiting | Dougal's here |  | visit here housemate beard friend stay
+11 | Dougal | in Leeds | likes it, new job's fine |  | Leeds job work happy city moved
+19 | user | flu jab | Flu jab done at work |  | vaccine vaccination health arm injection work
+21 | user | making | make my own wedding cards |  | wedding cards stationery diy handmade making
+22 | Ekco | crack repair | glue job finished, can't see the line |  | repair glue crack finished radio fixed
+=== job 14
+2 | winter concert | status | done, the Britten held together |  | concert performance done happened Britten success
+14 | tuner | next step | get the tuner to show a waveform |  | project next plan show display waveform

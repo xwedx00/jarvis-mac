@@ -170,6 +170,7 @@ pub fn Facts.keep(mut fs: Facts, move f: Fact, change: bool, w: Words) -> Kept n
     let low = std.text.lower(f.value)
     for empty in ["no change", "not yet", "unchanged", "nothing", "the same", "same as"] { if low.starts_with(empty) { return .Refused { why: "that says nothing" } } }
     if f.relation.split(" ").len() > 6 || f.subject.split(" ").len() > 6 { return .Refused { why: "subject and relation have to be short" } }
+    if fs.relations.contains(low) && fs.relation_name(low) == fs.relation_name(f.relation) { return .Refused { why: "that says nothing" } }
     f.value = one_line(f.value, 160)
     if !f.since.is_empty() && moment_from(f.since).is_none() { f.since = "" }
     let key = fs.key(f, w)

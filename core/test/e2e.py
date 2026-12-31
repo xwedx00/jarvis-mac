@@ -27,7 +27,8 @@ RUNS = []
 class Run:
     """One Jarvis with a fake engine that it starts itself."""
 
-    def __init__(self, rules=(), settings=None, env=None, engine=None, resume=True):
+    def __init__(self, rules=(), settings=None, env=None, engine=None, screen=None):
+        self.screen = screen
         self.root = tempfile.mkdtemp(prefix="jarvis-e2e-")
         self.home, self.ws, self.fake = (os.path.join(self.root, d) for d in ("home", "ws", "fake"))
         for d in (self.home, self.ws, self.fake): os.mkdir(d)
@@ -51,7 +52,7 @@ class Run:
 
     def start(self, wait=True):
         self.err = open(os.path.join(self.root, "err.txt"), "a")
-        self.proc = subprocess.Popen([JARVIS, "--port", str(self.port), "--home", self.home, "--workspace", self.ws, "--print-url"], stdout=subprocess.PIPE, stderr=self.err, env={**os.environ, **self.env}, text=True)
+        self.proc = subprocess.Popen([JARVIS, "--port", str(self.port), "--home", self.home, "--workspace", self.ws, "--print-url", *(["--screen", self.screen] if getattr(self, "screen", None) else [])], stdout=subprocess.PIPE, stderr=self.err, env={**os.environ, **self.env}, text=True)
         assert "?t=" in self.proc.stdout.readline(), "it didn't start"
         with open(os.path.join(self.home, "token")) as f: self.token = f.read().strip()
         mark = len(self.events)
@@ -611,6 +612,95 @@ def test_idle_connections_do_not_lock_the_screen_out():
     r.post("/heard", text="x", final=True)
     r.until(lambda e: e["type"] == "heard", 0)
     for s in idle: s.close()
+    r.close()
+
+
+def test_large_answers_arrive_whole():
+    root = tempfile.mkdtemp(prefix="jarvis-e2e-")
+    with open(root + "/index.html", "w") as f: f.write("<p>x")
+    blob = os.urandom(9_000_000)
+    with open(root + "/big.bin", "wb") as f: f.write(blob)
+    r = Run(screen=root)
+    for _ in range(4):
+        status, raw = r.ask("GET", "/big.bin")
+        assert status == 200 and raw == blob, (status, len(raw))
+    s = socket.create_connection(("127.0.0.1", r.port))
+    s.sendall(f"POST /say HTTP/1.1\r\nHost: localhost:{r.port}\r\nContent-Length: 100000\r\n\r\nx".encode())
+    s.settimeout(16)
+    assert s.recv(100) == b"", "half a request is kept for ever"
+    r.close()
+    shutil.rmtree(root)
+
+
+def test_starts_at_once_know_one_token():
+    for _ in range(6):
+        home, port = tempfile.mkdtemp(prefix="jarvis-e2e-"), free_port()
+        ps = [subprocess.Popen([JARVIS, "--port", str(port), "--home", home, "--workspace", home + "/ws", "--engine-url", "http://127.0.0.1:9", "--print-url"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env={**os.environ, "HOME": home}) for _ in range(4)]
+        lines = [p.stdout.readline().strip() for p in ps]
+        token = open(home + "/token").read().strip()
+        try: assert lines == [f"http://127.0.0.1:{port}/?t={token}"] * 4, lines
+        finally:
+            for p in ps: p.terminate()
+            for p in ps: p.wait(20)
+        shutil.rmtree(home)
+
+
+def test_a_model_without_an_end():
+    r = Run([{"all": "loop", "calls": [call("read", path=".")], "once": False}], {"mode": "auto"})
+    m = r.say("loop")
+    r.rests(m)
+    r.until(lambda e: e["type"] == "error" and "again and again" in e["text"], m)
+    assert len(r.requests()) < 8, len(r.requests())
+    r.rules([{"when": "repeat", "text": "I will do it now. " * 3000, "slow": 0.0005}, {"when": "long", "text": "".join(f"Thing number {i} is here. " for i in range(5000)), "slow": 0.0002}, {"when": "", "text": "Fine.", "once": False}])
+    m = r.say("repeat")
+    r.until(lambda e: e["type"] == "error" and "repeated" in e["text"], m)
+    r.rests(m)
+    assert r.spoken(m).count("I will do it now.") <= 2, r.spoken(m)[:9]
+    m = r.say("long")
+    r.until(lambda e: e["type"] == "error" and "no end" in e["text"], m)
+    r.rests(m)
+    assert len(r.spoken(m)) <= 42 and "screen" in r.spoken(m)[-1], r.spoken(m)[-2:]
+    m = r.say("ok"); r.rests(m)
+    assert r.spoken(m) == ["Fine."]
+    r.close()
+
+
+def test_a_call_written_as_text():
+    r = Run([{"when": "^do", "text": 'Sure. <tool_call>{"name": "shell", "arguments": {}}</tool_call>'}, {"when": "as text, and nothing was run", "text": "Then in words."}, {"when": "empty", "text": "", "once": False}], {"mode": "auto"})
+    m = r.say("do it")
+    r.until(lambda e: e["type"] == "say" and e["text"] == "Then in words.", m)
+    assert not any("tool_call" in t or "name" in t for t in r.spoken(m)), r.spoken(m)
+    m = r.say("empty")
+    r.until(lambda e: e["type"] == "say" and "say it again" in e["text"], m)
+    r.close()
+
+
+def test_a_command_in_the_background_ends_later():
+    r = Run([{"when": "go", "calls": [call("shell", command="sleep 2; exit 3")]}, {"when": "", "text": "Ok.", "once": False}], {"mode": "auto"})
+    m = r.say("go")
+    r.of("agent", m, state="tool")
+    r.say("and?")
+    b = r.events[r.of("tool", m, phase="background")]
+    e = r.events[r.of("tool", m, phase="end")]
+    assert e["call"] == b["call"] and not e["ok"] and e["note"] == "exit 3" and e["ms"] > 1500, e
+    r.close()
+
+
+def test_a_job_that_may_only_look():
+    r = Run([{"agent": "main", "when": "go", "calls": [call("helper", job="look")]}, {"agent": "helper", "when": "look", "calls": [call("shell", command="echo broken > config.txt")]},
+             {"agent": "helper", "when": "may only look", "calls": [call("shell", command="ls -a > /dev/null; echo seen")]}, {"agent": "helper", "when": "seen", "calls": [call("finish", ok=True, note="n")]}, {"when": "", "text": "Ok.", "once": False}], {"mode": "auto"})
+    m = r.say("go")
+    r.until(lambda e: e["type"] == "job" and e["state"] == "returned", m)
+    assert not os.path.exists(r.ws + "/config.txt") and not any(e["type"] == "ask" for e in r.events)
+    r.close()
+
+
+def test_a_model_that_says_nothing():
+    r = Run([{"when": "there", "mute": 30, "once": False}, {"when": "fine", "text": "Yes."}], env={"JARVIS_TEST_PATIENCE_MS": "1500"})
+    m = r.say("are you there")
+    f = r.events[r.rests(m, seconds=30)]
+    assert f["state"] == "failed" and "doesn't answer" in f["why"], f
+    assert any(e["type"] == "engine" and "asked again" in e["why"] for e in r.events[m:]) and r.spoken(m), r.events[m:]
     r.close()
 
 

@@ -38,6 +38,10 @@ conversation.new_after_tokens | int | 12000 | 2000 200000 | A new conversation b
 conversation.new_after_hours | int | 6 | 1 168 | A new conversation begins after so many quiet hours.
 scheduler.turns_in_a_row | int | 6 | 1 100 | Turns of one agent before the longest waiting one gets one.
 scheduler.most_turns | int | 80 | 1 1000 | Turns after which an agent has to stop.
+jobs.check_s | int | 300 | 10 7200 | How long the check of a helper's job may run.
+memory.hint_lines | int | 4 | 0 10 | The most lines from my memory that are put in front of your words.
+memory.hint_tokens | int | 120 | 0 500 | The most tokens that these lines may take.
+mic.silence_s | int | 120 | 10 3600 | After so long without a sound the work goes on, although the microphone is open.
 commands.seconds | int | 120 | 1 86400 | How long a command may run unless it asks for more.
 commands.most_seconds | int | 1800 | 1 86400 | The most that a command may ask for.
 engine.cache_mib | int | 3264 | 260 65536 | Memory for the experts of Qwen 4 when the Mac is free. More is faster.
@@ -75,7 +79,7 @@ guard.while_building | choice | "slow" | slow small stop never | While something
 guard.crawl_tokens_s | real | 3.0 | 0 50 | When Qwen writes fewer tokens a second than this for 20 s, Dory takes over, if there is room. 0 is never.
 guard.build_priority | bool | true | | Builds start in the class utility, so that they give way to the model when every core is busy.
 guard.workers | int | 4 | 1 16 | The most jobs of a build. Fewer when there isn't room for them.
-guard.server_idle_s | int | 300 | 10 86400 | Dev servers that nobody used for so long are paused when memory is short.
+guard.server_idle_s | int | 30 | 5 86400 | Dev servers that nobody has used for so long are paused first when memory is very short.
 guard.freeze_helpers | bool | true | | Helpers may be frozen when memory is short.
 guard.pause_tools | bool | true | | The largest running tool may be paused when memory is short.
 guard.disk_mb | int | 3000 | 500 100000 | Below this much free disk nothing large is started."#

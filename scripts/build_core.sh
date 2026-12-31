@@ -19,7 +19,7 @@ done
 if [ -z "${BLOOD_CC:-}" ]; then
     if [ -n "$target" ] && [ "$(uname)" != Darwin ] || ! command -v clang >/dev/null 2>&1; then
         command -v "${ZIG:-zig}" >/dev/null 2>&1 || { echo "Neither clang nor zig is here. Install clang 16 or newer, or set ZIG." >&2; exit 1; }
-        BLOOD_CC=$root/core/tools/zig-clang.sh
+        BLOOD_CC=$root/core/tools/zig/clang
         export BLOOD_CC
     fi
 fi

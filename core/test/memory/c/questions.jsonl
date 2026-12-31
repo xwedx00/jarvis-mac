@@ -1,0 +1,110 @@
+{"n": 1, "at": "2026-03-02 20:00", "kind": "fact", "q": "What's the number to get into the changing place... no, the shed, what opens the padlock?", "need": ["4417"], "wrong": []}
+{"n": 2, "at": "2026-09-09 20:00", "kind": "fact", "q": "Which shop was it that does the brass screws?", "need": ["Pascoe's has the brass screws", "Pascoe's sells brass screws"], "wrong": ["Gurney's"]}
+{"n": 3, "at": "2026-11-04 09:00", "kind": "fact", "q": "How much did I pay a year for the first mooring?", "need": ["Nine hundred and forty", "940"], "wrong": []}
+{"n": 4, "at": "2026-12-30 18:00", "kind": "fact", "q": "What was the social worker called again?", "need": ["Gemma Rusk"], "wrong": []}
+{"n": 5, "at": "2026-12-30 18:00", "kind": "fact", "q": "What wood went into the new plank?", "need": ["larch"], "wrong": ["oak"]}
+{"n": 6, "at": "2026-04-01 08:00", "kind": "fact", "q": "What day is Kofi's football?", "need": ["football is Sundays", "Sundays at the rec"], "wrong": []}
+{"n": 7, "at": "2026-08-30 12:00", "kind": "fact", "q": "What did Nadia like that I could get from the deli?", "need": ["ginger chocolate"], "wrong": []}
+{"n": 8, "at": "2026-07-01 19:00", "kind": "fact", "q": "What percentage did I get in my theory exam?", "need": ["Eighty seven", "87"], "wrong": []}
+{"n": 9, "at": "2026-12-20 11:00", "kind": "fact", "q": "What did the clinic reckon was wrong with Dad?", "need": ["vascular"], "wrong": []}
+{"n": 10, "at": "2026-10-20 17:00", "kind": "fact", "q": "Where did Priya's family move to?", "need": ["Leeds"], "wrong": ["Bristol"]}
+{"n": 11, "at": "2026-12-30 18:00", "kind": "fact", "q": "What did I end up paying for that outboard?", "need": ["three hundred for the outboard", "300 for the outboard", "outboard for 300"], "wrong": ["three hundred and fifty", "350"]}
+{"n": 12, "at": "2026-12-15 09:00", "kind": "fact", "q": "Who's the plumber and have I got a number?", "need": ["01632 960318", "oh one six three two", "Ray Hollis"], "wrong": []}
+{"n": 13, "at": "2026-12-01 10:00", "kind": "fact", "q": "What's the changing room code?", "need": ["one two three"], "wrong": ["2806"]}
+{"n": 14, "at": "2026-12-30 18:00", "kind": "fact", "q": "Where's Sam from school off to?", "need": ["Bristol"], "wrong": ["Leeds"]}
+{"n": 15, "at": "2026-12-30 18:00", "kind": "fact", "q": "Where was it Col wanted me to crew to?", "need": ["Brittany"], "wrong": []}
+{"n": 16, "at": "2026-06-20 10:00", "kind": "fact", "q": "Which stroke of paint did I pick for the hull, what colour was it?", "need": ["Dark green"], "wrong": ["navy"]}
+{"n": 17, "at": "2026-05-02 14:00", "kind": "fact", "q": "Where did I put the Marigold up over the winter before she floated?", "need": ["cradle three"], "wrong": ["bay two"]}
+{"n": 18, "at": "2026-12-12 09:00", "kind": "fact", "q": "How does Dad like his tea now?", "need": ["one sugar"], "wrong": ["two"]}
+{"n": 19, "at": "2026-06-10 18:00", "kind": "changed", "q": "What's Sam at the boatyard's number?", "need": ["955081", "nine five five, oh eight one"], "wrong": ["941263", "941, two six three"]}
+{"n": 20, "at": "2026-10-20 08:00", "kind": "changed", "q": "What's the shed code these days?", "need": ["2806", "two eight oh six"], "wrong": ["4417", "four four one seven"]}
+{"n": 21, "at": "2026-06-15 09:00", "kind": "changed", "q": "When is year ten set two on the timetable now?", "need": ["Thursday period five"], "wrong": ["Tuesday period three"]}
+{"n": 22, "at": "2026-12-30 18:00", "kind": "changed", "q": "What blood pressure tablet is Dad on?", "need": ["losartan"], "wrong": ["amlodipine"]}
+{"n": 23, "at": "2026-06-20 12:00", "kind": "changed", "q": "What strength is Dad's amlodipine?", "need": ["ten milligrams"], "wrong": ["five milligrams", "5 mg"]}
+{"n": 24, "at": "2026-09-15 19:00", "kind": "changed", "q": "Who looks after Dad in the daytime at the moment?", "need": ["new carer's called Benedita", "Benedita is new carer", "Benedita's great"], "wrong": ["Dorota"]}
+{"n": 25, "at": "2026-12-30 18:00", "kind": "changed", "q": "Where's the Marigold's mooring?", "need": ["North Quay, berth seven", "North Quay berth 7"], "wrong": ["Pontoon C"]}
+{"n": 26, "at": "2026-10-01 17:00", "kind": "changed", "q": "What am I charging for tutoring?", "need": ["Thirty six", "36 pounds", "36 an hour"], "wrong": ["32", "thirty two"]}
+{"n": 27, "at": "2026-12-30 18:00", "kind": "changed", "q": "What's Kofi's favourite dinner?", "need": ["katsu"], "wrong": ["lasagne"]}
+{"n": 28, "at": "2026-05-13 08:00", "kind": "changed", "q": "When is Dad's memory clinic visit?", "need": ["third of June", "3 June"], "wrong": ["12 May", "19 May", "twelfth of May", "nineteenth of May"]}
+{"n": 29, "at": "2026-09-05 10:00", "kind": "changed", "q": "When's my sailing practical?", "need": ["fifth of October", "5 October"], "wrong": ["14 September", "fourteenth of September"]}
+{"n": 30, "at": "2026-12-30 18:00", "kind": "changed", "q": "Where does Nadia work?", "need": ["starts at the harbour office", "new job harbour office"], "wrong": ["clinic"]}
+{"n": 31, "at": "2026-10-10 09:00", "kind": "changed", "q": "When does Ellis come?", "need": ["Mondays at six"], "wrong": ["Wednesdays"]}
+{"n": 32, "at": "2026-12-30 18:00", "kind": "changed", "q": "What hot drink am I into now?", "need": ["lapsang"], "wrong": ["builder's"]}
+{"n": 33, "at": "2026-12-30 18:00", "kind": "changed", "q": "What hours does Dad's carer do?", "need": ["Nine till two"], "wrong": ["ten till two"]}
+{"n": 34, "at": "2026-11-15 10:00", "kind": "changed", "q": "Where is the boat spending the winter?", "need": ["bay two", "club compound"], "wrong": ["cradle three", "North Quay"]}
+{"n": 35, "at": "2026-12-30 18:00", "kind": "changed", "q": "When is Dad's next clinic visit meant to be?", "need": ["in June"], "wrong": ["December", "16 December"]}
+{"n": 36, "at": "2026-10-30 09:00", "kind": "changed", "q": "Am I doing the head of maths job or not?", "need": ["Said yes to the head of maths", "accepted"], "wrong": ["haven't said yes"]}
+{"n": 37, "at": "2026-12-30 18:00", "kind": "past", "q": "What was Sam Petrie's old number before he got the new phone?", "need": ["941263"], "wrong": ["955081"]}
+{"n": 38, "at": "2026-12-30 18:00", "kind": "past", "q": "Where did I have the boat before North Quay?", "need": ["Pontoon C"], "wrong": ["North Quay"]}
+{"n": 39, "at": "2026-09-20 18:00", "kind": "past", "q": "What did Kofi love to eat before the curry phase?", "need": ["lasagne"], "wrong": ["katsu"]}
+{"n": 40, "at": "2026-12-30 18:00", "kind": "past", "q": "What was the first date we had for Dad's memory clinic?", "need": ["twelfth of May", "12 May"], "wrong": ["19 May", "3 June"]}
+{"n": 41, "at": "2026-11-20 18:00", "kind": "past", "q": "What was my tutoring rate at the start of the year?", "need": ["thirty two", "32 pounds"], "wrong": ["36"]}
+{"n": 42, "at": "2026-12-30 18:00", "kind": "past", "q": "What was the shed padlock before the committee changed it?", "need": ["4417", "four four one seven"], "wrong": ["2806"]}
+{"n": 43, "at": "2026-12-30 18:00", "kind": "date", "q": "When did the Marigold first go in the water?", "need": ["She's in! The Marigold floats", "2026-05-27"], "wrong": []}
+{"n": 44, "at": "2026-12-30 18:00", "kind": "date", "q": "What did I say on the 3rd of May about the boat?", "need": ["hull is going to be dark green", "dark green with cream stripe"], "wrong": []}
+{"n": 45, "at": "2026-10-22 09:00", "kind": "date", "q": "What did Kofi tell me about on Tuesday?", "need": ["his nan"], "wrong": []}
+{"n": 46, "at": "2026-12-30 18:00", "kind": "date", "q": "When did Dad have his fall?", "need": ["Dad's had a fall"], "wrong": []}
+{"n": 47, "at": "2026-04-20 17:00", "kind": "date", "q": "How did we do at the regatta yesterday?", "need": ["won the girls' four"], "wrong": []}
+{"n": 48, "at": "2026-12-30 18:00", "kind": "date", "q": "When did I pass the day skipper theory?", "need": ["Passed. I think", "2026-06-06"], "wrong": []}
+{"n": 49, "at": "2026-12-30 18:00", "kind": "date", "q": "What happened on the 18th of November?", "need": ["They said yes. He's staying", "staying long term"], "wrong": []}
+{"n": 50, "at": "2026-06-16 08:00", "kind": "date", "q": "What did I tell you yesterday evening about Dorota?", "need": ["Dorota's leaving"], "wrong": []}
+{"n": 51, "at": "2026-12-30 18:00", "kind": "date", "q": "When was it Jonah hugged me?", "need": ["He hugged me", "2026-08-20"], "wrong": []}
+{"n": 52, "at": "2026-03-20 09:00", "kind": "date", "q": "What did I tell you last Saturday about the mooring?", "need": ["Pontoon C, berth fourteen", "Pontoon C berth 14"], "wrong": []}
+{"n": 53, "at": "2026-10-10 10:00", "kind": "date", "q": "When did I get my day skipper certificate?", "need": ["I've got it! Day skipper", "day skipper certificate"], "wrong": []}
+{"n": 54, "at": "2026-12-30 18:00", "kind": "date", "q": "Remember when Dad didn't recognise me? What date was that?", "need": ["Dad didn't know me", "Twelfth of September"], "wrong": []}
+{"n": 55, "at": "2026-11-08 19:00", "kind": "date", "q": "What did we do on Saturday morning, the seventh?", "need": ["Head race"], "wrong": []}
+{"n": 56, "at": "2026-08-03 12:00", "kind": "date", "q": "Where did we sail to yesterday?", "need": ["the Stack"], "wrong": []}
+{"n": 57, "at": "2026-12-30 18:00", "kind": "name", "q": "Who is it that teaches me sailing?", "need": ["Col Brannagh"], "wrong": []}
+{"n": 58, "at": "2026-12-30 18:00", "kind": "name", "q": "Who's the boy that coxed the mixed quad at the spring regatta?", "need": ["Theo coxed"], "wrong": ["Jess"]}
+{"n": 59, "at": "2026-12-30 18:00", "kind": "name", "q": "Which pupil was it that cried in the corridor?", "need": ["Theo Baskin cried"], "wrong": []}
+{"n": 60, "at": "2026-12-30 18:00", "kind": "name", "q": "Who broke the oar?", "need": ["Lewis Dunn"], "wrong": ["Lewis Carr"]}
+{"n": 61, "at": "2026-12-30 18:00", "kind": "name", "q": "Which Lewis stroked the men's boat at the head race?", "need": ["Lewis Carr"], "wrong": ["Lewis Dunn"]}
+{"n": 62, "at": "2026-12-30 18:00", "kind": "name", "q": "Which Maya did I move to the front because she couldn't see?", "need": ["Maya Oduya"], "wrong": ["Maya Trent", "Maya Lin"]}
+{"n": 63, "at": "2026-12-30 18:00", "kind": "name", "q": "Who was it at bow that caught a crab and still won?", "need": ["Jess caught a crab"], "wrong": ["Amara"]}
+{"n": 64, "at": "2026-12-30 18:00", "kind": "name", "q": "Who painted the boat's name on?", "need": ["Kofi painted the name"], "wrong": []}
+{"n": 65, "at": "2026-12-30 18:00", "kind": "name", "q": "Who's lending us the sensor for the door?", "need": ["Nadia's lending"], "wrong": ["Benedita"]}
+{"n": 66, "at": "2026-12-30 18:00", "kind": "name", "q": "Who did I swap duty with back in February?", "need": ["Sam Adeyemi"], "wrong": ["Sam Petrie"]}
+{"n": 67, "at": "2026-12-30 18:00", "kind": "name", "q": "Who had Kofi while I was away on the sailing week?", "need": ["Nadia's got Kofi"], "wrong": ["Benedita"]}
+{"n": 68, "at": "2026-10-01 09:00", "kind": "name", "q": "What's the care agency I was going to ring?", "need": ["Tidewell"], "wrong": []}
+{"n": 69, "at": "2026-12-30 18:00", "kind": "name", "q": "Who sorted the new berth for me?", "need": ["Nadia sorted it"], "wrong": []}
+{"n": 70, "at": "2026-12-30 18:00", "kind": "name", "q": "Which lad got a seven in the mock when he couldn't do ratios the year before?", "need": ["Jonah got a seven", "Jonah Pike"], "wrong": []}
+{"n": 71, "at": "2026-12-30 18:00", "kind": "paraphrase", "q": "What do I owe that woman money back for, was there something?", "need": ["paid me twice"], "wrong": []}
+{"n": 72, "at": "2026-12-30 18:00", "kind": "paraphrase", "q": "How should Benedita wake my father gently?", "need": ["radio on low"], "wrong": []}
+{"n": 73, "at": "2026-12-30 18:00", "kind": "paraphrase", "q": "Is there anything I shouldn't correct him on when he thinks she's still alive?", "need": ["go along with it"], "wrong": []}
+{"n": 74, "at": "2026-12-30 18:00", "kind": "paraphrase", "q": "Has the little one had any trouble with his teeth?", "need": ["No fillings"], "wrong": []}
+{"n": 75, "at": "2026-04-15 09:00", "kind": "paraphrase", "q": "Is something off with the wood on my sloop?", "need": ["garboard plank's gone soft"], "wrong": []}
+{"n": 76, "at": "2026-12-30 18:00", "kind": "paraphrase", "q": "What does the lad want under the tree?", "need": ["Kofi wants a wetsuit"], "wrong": []}
+{"n": 77, "at": "2026-12-30 18:00", "kind": "paraphrase", "q": "How's the engine been running since I bought it?", "need": ["Outboard behaved"], "wrong": []}
+{"n": 78, "at": "2026-12-30 18:00", "kind": "paraphrase", "q": "Did anything happen with Dad wandering about before daylight?", "need": ["Dad was up at four"], "wrong": []}
+{"n": 79, "at": "2026-12-30 18:00", "kind": "paraphrase", "q": "Which place in town is shutting down?", "need": ["Pascoe's is closing"], "wrong": ["Gurney's"]}
+{"n": 80, "at": "2026-12-30 18:00", "kind": "paraphrase", "q": "What was I so worried about saying in front of the boy?", "need": ["Don't mention it in front of him", "Panel's on the eighteenth"], "wrong": []}
+{"n": 81, "at": "2026-12-30 18:00", "kind": "paraphrase", "q": "How did I feel about the promotion?", "need": ["Sick. Flattered"], "wrong": []}
+{"n": 82, "at": "2026-12-30 18:00", "kind": "paraphrase", "q": "Is there some secret I asked you to keep about my friend's career?", "need": ["thinking of leaving the clinic"], "wrong": []}
+{"n": 83, "at": "2026-12-30 18:00", "kind": "paraphrase", "q": "What's wrong with the way my yacht steers?", "need": ["Heavy on the helm", "mast rake"], "wrong": []}
+{"n": 84, "at": "2026-12-30 18:00", "kind": "paraphrase", "q": "Have we had any family news from the old helper?", "need": ["daughter's had the baby"], "wrong": []}
+{"n": 85, "at": "2026-12-30 18:00", "kind": "paraphrase", "q": "What did he open up to me about from when he was little?", "need": ["caravan at Porthwen", "about his nan"], "wrong": []}
+{"n": 86, "at": "2026-12-30 18:00", "kind": "paraphrase", "q": "Why was his medicine swapped?", "need": ["ankles were swelling"], "wrong": []}
+{"n": 87, "at": "2026-12-30 18:00", "kind": "paraphrase", "q": "Where do I keep the camping gear?", "need": ["always the loft"], "wrong": []}
+{"n": 88, "at": "2026-12-30 18:00", "kind": "paraphrase", "q": "What did the cabbie... I mean the mechanic say was broken on my motor?", "need": ["Garage says battery"], "wrong": []}
+{"n": 89, "at": "2026-12-30 18:00", "kind": "paraphrase", "q": "Which of my students is aiming to carry on with harder maths?", "need": ["Maya T asked about further maths", "Maya Trent's in"], "wrong": ["Maya Oduya"]}
+{"n": 90, "at": "2026-12-30 18:00", "kind": "paraphrase", "q": "Did the young man enjoy his first trip on the water with us, stomach and all?", "need": ["sick off the side"], "wrong": []}
+{"n": 91, "at": "2026-03-15 10:00", "kind": "reply", "q": "Which pontoon did I say... and roughly what's it costing me?", "need": ["Nine hundred and forty", "940"], "wrong": []}
+{"n": 92, "at": "2026-12-30 18:00", "kind": "reply", "q": "Which day did we settle on to check on Theo?", "need": ["Friday. Quietly"], "wrong": []}
+{"n": 93, "at": "2026-12-30 18:00", "kind": "reply", "q": "What time did I say Ellis was on Wednesdays?", "need": ["Five.", "Wednesdays at five"], "wrong": ["six"]}
+{"n": 94, "at": "2026-08-01 09:00", "kind": "reply", "q": "What hours is the new carer doing?", "need": ["Nine till two"], "wrong": ["ten till two"]}
+{"n": 95, "at": "2026-12-30 18:00", "kind": "reply", "q": "What shop was the cake for Dorota's do from?", "need": ["The Saltbox"], "wrong": ["deli"]}
+{"n": 96, "at": "2026-12-30 18:00", "kind": "none", "q": "When's Kofi's birthday?", "need": [], "wrong": []}
+{"n": 97, "at": "2026-12-30 18:00", "kind": "none", "q": "How long is the Marigold, stem to stern?", "need": [], "wrong": []}
+{"n": 98, "at": "2026-12-30 18:00", "kind": "none", "q": "What's Col's phone number?", "need": [], "wrong": []}
+{"n": 99, "at": "2026-12-30 18:00", "kind": "none", "q": "What's the name of Dad's GP?", "need": [], "wrong": []}
+{"n": 100, "at": "2026-12-30 18:00", "kind": "none", "q": "Where does Nadia live?", "need": [], "wrong": []}
+{"n": 101, "at": "2026-12-30 18:00", "kind": "none", "q": "What grade did Maya Oduya get in her mock?", "need": [], "wrong": []}
+{"n": 102, "at": "2026-12-30 18:00", "kind": "none", "q": "What's Benedita's surname?", "need": [], "wrong": []}
+{"n": 103, "at": "2026-12-30 18:00", "kind": "none", "q": "How much is Tidewell charging us an hour?", "need": [], "wrong": []}
+{"n": 104, "at": "2026-12-30 18:00", "kind": "none", "q": "What size shoes does Kofi take?", "need": [], "wrong": []}
+{"n": 105, "at": "2026-12-30 18:00", "kind": "none", "q": "When does the boat insurance run out?", "need": [], "wrong": []}
+{"n": 106, "at": "2026-12-30 18:00", "kind": "none", "q": "What's the wifi password?", "need": [], "wrong": []}
+{"n": 107, "at": "2026-12-30 18:00", "kind": "none", "q": "What's Sam Adeyemi's partner called?", "need": [], "wrong": []}
+{"n": 108, "at": "2026-12-30 18:00", "kind": "none", "q": "How much did the new boat cover cost?", "need": [], "wrong": []}
+{"n": 109, "at": "2026-12-30 18:00", "kind": "none", "q": "What did Ellis get in the mocks?", "need": [], "wrong": []}
+{"n": 110, "at": "2026-12-30 18:00", "kind": "none", "q": "What's Gemma's email address?", "need": [], "wrong": []}

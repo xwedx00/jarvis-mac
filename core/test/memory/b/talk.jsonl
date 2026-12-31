@@ -1,0 +1,671 @@
+{"at": "2026-01-02 07:40", "who": "you", "text": "Morning. Just off shift, god that was long. What's the weather doing?"}
+{"at": "2026-01-02 07:41", "who": "jarvis", "text": "Three degrees and drizzling, clearing around eleven."}
+{"at": "2026-01-02 07:42", "who": "you", "text": "Fine, I'll be asleep for the clearing bit anyway."}
+{"at": "2026-01-02 07:43", "who": "you", "text": "Remind me we're low on oat milk. And, um, washing powder."}
+{"at": "2026-01-02 07:44", "who": "jarvis", "text": "Added both to the shopping list."}
+{"at": "2026-01-03 15:20", "who": "you", "text": "Okay, awake. Ish. Tell me the Rust thing again, borrowing."}
+{"at": "2026-01-03 15:21", "who": "jarvis", "text": "You can have many readers or one writer, never both at once."}
+{"at": "2026-01-03 15:22", "who": "you", "text": "Right. So my tuner thing fails because I'm holding the list while I push to it."}
+{"at": "2026-01-03 15:23", "who": "did", "text": "ran cargo build in ~/tuner, failed with E0502"}
+{"at": "2026-01-03 15:24", "who": "you", "text": "Yeah there it is. Leave it, I'll look after food."}
+{"at": "2026-01-04 19:20", "who": "you", "text": "Kettle on. What's the time, actually?"}
+{"at": "2026-01-04 19:21", "who": "jarvis", "text": "Twenty past seven in the evening."}
+{"at": "2026-01-04 19:22", "who": "you", "text": "Feels like breakfast. It is breakfast."}
+{"at": "2026-01-04 19:23", "who": "jarvis", "text": "Want the news?"}
+{"at": "2026-01-04 19:24", "who": "you", "text": "God no. Just the weather."}
+{"at": "2026-01-04 19:25", "who": "jarvis", "text": "Frost tonight, minus two."}
+{"at": "2026-01-05 16:05", "who": "you", "text": "So for the record I'm doing seven on, seven off at St Brannoc's at the moment. Nights."}
+{"at": "2026-01-05 16:06", "who": "jarvis", "text": "Noted. Is this an on week?"}
+{"at": "2026-01-05 16:07", "who": "you", "text": "Yeah, started yesterday. Ugh."}
+{"at": "2026-01-05 16:08", "who": "you", "text": "Also Rafe rang. My brother. He's actually doing it, he proposed to Hollis."}
+{"at": "2026-01-05 16:09", "who": "jarvis", "text": "Congratulations to them."}
+{"at": "2026-01-05 16:10", "who": "you", "text": "They want June next year. Twelfth of June 2027, at Larkfield Barn, if they can get it."}
+{"at": "2026-01-05 16:11", "who": "you", "text": "And apparently I'm helping plan it, which, fine."}
+{"at": "2026-01-07 16:15", "who": "you", "text": "Cold in here. Is the heating on?"}
+{"at": "2026-01-07 16:16", "who": "jarvis", "text": "It's set to seventeen."}
+{"at": "2026-01-07 16:17", "who": "you", "text": "Make it eighteen. And what day is bin day?"}
+{"at": "2026-01-07 16:18", "who": "jarvis", "text": "Friday, recycling this week."}
+{"at": "2026-01-08 17:30", "who": "you", "text": "What time's choir? No, I know, it's Tuesdays. I missed it this week, work."}
+{"at": "2026-01-08 17:31", "who": "jarvis", "text": "You did. Shall I note rehearsals on Tuesdays?"}
+{"at": "2026-01-08 17:32", "who": "you", "text": "Yeah, Tuesdays, half seven, at the Methodist hall on Gannet Street."}
+{"at": "2026-01-08 17:33", "who": "you", "text": "Sam's going to be cross. Choir Sam, Sam Pettifer, not work Sam."}
+{"at": "2026-01-10 13:30", "who": "you", "text": "Radiator in my room's cold at the top."}
+{"at": "2026-01-10 13:31", "who": "jarvis", "text": "It probably needs bleeding."}
+{"at": "2026-01-10 13:32", "who": "you", "text": "Where's the little key thing."}
+{"at": "2026-01-10 13:33", "who": "jarvis", "text": "You haven't told me."}
+{"at": "2026-01-10 13:34", "who": "you", "text": "Drawer of doom, then."}
+{"at": "2026-01-11 08:10", "who": "you", "text": "Work Sam swapped a shift with me so I owe them one."}
+{"at": "2026-01-11 08:11", "who": "jarvis", "text": "Do you want a reminder to return the favour?"}
+{"at": "2026-01-11 08:12", "who": "you", "text": "Nah, they'll remind me. Sam Adeyemi never forgets anything."}
+{"at": "2026-01-11 08:13", "who": "you", "text": "Is the number 14 bus running? There were roadworks."}
+{"at": "2026-01-11 08:14", "who": "jarvis", "text": "It's diverted along Quarry Road until February."}
+{"at": "2026-01-11 08:15", "who": "you", "text": "Brilliant. Love that for me."}
+{"at": "2026-01-13 16:45", "who": "you", "text": "Choir tonight. We're doing the Fauré, which I can't count."}
+{"at": "2026-01-13 16:46", "who": "you", "text": "Alto section is basically me and Wendeline."}
+{"at": "2026-01-13 16:47", "who": "jarvis", "text": "Would a slowed-down recording help?"}
+{"at": "2026-01-13 16:48", "who": "you", "text": "Maybe later. Where's my folder. Never mind, it's in my bag."}
+{"at": "2026-01-14 09:00", "who": "you", "text": "The front door code's changed, landlord texted. It's 4471 now."}
+{"at": "2026-01-14 09:01", "who": "jarvis", "text": "Saved: front door code 4471."}
+{"at": "2026-01-14 09:02", "who": "you", "text": "Tell me that if I ever stand outside like an idiot."}
+{"at": "2026-01-14 09:03", "who": "you", "text": "Priyam's cooking tonight so I don't have to think."}
+{"at": "2026-01-14 09:04", "who": "you", "text": "Dougal's left his trainers on the stairs again."}
+{"at": "2026-01-16 15:30", "who": "jarvis", "text": "Did you want the blinds schedule changed for your week off?"}
+{"at": "2026-01-16 15:31", "who": "you", "text": "Yeah. Leave them up."}
+{"at": "2026-01-16 15:32", "who": "you", "text": "Also how long do you boil an egg, soft."}
+{"at": "2026-01-16 15:33", "who": "jarvis", "text": "Six minutes."}
+{"at": "2026-01-16 15:34", "who": "you", "text": "Six. Right."}
+{"at": "2026-01-18 14:40", "who": "you", "text": "Which shop had the solder, was it Pettigrew's?"}
+{"at": "2026-01-18 14:41", "who": "jarvis", "text": "I don't have that recorded."}
+{"at": "2026-01-18 14:42", "who": "you", "text": "Doesn't matter, I've got half a reel."}
+{"at": "2026-01-19 14:15", "who": "you", "text": "Booked the dentist. Seventeenth of March at ten past four."}
+{"at": "2026-01-19 14:16", "who": "jarvis", "text": "I've put it in: dentist, 17 March, 16:10."}
+{"at": "2026-01-19 14:17", "who": "you", "text": "It's Dr Lisle, the one on Pinder Street, not the old one."}
+{"at": "2026-01-19 14:18", "who": "you", "text": "What's twenty percent of eighty-five?"}
+{"at": "2026-01-19 14:19", "who": "jarvis", "text": "Seventeen."}
+{"at": "2026-01-19 14:20", "who": "you", "text": "Ta."}
+{"at": "2026-01-21 17:45", "who": "you", "text": "I've got a form to do for the professional register, ugh."}
+{"at": "2026-01-21 17:46", "who": "jarvis", "text": "Would a reminder help?"}
+{"at": "2026-01-21 17:47", "who": "you", "text": "Fifth of Feb. No, it's due the end of Feb. The twenty-eighth."}
+{"at": "2026-01-21 17:48", "who": "jarvis", "text": "Reminder set for 21 February."}
+{"at": "2026-01-22 15:50", "who": "you", "text": "The Grundig came out of the loft. My radio, not the Bush, the big one with the green eye."}
+{"at": "2026-01-22 15:51", "who": "jarvis", "text": "Is it working?"}
+{"at": "2026-01-22 15:52", "who": "you", "text": "Hums like a fridge. I reckon it's the smoothing caps."}
+{"at": "2026-01-22 15:53", "who": "you", "text": "The Bush is still waiting on a new dial cord, don't let me forget."}
+{"at": "2026-01-22 15:54", "who": "you", "text": "And the little Ekco is for Rafe, secretly. Wedding present. Don't say it when he's here."}
+{"at": "2026-01-22 15:55", "who": "jarvis", "text": "Understood, the Ekco is a surprise."}
+{"at": "2026-01-24 10:05", "who": "you", "text": "Order capacitors from Valveyard. No wait, check Pettigrew's first, it's on my way."}
+{"at": "2026-01-24 10:06", "who": "jarvis", "text": "Pettigrew's opens nine to five, closed Sundays."}
+{"at": "2026-01-24 10:07", "who": "you", "text": "Okay I'll pop in Monday. What's the weather Monday?"}
+{"at": "2026-01-24 10:08", "who": "jarvis", "text": "Dry and cold, one degree."}
+{"at": "2026-01-25 11:10", "who": "you", "text": "Grocer's Yard is out of the good bread."}
+{"at": "2026-01-25 11:11", "who": "jarvis", "text": "Shall I note anything else?"}
+{"at": "2026-01-25 11:12", "who": "you", "text": "Tomatoes, onions, those crackers."}
+{"at": "2026-01-25 11:13", "who": "you", "text": "Not those ones, the seedy ones."}
+{"at": "2026-01-27 17:00", "who": "you", "text": "Tuesday, choir. Can you tell Priyam... no, I'll text them."}
+{"at": "2026-01-27 17:01", "who": "you", "text": "Priyam's on a deadline, they work at Lumen Architects, they've been miserable all week."}
+{"at": "2026-01-27 17:02", "who": "you", "text": "Do we have eggs?"}
+{"at": "2026-01-27 17:03", "who": "jarvis", "text": "You added eggs on Sunday and haven't crossed them off."}
+{"at": "2026-01-30 16:20", "who": "you", "text": "Mo came round. Mo's still at the central library, wants to jack it in."}
+{"at": "2026-01-30 16:21", "who": "jarvis", "text": "That sounds like a long chat."}
+{"at": "2026-01-30 16:22", "who": "you", "text": "Two hours. And a whole packet of biscuits."}
+{"at": "2026-01-30 16:23", "who": "you", "text": "My favourite tea at the minute is lapsang souchong, by the way, if anyone asks what to get me."}
+{"at": "2026-01-30 16:24", "who": "jarvis", "text": "I'll remember lapsang."}
+{"at": "2026-01-30 16:25", "who": "you", "text": "Dougal says it smells like a bonfire. Dougal is wrong."}
+{"at": "2026-02-02 08:20", "who": "you", "text": "I'm vegetarian, you know that, right? Because that recipe had gelatine."}
+{"at": "2026-02-02 08:21", "who": "jarvis", "text": "I'll filter for vegetarian from now on."}
+{"at": "2026-02-02 08:22", "who": "you", "text": "Good. Show me something with lentils."}
+{"at": "2026-02-02 08:23", "who": "jarvis", "text": "There's a red lentil and coconut soup, about thirty minutes."}
+{"at": "2026-02-02 08:24", "who": "you", "text": "Yeah that one."}
+{"at": "2026-02-04 15:40", "who": "you", "text": "My phone bill. I'm with Vell Mobile and it's eighteen quid a month, which is daft."}
+{"at": "2026-02-04 15:41", "who": "jarvis", "text": "The contract end date would help. Do you know it?"}
+{"at": "2026-02-04 15:42", "who": "you", "text": "August sometime. Ask me in July."}
+{"at": "2026-02-04 15:43", "who": "you", "text": "Also the bike's got a flat."}
+{"at": "2026-02-06 16:00", "who": "you", "text": "What's a four digit number that isn't my birthday, I need a PIN for the gym."}
+{"at": "2026-02-06 16:01", "who": "jarvis", "text": "Pick something random and don't tell me."}
+{"at": "2026-02-06 16:02", "who": "you", "text": "Fair. Wise."}
+{"at": "2026-02-06 16:03", "who": "you", "text": "I'm not going to the gym anyway."}
+{"at": "2026-02-07 11:30", "who": "you", "text": "Rafe and Hollis are coming Saturday next. The fourteenth."}
+{"at": "2026-02-07 11:31", "who": "jarvis", "text": "I've noted the visit on 14 February."}
+{"at": "2026-02-07 11:32", "who": "you", "text": "Hide the Ekco. Seriously."}
+{"at": "2026-02-07 11:33", "who": "you", "text": "Hollis is allergic to walnuts, like properly, so nothing with walnuts that day. Or at the wedding."}
+{"at": "2026-02-07 11:34", "who": "jarvis", "text": "Walnut allergy noted."}
+{"at": "2026-02-09 17:25", "who": "you", "text": "Radio four's doing a thing on valves. Put it on."}
+{"at": "2026-02-09 17:26", "who": "jarvis", "text": "Playing now."}
+{"at": "2026-02-09 17:27", "who": "you", "text": "Louder. No, that's too loud."}
+{"at": "2026-02-10 16:30", "who": "you", "text": "Choir. Sam wants us off book by Easter. Ha."}
+{"at": "2026-02-10 16:31", "who": "you", "text": "Which Sam? Choir Sam."}
+{"at": "2026-02-10 16:32", "who": "you", "text": "What's the Rust word for, like, maybe nothing."}
+{"at": "2026-02-10 16:33", "who": "jarvis", "text": "Option. It's either Some value or None."}
+{"at": "2026-02-10 16:34", "who": "you", "text": "Option. Yes."}
+{"at": "2026-02-12 15:05", "who": "you", "text": "Which platform does the Wrenby train go from, I'm seeing Mum Sunday."}
+{"at": "2026-02-12 15:06", "who": "jarvis", "text": "It varies. Where do you usually catch it?"}
+{"at": "2026-02-12 15:07", "who": "you", "text": "Calder Bridge. Which platform was it last time, two? No."}
+{"at": "2026-02-12 15:08", "who": "jarvis", "text": "Do you remember it?"}
+{"at": "2026-02-12 15:09", "who": "you", "text": "Platform four. Yeah, four."}
+{"at": "2026-02-14 19:05", "who": "you", "text": "They loved the soup. Rafe had three bowls."}
+{"at": "2026-02-14 19:06", "who": "you", "text": "Hollis wants the cake to be lemon. Rafe wants chocolate. War."}
+{"at": "2026-02-14 19:07", "who": "jarvis", "text": "Two tiers would settle it."}
+{"at": "2026-02-14 19:08", "who": "you", "text": "Ha, maybe. Put it on the wedding notes, lemon and chocolate."}
+{"at": "2026-02-14 19:09", "who": "did", "text": "added \"cake: lemon and chocolate\" to wedding notes"}
+{"at": "2026-02-17 14:55", "who": "you", "text": "Got a quote for the cake from Crumb and Co. Three hundred and forty pounds."}
+{"at": "2026-02-17 14:56", "who": "jarvis", "text": "Saved: Crumb and Co cake quote, £340."}
+{"at": "2026-02-17 14:57", "who": "you", "text": "Feels steep for flour. What's the weather, do I need the big coat?"}
+{"at": "2026-02-17 14:58", "who": "jarvis", "text": "Yes. Two degrees with a cold wind."}
+{"at": "2026-02-19 14:55", "who": "you", "text": "Priyam says the recycling was missed. Again."}
+{"at": "2026-02-19 14:56", "who": "jarvis", "text": "You can report it on the council site."}
+{"at": "2026-02-19 14:57", "who": "you", "text": "Later. Much later."}
+{"at": "2026-02-19 14:58", "who": "you", "text": "Is it going to snow?"}
+{"at": "2026-02-19 14:59", "who": "jarvis", "text": "Unlikely. Sleet at most."}
+{"at": "2026-02-20 17:10", "who": "you", "text": "Locker code at work, so I stop forgetting. 0926."}
+{"at": "2026-02-20 17:11", "who": "jarvis", "text": "Saved as your work locker code."}
+{"at": "2026-02-20 17:12", "who": "you", "text": "Not the bike lock, the bike lock is different."}
+{"at": "2026-02-20 17:13", "who": "you", "text": "Bike lock is 318, the three dial one."}
+{"at": "2026-02-20 17:14", "who": "jarvis", "text": "Both saved, separately."}
+{"at": "2026-02-23 08:00", "who": "you", "text": "Night from hell. Two sets of chemo bags and the fridge alarm went off."}
+{"at": "2026-02-23 08:01", "who": "jarvis", "text": "Sorry. Do you want the blinds reminder?"}
+{"at": "2026-02-23 08:02", "who": "you", "text": "Yeah. And no calls till two."}
+{"at": "2026-02-23 08:03", "who": "you", "text": "My manager, Helen, says we're short till spring."}
+{"at": "2026-02-26 16:35", "who": "jarvis", "text": "You've been up nine hours. Is this a day off?"}
+{"at": "2026-02-26 16:36", "who": "you", "text": "Off week. I'm doing nothing."}
+{"at": "2026-02-26 16:37", "who": "you", "text": "Actually, wash the kitchen floor. Not you, obviously."}
+{"at": "2026-02-26 16:38", "who": "you", "text": "How's the weather looking for the weekend?"}
+{"at": "2026-02-26 16:39", "who": "jarvis", "text": "Showers Saturday, sun Sunday."}
+{"at": "2026-02-28 13:00", "who": "you", "text": "I've read the same page about traits and structs four times."}
+{"at": "2026-02-28 13:01", "who": "jarvis", "text": "Want a shorter explanation?"}
+{"at": "2026-02-28 13:02", "who": "you", "text": "No, I want a nap."}
+{"at": "2026-03-02 15:00", "who": "you", "text": "Can you play that choir thing, the Fauré, from the start?"}
+{"at": "2026-03-02 15:01", "who": "jarvis", "text": "Playing the Requiem."}
+{"at": "2026-03-02 15:02", "who": "you", "text": "Skip to the quiet one."}
+{"at": "2026-03-03 16:00", "who": "you", "text": "Tuesday. Choir. I've got a cold, I'll mouth it."}
+{"at": "2026-03-03 16:01", "who": "you", "text": "Order more paracetamol, the house lot, not work, obviously."}
+{"at": "2026-03-03 16:02", "who": "jarvis", "text": "Added paracetamol to the list."}
+{"at": "2026-03-03 16:03", "who": "you", "text": "Dougal's starting to talk about moving to Leeds. Hmm."}
+{"at": "2026-03-05 15:15", "who": "you", "text": "Fixed the Bush! Dial cord's on, runs smooth."}
+{"at": "2026-03-05 15:16", "who": "jarvis", "text": "Nice work."}
+{"at": "2026-03-05 15:17", "who": "you", "text": "Took three goes. Cord came from Pettigrew's, one pound twenty."}
+{"at": "2026-03-05 15:18", "who": "you", "text": "Grundig next. It's still humming."}
+{"at": "2026-03-05 15:19", "who": "did", "text": "searched for Grundig 3028 service sheet, saved PDF to ~/radios"}
+{"at": "2026-03-07 15:30", "who": "you", "text": "Choir's got a new tenor, he's loud."}
+{"at": "2026-03-07 15:31", "who": "jarvis", "text": "Is that a good thing?"}
+{"at": "2026-03-07 15:32", "who": "you", "text": "It's a thing. Sam looks delighted, choir Sam."}
+{"at": "2026-03-07 15:33", "who": "you", "text": "Work Sam doesn't care about choir at all."}
+{"at": "2026-03-09 14:30", "who": "you", "text": "The dentist rang, they've moved me. It's now the thirty-first of March, same time."}
+{"at": "2026-03-09 14:31", "who": "jarvis", "text": "Updated: dentist 31 March, 16:10."}
+{"at": "2026-03-09 14:32", "who": "you", "text": "Fine. Less fine is I need milk. Proper milk, for Priyam."}
+{"at": "2026-03-12 16:40", "who": "you", "text": "What's a good way to learn lifetimes without crying."}
+{"at": "2026-03-12 16:41", "who": "jarvis", "text": "Start with functions that return a reference to one of their inputs."}
+{"at": "2026-03-12 16:42", "who": "you", "text": "Okay. Ola, my tutor, said the same."}
+{"at": "2026-03-12 16:43", "who": "you", "text": "I see Ola on Monday evenings, online."}
+{"at": "2026-03-14 10:45", "who": "you", "text": "The shop on the corner's closing. The newsagent."}
+{"at": "2026-03-14 10:46", "who": "jarvis", "text": "That's a shame."}
+{"at": "2026-03-14 10:47", "who": "you", "text": "Where will I get emergency biscuits."}
+{"at": "2026-03-14 10:48", "who": "jarvis", "text": "Costmart's five minutes further."}
+{"at": "2026-03-16 17:20", "who": "you", "text": "Monday, Ola. Run the tests first."}
+{"at": "2026-03-16 17:21", "who": "did", "text": "ran cargo test in ~/tuner, 6 passed, 1 failed"}
+{"at": "2026-03-16 17:22", "who": "you", "text": "The one failing is the frequency rounding. Of course."}
+{"at": "2026-03-16 17:23", "who": "you", "text": "What's ten twenty-one kilohertz in metres?"}
+{"at": "2026-03-16 17:24", "who": "jarvis", "text": "About 294 metres."}
+{"at": "2026-03-18 15:25", "who": "jarvis", "text": "What colour do you want on the calendar for wedding things?"}
+{"at": "2026-03-18 15:26", "who": "you", "text": "Uh. Yellow."}
+{"at": "2026-03-18 15:27", "who": "you", "text": "And choir's blue, work's grey."}
+{"at": "2026-03-18 15:28", "who": "you", "text": "Radios, whatever's left."}
+{"at": "2026-03-20 16:10", "who": "you", "text": "Delete the old list, the party one."}
+{"at": "2026-03-20 16:11", "who": "did", "text": "deleted list \"New Year party\""}
+{"at": "2026-03-20 16:12", "who": "you", "text": "Ta. Cluttered."}
+{"at": "2026-03-21 12:00", "who": "you", "text": "Went to Costmart, they've no decent lentils. Grocer's Yard next time."}
+{"at": "2026-03-21 12:01", "who": "jarvis", "text": "Noted."}
+{"at": "2026-03-21 12:02", "who": "you", "text": "Spent forty quid on basically nothing."}
+{"at": "2026-03-21 12:03", "who": "you", "text": "Priyam's plant is dying and I'm not saying anything."}
+{"at": "2026-03-23 16:45", "who": "you", "text": "Who's singing that?"}
+{"at": "2026-03-23 16:46", "who": "jarvis", "text": "That's a recording of the Tallis Scholars."}
+{"at": "2026-03-23 16:47", "who": "you", "text": "Huh. Better than us."}
+{"at": "2026-03-23 16:48", "who": "you", "text": "Skip to the next one."}
+{"at": "2026-03-26 15:00", "who": "you", "text": "Ugh, dentist moved AGAIN. Fourteenth of April now, five to nine in the morning."}
+{"at": "2026-03-26 15:01", "who": "jarvis", "text": "Updated: dentist 14 April, 08:55."}
+{"at": "2026-03-26 15:02", "who": "you", "text": "Which is right after a night. Lovely. My teeth will be asleep."}
+{"at": "2026-03-29 12:30", "who": "you", "text": "Clocks forward. I've lost an hour of sleep and I resent it."}
+{"at": "2026-03-29 12:31", "who": "jarvis", "text": "It happens to everyone tonight."}
+{"at": "2026-03-29 12:32", "who": "you", "text": "Not everyone's asleep at midday."}
+{"at": "2026-03-31 16:10", "who": "you", "text": "Choir. Sam says the summer concert is the twenty-seventh of June at St Olave's."}
+{"at": "2026-03-31 16:11", "who": "jarvis", "text": "Added: summer concert, 27 June, St Olave's."}
+{"at": "2026-03-31 16:12", "who": "you", "text": "Black top, green scarf. I don't own a green scarf."}
+{"at": "2026-04-02 16:25", "who": "you", "text": "New rota. From next week I'm doing four on, four off. Better for sleeping, apparently."}
+{"at": "2026-04-02 16:26", "who": "jarvis", "text": "So seven on seven off ends this week."}
+{"at": "2026-04-02 16:27", "who": "you", "text": "Yep. Four on four off from Monday the sixth."}
+{"at": "2026-04-02 16:28", "who": "you", "text": "Can you work out if I've got the choir Tuesdays off?"}
+{"at": "2026-04-02 16:29", "who": "jarvis", "text": "Some of them. I'll flag clashes as they come."}
+{"at": "2026-04-04 14:20", "who": "you", "text": "Rafe sent a picture of a marquee. Why. There's a barn."}
+{"at": "2026-04-04 14:21", "who": "jarvis", "text": "Perhaps for the garden."}
+{"at": "2026-04-04 14:22", "who": "you", "text": "He's just sending me things now."}
+{"at": "2026-04-04 14:23", "who": "you", "text": "Reply thumbs up. No, I'll do it."}
+{"at": "2026-04-07 16:50", "who": "you", "text": "Skipping choir, I'm on. See, this is why."}
+{"at": "2026-04-07 16:51", "who": "jarvis", "text": "Shall I message Sam?"}
+{"at": "2026-04-07 16:52", "who": "you", "text": "I'll text them. Which number is choir Sam's... no I've got it."}
+{"at": "2026-04-07 16:53", "who": "you", "text": "Play some radio. Not one of mine, a working one."}
+{"at": "2026-04-08 16:40", "who": "you", "text": "Priyam, Dougal, who's used all the hot water?"}
+{"at": "2026-04-08 16:41", "who": "jarvis", "text": "I don't know."}
+{"at": "2026-04-08 16:42", "who": "you", "text": "Rhetorical."}
+{"at": "2026-04-10 14:40", "who": "jarvis", "text": "Who should I put as your emergency contact on the house sheet?"}
+{"at": "2026-04-10 14:41", "who": "you", "text": "Priyam. No, put Mum. Beatrix, the number's in my phone."}
+{"at": "2026-04-10 14:42", "who": "jarvis", "text": "Beatrix, noted."}
+{"at": "2026-04-10 14:43", "who": "you", "text": "And shopping: bin bags, oats, a lemon."}
+{"at": "2026-04-12 17:00", "who": "you", "text": "Easter eggs. Dougal's eaten mine."}
+{"at": "2026-04-12 17:01", "who": "jarvis", "text": "Shall I add one to the list?"}
+{"at": "2026-04-12 17:02", "who": "you", "text": "Two. One's for spite."}
+{"at": "2026-04-14 10:05", "who": "you", "text": "Teeth done. One filling. Dr Lisle says stop with the boiled sweets."}
+{"at": "2026-04-14 10:06", "who": "jarvis", "text": "Do you need a follow up?"}
+{"at": "2026-04-14 10:07", "who": "you", "text": "Six months. Don't book it yet."}
+{"at": "2026-04-14 10:08", "who": "you", "text": "Hungry but numb."}
+{"at": "2026-04-16 15:40", "who": "you", "text": "What's the Rust thing for a list that grows?"}
+{"at": "2026-04-16 15:41", "who": "jarvis", "text": "A Vec."}
+{"at": "2026-04-16 15:42", "who": "you", "text": "Vec. And the key value one?"}
+{"at": "2026-04-16 15:43", "who": "jarvis", "text": "HashMap."}
+{"at": "2026-04-16 15:44", "who": "you", "text": "Yes. That."}
+{"at": "2026-04-18 13:30", "who": "you", "text": "Larkfield emailed. They want a fifteen hundred pound deposit by the end of May."}
+{"at": "2026-04-18 13:31", "who": "jarvis", "text": "That's a sizeable one. Shall I note the deadline?"}
+{"at": "2026-04-18 13:32", "who": "you", "text": "Note it. Rafe's paying, I'm just the admin."}
+{"at": "2026-04-18 13:33", "who": "you", "text": "What's on the list for Grocer's Yard?"}
+{"at": "2026-04-18 13:34", "who": "jarvis", "text": "Lentils, oat milk, coriander and washing powder."}
+{"at": "2026-04-20 15:55", "who": "you", "text": "What size is the Grundig's fuse, I wrote it somewhere."}
+{"at": "2026-04-20 15:56", "who": "jarvis", "text": "I don't have it."}
+{"at": "2026-04-20 15:57", "who": "you", "text": "It's on the back panel, hang on. Eight hundred milliamp, slow blow."}
+{"at": "2026-04-20 15:58", "who": "jarvis", "text": "Saved for the Grundig."}
+{"at": "2026-04-23 15:45", "who": "you", "text": "Mo's got an interview, a bike workshop thing."}
+{"at": "2026-04-23 15:46", "who": "jarvis", "text": "Good luck to them."}
+{"at": "2026-04-23 15:47", "who": "you", "text": "Spokehouse, on Tanner Street. They'd be good, they fixed my flat for free."}
+{"at": "2026-04-23 15:48", "who": "you", "text": "The Ekco's case has a crack down the side. I need Bakelite polish and some nerve."}
+{"at": "2026-04-25 11:50", "who": "you", "text": "Car boot sale. Saw a radio, didn't buy it. Proud of myself."}
+{"at": "2026-04-25 11:51", "who": "jarvis", "text": "Which make?"}
+{"at": "2026-04-25 11:52", "who": "you", "text": "Murphy. Rough. Twenty quid. Three radios is enough."}
+{"at": "2026-04-28 16:30", "who": "you", "text": "Choir night. We sang it through and nobody died."}
+{"at": "2026-04-28 16:31", "who": "you", "text": "Wendeline's giving me a lift, so no bike."}
+{"at": "2026-04-28 16:32", "who": "you", "text": "If Wendeline asks, I said I'd bring the biscuits next week."}
+{"at": "2026-04-28 16:33", "who": "jarvis", "text": "Reminder set for next Tuesday: biscuits."}
+{"at": "2026-05-03 14:00", "who": "you", "text": "About the venue. I don't trust Larkfield, they keep changing the contract."}
+{"at": "2026-05-03 14:01", "who": "jarvis", "text": "Do you want to look at other places?"}
+{"at": "2026-05-03 14:02", "who": "you", "text": "Maybe. Rafe mentioned the Saltmarsh Boathouse out at Quennell. Just looking."}
+{"at": "2026-05-03 14:03", "who": "you", "text": "Also it's boiling, is it actually boiling or is it me?"}
+{"at": "2026-05-03 14:04", "who": "jarvis", "text": "It's twenty-six degrees. It's actually warm."}
+{"at": "2026-05-05 16:30", "who": "you", "text": "Priyam's got a new boss at work, won't stop talking about it."}
+{"at": "2026-05-05 16:31", "who": "jarvis", "text": "Good or bad?"}
+{"at": "2026-05-05 16:32", "who": "you", "text": "Undecided. Ask me never."}
+{"at": "2026-05-05 16:33", "who": "you", "text": "What's for tea, I've got half a cabbage."}
+{"at": "2026-05-07 15:10", "who": "you", "text": "Mo got the job! Starts at Spokehouse on the first of June."}
+{"at": "2026-05-07 15:11", "who": "jarvis", "text": "That's great news."}
+{"at": "2026-05-07 15:12", "who": "you", "text": "No more library. We're going out Friday."}
+{"at": "2026-05-07 15:13", "who": "you", "text": "Where's good? Not the Anchor, Dougal'll be there."}
+{"at": "2026-05-07 15:14", "who": "jarvis", "text": "The Pickled Plum has a garden."}
+{"at": "2026-05-10 12:15", "who": "you", "text": "Laundry's done, remind me in an hour or it'll fester."}
+{"at": "2026-05-10 12:16", "who": "jarvis", "text": "Reminder set."}
+{"at": "2026-05-10 12:17", "who": "you", "text": "Did Priyam say anything about rent?"}
+{"at": "2026-05-10 12:18", "who": "jarvis", "text": "Not to me."}
+{"at": "2026-05-12 08:30", "who": "you", "text": "Night done. Somebody sent up a prescription in green crayon, basically."}
+{"at": "2026-05-12 08:31", "who": "jarvis", "text": "Did you sort it?"}
+{"at": "2026-05-12 08:32", "who": "you", "text": "Phoned the ward. Sorted. Bed."}
+{"at": "2026-05-12 17:00", "who": "you", "text": "Choir. Tuesday. I've got the Fauré now, sort of."}
+{"at": "2026-05-12 17:01", "who": "you", "text": "Sam moved me to sing with the tenors for the low bit. Temporarily, they said."}
+{"at": "2026-05-12 17:02", "who": "jarvis", "text": "Noted."}
+{"at": "2026-05-16 13:10", "who": "you", "text": "Big news, they've dropped Larkfield Barn. It's going to be the Saltmarsh Boathouse."}
+{"at": "2026-05-16 13:11", "who": "jarvis", "text": "Same date, 12 June?"}
+{"at": "2026-05-16 13:12", "who": "you", "text": "No. The Boathouse couldn't do June. Twenty-fourth of April 2027 instead."}
+{"at": "2026-05-16 13:13", "who": "jarvis", "text": "Updated: Saltmarsh Boathouse, 24 April 2027."}
+{"at": "2026-05-16 13:14", "who": "you", "text": "That's less than a year. Help."}
+{"at": "2026-05-16 13:15", "who": "you", "text": "Delete the Larkfield deposit reminder."}
+{"at": "2026-05-16 13:16", "who": "did", "text": "removed reminder \"Larkfield deposit, 31 May\""}
+{"at": "2026-05-18 17:15", "who": "you", "text": "Hollis wants a string quartet. Or a band. Or both."}
+{"at": "2026-05-18 17:16", "who": "jarvis", "text": "Shall I put it on the wedding notes?"}
+{"at": "2026-05-18 17:17", "who": "you", "text": "Put \"music, undecided\". Very undecided."}
+{"at": "2026-05-18 17:18", "who": "did", "text": "added \"music: undecided\" to wedding notes"}
+{"at": "2026-05-20 15:35", "who": "you", "text": "The gate code for the Boathouse car park is 7702, they said, for site visits."}
+{"at": "2026-05-20 15:36", "who": "jarvis", "text": "Saved as the Boathouse gate code."}
+{"at": "2026-05-20 15:37", "who": "you", "text": "Also the tuner compiles. First time all week."}
+{"at": "2026-05-20 15:38", "who": "did", "text": "ran cargo build in ~/tuner, ok"}
+{"at": "2026-05-22 09:15", "who": "you", "text": "Dougal's official. He's moving to Leeds end of June."}
+{"at": "2026-05-22 09:16", "who": "jarvis", "text": "Will you need a new housemate?"}
+{"at": "2026-05-22 09:17", "who": "you", "text": "Yeah, Priyam's putting an ad up. God, strangers."}
+{"at": "2026-05-22 09:18", "who": "you", "text": "His room's the big one at the back. Priyam wants it. I want it."}
+{"at": "2026-05-22 09:19", "who": "jarvis", "text": "That may need a coin toss."}
+{"at": "2026-05-24 13:40", "who": "you", "text": "Mum phoned for an hour about napkins."}
+{"at": "2026-05-24 13:41", "who": "jarvis", "text": "Did you settle it?"}
+{"at": "2026-05-24 13:42", "who": "you", "text": "Cloth. Apparently that was never a question."}
+{"at": "2026-05-25 14:35", "who": "jarvis", "text": "Which size should I order the descaler in?"}
+{"at": "2026-05-25 14:36", "who": "you", "text": "Small one. The kettle's tiny."}
+{"at": "2026-05-25 14:37", "who": "you", "text": "Is it a bank holiday?"}
+{"at": "2026-05-25 14:38", "who": "jarvis", "text": "Yes, today."}
+{"at": "2026-05-25 14:39", "who": "you", "text": "Explains the bus."}
+{"at": "2026-05-28 16:00", "who": "you", "text": "Weather for Saturday? We're doing a site visit."}
+{"at": "2026-05-28 16:01", "who": "jarvis", "text": "Saltmarsh way, bright and breezy, eighteen degrees."}
+{"at": "2026-05-28 16:02", "who": "you", "text": "Good. Hollis is bringing a tape measure, naturally."}
+{"at": "2026-05-28 16:03", "who": "you", "text": "Fennel and Fig sent the catering menu, forty-two pounds a head."}
+{"at": "2026-05-30 18:20", "who": "you", "text": "Boathouse is lovely. Smells of rope. Seats eighty-four."}
+{"at": "2026-05-30 18:21", "who": "jarvis", "text": "Did Hollis measure it?"}
+{"at": "2026-05-30 18:22", "who": "you", "text": "Twice. Rafe cried a bit at the jetty, don't tell him I said."}
+{"at": "2026-06-02 16:45", "who": "you", "text": "Choir. Extra one on Saturday too, before the concert."}
+{"at": "2026-06-02 16:46", "who": "jarvis", "text": "Added: extra rehearsal, Saturday 6 June."}
+{"at": "2026-06-02 16:47", "who": "you", "text": "Two till five, church hall. Bring a sandwich."}
+{"at": "2026-06-02 16:48", "who": "you", "text": "Mo started yesterday, I should text."}
+{"at": "2026-06-04 14:10", "who": "you", "text": "Too warm to sleep. Fan."}
+{"at": "2026-06-04 14:11", "who": "jarvis", "text": "Fan's on low."}
+{"at": "2026-06-04 14:12", "who": "you", "text": "Higher."}
+{"at": "2026-06-06 17:40", "who": "you", "text": "Saturday rehearsal done. My feet."}
+{"at": "2026-06-06 17:41", "who": "you", "text": "Sam Pettifer says the dress rehearsal is the twenty-sixth."}
+{"at": "2026-06-06 17:42", "who": "jarvis", "text": "Added: dress rehearsal 26 June."}
+{"at": "2026-06-06 17:43", "who": "you", "text": "What's for tea. Is there soup left?"}
+{"at": "2026-06-09 16:20", "who": "you", "text": "My knee's being weird."}
+{"at": "2026-06-09 16:21", "who": "jarvis", "text": "Since when?"}
+{"at": "2026-06-09 16:22", "who": "you", "text": "The bike. Probably the saddle's too low."}
+{"at": "2026-06-09 16:23", "who": "you", "text": "Remind me to raise it."}
+{"at": "2026-06-11 15:20", "who": "you", "text": "Work Sam's having a baby! Well, their partner is. November."}
+{"at": "2026-06-11 15:21", "who": "jarvis", "text": "Lovely news. Shall I remind you about a card?"}
+{"at": "2026-06-11 15:22", "who": "you", "text": "Yeah, October. Sam wants no fuss so obviously there'll be fuss."}
+{"at": "2026-06-13 18:00", "who": "you", "text": "The tuner reads the file but the numbers are nonsense."}
+{"at": "2026-06-13 18:01", "who": "jarvis", "text": "Check whether the samples are sixteen bit."}
+{"at": "2026-06-13 18:02", "who": "you", "text": "Oh. Oh no. That's it."}
+{"at": "2026-06-13 18:03", "who": "did", "text": "ran cargo run in ~/tuner, ok"}
+{"at": "2026-06-15 14:00", "who": "you", "text": "Priyam found someone. Ines. She's a vet nurse, moving in the first weekend of July."}
+{"at": "2026-06-15 14:01", "who": "jarvis", "text": "Noted: Ines, moving in early July."}
+{"at": "2026-06-15 14:02", "who": "you", "text": "She's got a tortoise. She, um, asked if that's okay. It's okay."}
+{"at": "2026-06-15 14:03", "who": "you", "text": "The tortoise is called Admiral."}
+{"at": "2026-06-17 15:35", "who": "you", "text": "Green scarf, green scarf. Do you think the charity shop on Quarry Road has one?"}
+{"at": "2026-06-17 15:36", "who": "jarvis", "text": "I can't check their stock."}
+{"at": "2026-06-17 15:37", "who": "you", "text": "I'll walk past."}
+{"at": "2026-06-18 14:25", "who": "you", "text": "Weather tomorrow, I want to sand the radio cabinet outside."}
+{"at": "2026-06-18 14:26", "who": "jarvis", "text": "Dry until mid afternoon."}
+{"at": "2026-06-18 14:27", "who": "you", "text": "Good enough. That's the Grundig's lid sorted."}
+{"at": "2026-06-19 16:30", "who": "you", "text": "Grundig is humming less. Swapped two caps."}
+{"at": "2026-06-19 16:31", "who": "jarvis", "text": "Is the green eye working?"}
+{"at": "2026-06-19 16:32", "who": "you", "text": "Faint. Needs a new EM34 I think. Valveyard has them, fourteen quid."}
+{"at": "2026-06-19 16:33", "who": "you", "text": "Order one. Actually don't, I'll do it, their site is weird."}
+{"at": "2026-06-21 13:50", "who": "you", "text": "Longest day and I'm going to sleep through it."}
+{"at": "2026-06-21 13:51", "who": "jarvis", "text": "Blinds down?"}
+{"at": "2026-06-21 13:52", "who": "you", "text": "Down. Phone on silent. Except Rafe."}
+{"at": "2026-06-23 17:05", "who": "you", "text": "Tuesday, last normal rehearsal before the concert."}
+{"at": "2026-06-23 17:06", "who": "you", "text": "Lozenges. Where are my lozenges."}
+{"at": "2026-06-23 17:07", "who": "jarvis", "text": "Last on the list on 3 March, under paracetamol."}
+{"at": "2026-06-23 17:08", "who": "you", "text": "That was paracetamol. Never mind."}
+{"at": "2026-06-25 16:40", "who": "you", "text": "Dougal's packing. Seventeen boxes of what, exactly."}
+{"at": "2026-06-25 16:41", "who": "jarvis", "text": "Would he like a van reminder?"}
+{"at": "2026-06-25 16:42", "who": "you", "text": "He's got it. Monday."}
+{"at": "2026-06-27 22:10", "who": "you", "text": "We did it! St Olave's was packed. Only one wrong entry and it wasn't mine."}
+{"at": "2026-06-27 22:11", "who": "jarvis", "text": "Congratulations."}
+{"at": "2026-06-27 22:12", "who": "you", "text": "Mum came. She cried at the Fauré, she cries at adverts."}
+{"at": "2026-06-29 10:30", "who": "you", "text": "Dougal's gone. Van left an hour ago. House is weirdly quiet."}
+{"at": "2026-06-29 10:31", "who": "jarvis", "text": "Are you alright?"}
+{"at": "2026-06-29 10:32", "who": "you", "text": "Yeah. He left the air fryer, so."}
+{"at": "2026-06-29 10:33", "who": "you", "text": "Change the bins rota, take him off."}
+{"at": "2026-06-29 10:34", "who": "did", "text": "updated ~/house/bins.txt, removed Dougal"}
+{"at": "2026-07-01 15:00", "who": "you", "text": "July. Ask me about the phone contract, I told you to."}
+{"at": "2026-07-01 15:01", "who": "jarvis", "text": "You asked me to. Vell Mobile ends in August. Want to compare?"}
+{"at": "2026-07-01 15:02", "who": "you", "text": "Later this month. Too hot."}
+{"at": "2026-07-02 15:20", "who": "you", "text": "Strawberries. Grocer's Yard. Write it down."}
+{"at": "2026-07-02 15:21", "who": "jarvis", "text": "Done."}
+{"at": "2026-07-02 15:22", "who": "you", "text": "And cream, the fake one, in case."}
+{"at": "2026-07-04 12:40", "who": "you", "text": "Ines is here. Tortoise is here. Priyam's assembling a shelf badly."}
+{"at": "2026-07-04 12:41", "who": "jarvis", "text": "Welcome to them all."}
+{"at": "2026-07-04 12:42", "who": "you", "text": "Add Ines to the bins rota."}
+{"at": "2026-07-04 12:43", "who": "did", "text": "updated ~/house/bins.txt, added Ines"}
+{"at": "2026-07-06 17:45", "who": "you", "text": "Admiral ate a strawberry. I've never seen anything so slow and so happy."}
+{"at": "2026-07-06 17:46", "who": "jarvis", "text": "That sounds worth watching."}
+{"at": "2026-07-06 17:47", "who": "you", "text": "Twenty minutes. I was late for nothing."}
+{"at": "2026-07-08 16:15", "who": "you", "text": "What's the parcel locker code from that email?"}
+{"at": "2026-07-08 16:16", "who": "jarvis", "text": "The one at Costmart is 58213, valid until Friday."}
+{"at": "2026-07-08 16:17", "who": "you", "text": "That's the EM34. Okay, I'll get it on the way in."}
+{"at": "2026-07-10 15:10", "who": "jarvis", "text": "What should I call the new list you're dictating?"}
+{"at": "2026-07-10 15:11", "who": "you", "text": "Boathouse questions."}
+{"at": "2026-07-10 15:12", "who": "you", "text": "One, can we have candles. Two, where do the coats go. Three, parking."}
+{"at": "2026-07-10 15:13", "who": "did", "text": "created list \"Boathouse questions\" with 3 items"}
+{"at": "2026-07-12 11:00", "who": "you", "text": "Cricket's on. Priyam's shouting. I don't understand cricket."}
+{"at": "2026-07-12 11:01", "who": "jarvis", "text": "Would you like the rules?"}
+{"at": "2026-07-12 11:02", "who": "you", "text": "I'd like earplugs."}
+{"at": "2026-07-13 17:30", "who": "you", "text": "Ola's off for two weeks. So no Monday lesson."}
+{"at": "2026-07-13 17:31", "who": "jarvis", "text": "I'll skip the reminder until the 27th."}
+{"at": "2026-07-13 17:32", "who": "you", "text": "I'm going to try reading the audio file myself."}
+{"at": "2026-07-13 17:33", "who": "did", "text": "ran cargo run in ~/tuner, panicked at index out of bounds"}
+{"at": "2026-07-13 17:34", "who": "you", "text": "Ha. Naturally."}
+{"at": "2026-07-16 15:50", "who": "you", "text": "New valve in the Grundig. The green eye's GLOWING."}
+{"at": "2026-07-16 15:51", "who": "jarvis", "text": "Brilliant."}
+{"at": "2026-07-16 15:52", "who": "you", "text": "I danced. Admiral did not care."}
+{"at": "2026-07-16 15:53", "who": "you", "text": "That's two radios done, just the Ekco."}
+{"at": "2026-07-18 14:00", "who": "you", "text": "What's Rafe's cousin's name, the loud one, Gus?"}
+{"at": "2026-07-18 14:01", "who": "jarvis", "text": "I haven't heard it from you."}
+{"at": "2026-07-18 14:02", "who": "you", "text": "Gus. Gus is first on the cut list, between us."}
+{"at": "2026-07-21 14:20", "who": "you", "text": "Rafe wants to know if eighty-four is enough seats. Their list is ninety-one."}
+{"at": "2026-07-21 14:21", "who": "jarvis", "text": "Seven over. Is there standing room?"}
+{"at": "2026-07-21 14:22", "who": "you", "text": "He'll have to cut some cousins."}
+{"at": "2026-07-21 14:23", "who": "you", "text": "What's the weather this afternoon, the washing's out."}
+{"at": "2026-07-21 14:24", "who": "jarvis", "text": "Rain from four."}
+{"at": "2026-07-21 14:25", "who": "you", "text": "Priyam! Washing!"}
+{"at": "2026-07-23 16:15", "who": "you", "text": "It's thirty degrees. The valves can restore themselves."}
+{"at": "2026-07-23 16:16", "who": "jarvis", "text": "Stay hydrated."}
+{"at": "2026-07-23 16:17", "who": "you", "text": "Yes, nurse. No, we've got a vet nurse for that now."}
+{"at": "2026-07-24 10:00", "who": "you", "text": "Sam at work, the pharmacy one, has put in for the day job. Good for them."}
+{"at": "2026-07-24 10:01", "who": "you", "text": "I'm not. I like nights, weirdly."}
+{"at": "2026-07-24 10:02", "who": "jarvis", "text": "Noted."}
+{"at": "2026-07-27 16:00", "who": "you", "text": "Ola's back, lesson tonight, remind me at six."}
+{"at": "2026-07-27 16:01", "who": "jarvis", "text": "Done."}
+{"at": "2026-07-27 16:02", "who": "you", "text": "And find me that error from last time."}
+{"at": "2026-07-27 16:03", "who": "did", "text": "searched shell history, last failure was index out of bounds in wav.rs"}
+{"at": "2026-07-29 16:40", "who": "you", "text": "Florist. Marigold and Moss. Hollis likes them, they want a hundred deposit."}
+{"at": "2026-07-29 16:41", "who": "jarvis", "text": "Saved."}
+{"at": "2026-07-29 16:42", "who": "you", "text": "And Mum wants to do the flowers herself, which is a whole thing."}
+{"at": "2026-08-01 12:20", "who": "you", "text": "What's the recipe for that cold noodle thing?"}
+{"at": "2026-08-01 12:21", "who": "jarvis", "text": "Soba with sesame, cucumber and spring onion."}
+{"at": "2026-08-01 12:22", "who": "you", "text": "No sesame, we're out. Peanut."}
+{"at": "2026-08-03 13:15", "who": "you", "text": "Right, phone. I've switched to Orbit, twelve pounds a month, SIM only."}
+{"at": "2026-08-03 13:16", "who": "jarvis", "text": "That's six less than Vell."}
+{"at": "2026-08-03 13:17", "who": "you", "text": "Seventy-two a year, I'll take it. New SIM's coming Thursday."}
+{"at": "2026-08-03 13:18", "who": "you", "text": "Same number."}
+{"at": "2026-08-07 15:30", "who": "you", "text": "The house wifi's on a new router, Ines set it up. Network's called Admiralty."}
+{"at": "2026-08-07 15:31", "who": "jarvis", "text": "Named for the tortoise."}
+{"at": "2026-08-07 15:32", "who": "you", "text": "Obviously."}
+{"at": "2026-08-07 15:33", "who": "you", "text": "Dentist follow up, don't let me forget, October."}
+{"at": "2026-08-09 15:10", "who": "you", "text": "Ines's shift and mine don't overlap at all. I've seen them twice."}
+{"at": "2026-08-09 15:11", "who": "jarvis", "text": "Leave a note?"}
+{"at": "2026-08-09 15:12", "who": "you", "text": "We have a whiteboard. It's mostly tortoise facts."}
+{"at": "2026-08-11 16:55", "who": "you", "text": "No choir in August, I keep forgetting."}
+{"at": "2026-08-11 16:56", "who": "jarvis", "text": "Rehearsals restart in September."}
+{"at": "2026-08-11 16:57", "who": "you", "text": "What do people do on a Tuesday."}
+{"at": "2026-08-11 16:58", "who": "you", "text": "Show me that lentil soup again. Bit hot for it. Show me anyway."}
+{"at": "2026-08-13 14:05", "who": "jarvis", "text": "Do you want the fan on overnight, well, overday?"}
+{"at": "2026-08-13 14:06", "who": "you", "text": "Yes. Low."}
+{"at": "2026-08-13 14:07", "who": "you", "text": "It's too hot to think. What's nine times thirteen?"}
+{"at": "2026-08-13 14:08", "who": "jarvis", "text": "A hundred and seventeen."}
+{"at": "2026-08-15 11:20", "who": "you", "text": "Allotment person at Grocer's Yard gave me a marrow. What do I do with a marrow."}
+{"at": "2026-08-15 11:21", "who": "jarvis", "text": "Stuff it with rice and tomatoes, roast for forty minutes."}
+{"at": "2026-08-15 11:22", "who": "you", "text": "Fine. Ines is vegan-ish, so no cheese."}
+{"at": "2026-08-17 14:35", "who": "you", "text": "Printer's jammed. Printer is always jammed."}
+{"at": "2026-08-17 14:36", "who": "jarvis", "text": "Try opening the back tray."}
+{"at": "2026-08-17 14:37", "who": "you", "text": "It was a receipt. Why was there a receipt in the printer."}
+{"at": "2026-08-19 17:10", "who": "you", "text": "I've had a thought about the cake. Crumb and Co put the price up, it's four hundred and ten now."}
+{"at": "2026-08-19 17:11", "who": "jarvis", "text": "Up seventy pounds from February."}
+{"at": "2026-08-19 17:12", "who": "you", "text": "Because of the second tier. Rafe says go ahead."}
+{"at": "2026-08-21 16:20", "who": "you", "text": "Pack list for Mum's. Charger, soldering iron, no, not the soldering iron."}
+{"at": "2026-08-21 16:21", "who": "jarvis", "text": "Charger. Anything else?"}
+{"at": "2026-08-21 16:22", "who": "you", "text": "Book. Swimsuit, optimistically."}
+{"at": "2026-08-23 09:30", "who": "you", "text": "Holiday! Sort of. Five days at Mum's in Wrenby."}
+{"at": "2026-08-23 09:31", "who": "jarvis", "text": "Enjoy it. Shall I pause reminders?"}
+{"at": "2026-08-23 09:32", "who": "you", "text": "Just the boring ones."}
+{"at": "2026-08-27 14:45", "who": "you", "text": "Back. Mum's given me a box of valves that were Grandad's."}
+{"at": "2026-08-27 14:46", "who": "jarvis", "text": "What a find."}
+{"at": "2026-08-27 14:47", "who": "you", "text": "Mostly duds. One EZ80 that's mint."}
+{"at": "2026-08-27 14:48", "who": "you", "text": "Grandad's name was Osric, did I tell you? Osric Verrell. Had a shop."}
+{"at": "2026-08-27 14:49", "who": "jarvis", "text": "You hadn't said."}
+{"at": "2026-08-27 14:50", "who": "you", "text": "Radios and televisions, on Cable Street, till 1983."}
+{"at": "2026-08-29 17:00", "who": "you", "text": "What time does Pettigrew's shut on Saturdays?"}
+{"at": "2026-08-29 17:01", "who": "jarvis", "text": "Five."}
+{"at": "2026-08-29 17:02", "who": "you", "text": "It's ten to. Forget it."}
+{"at": "2026-09-01 16:20", "who": "you", "text": "Choir starts again and Sam's changed it. It's Thursdays from now on, the hall's taken Tuesdays."}
+{"at": "2026-09-01 16:21", "who": "jarvis", "text": "Moving rehearsals to Thursday. Same time?"}
+{"at": "2026-09-01 16:22", "who": "you", "text": "Same time. Half seven. Still Gannet Street."}
+{"at": "2026-09-01 16:23", "who": "you", "text": "And the subs went up, eleven pounds a month."}
+{"at": "2026-09-01 16:24", "who": "jarvis", "text": "Was it nine before?"}
+{"at": "2026-09-01 16:25", "who": "you", "text": "Yeah, nine."}
+{"at": "2026-09-02 16:05", "who": "you", "text": "The bus is back on Quarry Road, is it, or is there a new diversion?"}
+{"at": "2026-09-02 16:06", "who": "jarvis", "text": "No diversion listed today."}
+{"at": "2026-09-02 16:07", "who": "you", "text": "Miracle."}
+{"at": "2026-09-03 18:00", "who": "you", "text": "First Thursday. Winter concert is the twelfth of December, St Olave's again."}
+{"at": "2026-09-03 18:01", "who": "jarvis", "text": "Added."}
+{"at": "2026-09-03 18:02", "who": "you", "text": "Britten. Kill me."}
+{"at": "2026-09-05 12:55", "who": "jarvis", "text": "Hapgood's or another shop, when you said tailor earlier?"}
+{"at": "2026-09-05 12:56", "who": "you", "text": "I haven't said tailor yet. Have I? I'm losing it."}
+{"at": "2026-09-05 12:57", "who": "you", "text": "Just add shoe polish."}
+{"at": "2026-09-07 17:35", "who": "you", "text": "Ola's back to Mondays, we're doing traits."}
+{"at": "2026-09-07 17:36", "who": "did", "text": "ran cargo test in ~/tuner, 11 passed"}
+{"at": "2026-09-07 17:37", "who": "you", "text": "ELEVEN. Put it on the fridge."}
+{"at": "2026-09-09 15:15", "who": "you", "text": "Somebody at choir's selling raffle tickets and I bought ten. Ten."}
+{"at": "2026-09-09 15:16", "who": "jarvis", "text": "What's the prize?"}
+{"at": "2026-09-09 15:17", "who": "you", "text": "A hamper. I will not win a hamper."}
+{"at": "2026-09-10 15:55", "who": "you", "text": "Sam asked me to properly stay with the tenors. So I'm a tenor now. Officially."}
+{"at": "2026-09-10 15:56", "who": "jarvis", "text": "Congratulations, or condolences?"}
+{"at": "2026-09-10 15:57", "who": "you", "text": "Bit of both. Wendeline's on her own in the altos."}
+{"at": "2026-09-12 13:20", "who": "you", "text": "Priyam's birthday's next Friday. The eighteenth."}
+{"at": "2026-09-12 13:21", "who": "jarvis", "text": "Shall I suggest presents?"}
+{"at": "2026-09-12 13:22", "who": "you", "text": "A plant that doesn't die. They've killed two."}
+{"at": "2026-09-14 14:10", "who": "you", "text": "Someone's eaten my cheese."}
+{"at": "2026-09-14 14:11", "who": "jarvis", "text": "Priyam was home at lunch."}
+{"at": "2026-09-14 14:12", "who": "you", "text": "Case closed."}
+{"at": "2026-09-14 14:13", "who": "you", "text": "Can you find the invoice from Marigold and Moss?"}
+{"at": "2026-09-14 14:14", "who": "did", "text": "found marigold-invoice.pdf in ~/wedding"}
+{"at": "2026-09-16 14:45", "who": "you", "text": "I've got to think of a toast. Not yet, but eventually."}
+{"at": "2026-09-16 14:46", "who": "jarvis", "text": "I can keep notes for it."}
+{"at": "2026-09-16 14:47", "who": "you", "text": "First note: don't mention the heron thing."}
+{"at": "2026-09-18 16:00", "who": "you", "text": "I need a suit. Or a jumpsuit. Rafe says green."}
+{"at": "2026-09-18 16:01", "who": "jarvis", "text": "Any budget?"}
+{"at": "2026-09-18 16:02", "who": "you", "text": "Under two hundred. There's a tailor on Pinder Street, Hapgood's."}
+{"at": "2026-09-18 16:03", "who": "you", "text": "Saturday maybe."}
+{"at": "2026-09-21 17:30", "who": "you", "text": "Is it autumn or is it just Cobbler's Rise being damp?"}
+{"at": "2026-09-21 17:31", "who": "jarvis", "text": "Both, probably."}
+{"at": "2026-09-21 17:32", "who": "you", "text": "The back room smells like a shed."}
+{"at": "2026-09-22 15:25", "who": "you", "text": "Helen's leaving work. New manager is Mr Oyelaran from the first of October."}
+{"at": "2026-09-22 15:26", "who": "jarvis", "text": "Noted."}
+{"at": "2026-09-22 15:27", "who": "you", "text": "Seems nice. Likes forms."}
+{"at": "2026-09-25 16:30", "who": "you", "text": "Hapgood's measured me. Jumpsuit, bottle green, hundred and sixty-five. Ready in February."}
+{"at": "2026-09-25 16:31", "who": "jarvis", "text": "Saved."}
+{"at": "2026-09-25 16:32", "who": "you", "text": "Fitting will be some time in January they said."}
+{"at": "2026-09-27 17:50", "who": "you", "text": "What's that noise?"}
+{"at": "2026-09-27 17:51", "who": "jarvis", "text": "The boiler's filling loop, probably."}
+{"at": "2026-09-27 17:52", "who": "you", "text": "Probably. Ines says it's the pipes. Nobody knows."}
+{"at": "2026-09-29 13:40", "who": "you", "text": "What's the gate code for the Boathouse again, Hollis is there."}
+{"at": "2026-09-29 13:41", "who": "jarvis", "text": "7702."}
+{"at": "2026-09-29 13:42", "who": "you", "text": "Ta. Sent it."}
+{"at": "2026-10-01 17:00", "who": "you", "text": "Rota's changing again. Fixed nights now, Sunday to Wednesday, every week, from the eleventh."}
+{"at": "2026-10-01 17:01", "who": "jarvis", "text": "So four on four off is finished."}
+{"at": "2026-10-01 17:02", "who": "you", "text": "Yes. Sunday, Monday, Tuesday, Wednesday nights. Which means Thursdays are free for choir, amazing."}
+{"at": "2026-10-03 14:35", "who": "jarvis", "text": "The library sent a notice. Renew the book?"}
+{"at": "2026-10-03 14:36", "who": "you", "text": "The soldering one, yeah, renew it."}
+{"at": "2026-10-03 14:37", "who": "you", "text": "Mo would've waived the fine. Mo's gone. Sad."}
+{"at": "2026-10-05 15:45", "who": "you", "text": "Ola says I should put the tuner on, what's it, a repo."}
+{"at": "2026-10-05 15:46", "who": "jarvis", "text": "I can create a local git repository first."}
+{"at": "2026-10-05 15:47", "who": "did", "text": "ran git init in ~/tuner, ok"}
+{"at": "2026-10-05 15:48", "who": "you", "text": "Don't publish anything yet."}
+{"at": "2026-10-07 13:55", "who": "you", "text": "New kettle. It beeps. Why does it beep."}
+{"at": "2026-10-07 13:56", "who": "jarvis", "text": "To tell you it's done."}
+{"at": "2026-10-07 13:57", "who": "you", "text": "It boils. That's the telling."}
+{"at": "2026-10-09 09:10", "who": "you", "text": "Did the card for Sam's baby. It's not born yet. Early card. Whatever."}
+{"at": "2026-10-09 09:11", "who": "you", "text": "Dentist rang, check-up is the twentieth of October, twenty to three."}
+{"at": "2026-10-09 09:12", "who": "jarvis", "text": "Added: dentist 20 October, 14:40."}
+{"at": "2026-10-13 16:05", "who": "you", "text": "I've started eating fish again. So, pescatarian, I suppose."}
+{"at": "2026-10-13 16:06", "who": "jarvis", "text": "I'll include fish in recipes."}
+{"at": "2026-10-13 16:07", "who": "you", "text": "Just fish. No meat. The iron thing, the GP said."}
+{"at": "2026-10-13 16:08", "who": "you", "text": "Mackerel. Show me something with mackerel."}
+{"at": "2026-10-13 16:09", "who": "jarvis", "text": "Mackerel with new potatoes and horseradish."}
+{"at": "2026-10-15 16:45", "who": "you", "text": "Gus has RSVP'd to an invitation that doesn't exist yet."}
+{"at": "2026-10-15 16:46", "who": "jarvis", "text": "Keen."}
+{"at": "2026-10-15 16:47", "who": "you", "text": "Alarming."}
+{"at": "2026-10-17 12:25", "who": "you", "text": "New favourite tea, genmaicha. The toasty rice one. Lapsang's had its day."}
+{"at": "2026-10-17 12:26", "who": "jarvis", "text": "Noted: genmaicha."}
+{"at": "2026-10-17 12:27", "who": "you", "text": "Dougal would be thrilled. Should message him, actually."}
+{"at": "2026-10-20 15:30", "who": "you", "text": "Teeth fine. No fillings. Smug."}
+{"at": "2026-10-20 15:31", "who": "you", "text": "Ines wants to borrow the bike, give her the code."}
+{"at": "2026-10-20 15:32", "who": "jarvis", "text": "Bike lock is 318."}
+{"at": "2026-10-20 15:33", "who": "you", "text": "That one."}
+{"at": "2026-10-22 15:00", "who": "you", "text": "The raffle. I didn't win the hamper. Wendeline did."}
+{"at": "2026-10-22 15:01", "who": "jarvis", "text": "Unlucky."}
+{"at": "2026-10-22 15:02", "who": "you", "text": "She's sharing. I take it back."}
+{"at": "2026-10-24 14:15", "who": "you", "text": "The Ekco. I finally started. Cleaned the chassis, the dial glass is gorgeous."}
+{"at": "2026-10-24 14:16", "who": "jarvis", "text": "Is the crack repaired?"}
+{"at": "2026-10-24 14:17", "who": "you", "text": "Not yet. Epoxy, then polish."}
+{"at": "2026-10-24 14:18", "who": "you", "text": "Deadline's April obviously."}
+{"at": "2026-10-27 15:00", "who": "you", "text": "Clocks went back and I'm so confused."}
+{"at": "2026-10-27 15:01", "who": "jarvis", "text": "It's three in the afternoon."}
+{"at": "2026-10-27 15:02", "who": "you", "text": "Feels like midnight. Which for me is lunch."}
+{"at": "2026-10-29 18:10", "who": "you", "text": "Thursday. Sam's got laryngitis so Wendeline ran it. Chaos."}
+{"at": "2026-10-29 18:11", "who": "you", "text": "Get milk. Ines's oat milk too."}
+{"at": "2026-10-29 18:12", "who": "jarvis", "text": "Both added."}
+{"at": "2026-10-31 18:30", "who": "you", "text": "Trick or treaters. What have we got?"}
+{"at": "2026-10-31 18:31", "who": "jarvis", "text": "You bought crackers and lentils this week."}
+{"at": "2026-10-31 18:32", "who": "you", "text": "We're going to be egged."}
+{"at": "2026-11-03 15:40", "who": "you", "text": "Sam Adeyemi's baby arrived! Girl. Juniper."}
+{"at": "2026-11-03 15:41", "who": "jarvis", "text": "Wonderful."}
+{"at": "2026-11-03 15:42", "who": "you", "text": "Seven pounds something. I'm not crying."}
+{"at": "2026-11-03 15:43", "who": "you", "text": "Mo says Spokehouse have made them assistant manager already."}
+{"at": "2026-11-03 15:44", "who": "jarvis", "text": "That was quick."}
+{"at": "2026-11-05 17:55", "who": "you", "text": "Fireworks. Admiral's asleep, doesn't care. Ines is relieved."}
+{"at": "2026-11-05 17:56", "who": "jarvis", "text": "Shall I close the blinds?"}
+{"at": "2026-11-05 17:57", "who": "you", "text": "Yes please."}
+{"at": "2026-11-07 13:00", "who": "you", "text": "Dougal's visiting. The weekend of the twenty-first."}
+{"at": "2026-11-07 13:01", "who": "jarvis", "text": "Added."}
+{"at": "2026-11-07 13:02", "who": "you", "text": "He can have the sofa. Admiral's hibernating so the box in the hall is not rubbish, tell everyone."}
+{"at": "2026-11-09 16:10", "who": "jarvis", "text": "Which photo should go on the calendar screen?"}
+{"at": "2026-11-09 16:11", "who": "you", "text": "The jetty one. From the Boathouse."}
+{"at": "2026-11-09 16:12", "who": "you", "text": "Not the one where Rafe looks like a heron."}
+{"at": "2026-11-12 16:30", "who": "you", "text": "Invitations. They go out on the fifteenth of January, Hollis has decided."}
+{"at": "2026-11-12 16:31", "who": "jarvis", "text": "Noted."}
+{"at": "2026-11-12 16:32", "who": "you", "text": "I'm doing the addresses. In a spreadsheet, like an adult."}
+{"at": "2026-11-12 16:33", "who": "did", "text": "created ~/wedding/guests.csv"}
+{"at": "2026-11-14 14:20", "who": "you", "text": "How many stamps is that if it's sixty invitations or so."}
+{"at": "2026-11-14 14:21", "who": "jarvis", "text": "Sixty, if each is standard size."}
+{"at": "2026-11-14 14:22", "who": "you", "text": "Square envelopes. Hollis chose square."}
+{"at": "2026-11-14 14:23", "who": "jarvis", "text": "Those may cost more."}
+{"at": "2026-11-14 14:24", "who": "you", "text": "Of course they do."}
+{"at": "2026-11-16 14:50", "who": "you", "text": "Do we have a stamp. Any stamp."}
+{"at": "2026-11-16 14:51", "who": "jarvis", "text": "I've no record of stamps."}
+{"at": "2026-11-16 14:52", "who": "you", "text": "Priyam will have stamps. Priyam has everything except milk."}
+{"at": "2026-11-18 15:30", "who": "you", "text": "Phone's at four percent, where's the charger."}
+{"at": "2026-11-18 15:31", "who": "jarvis", "text": "Last mentioned in the kitchen."}
+{"at": "2026-11-18 15:32", "who": "you", "text": "Orbit sent a text too, ignore it, it's an advert."}
+{"at": "2026-11-21 19:30", "who": "you", "text": "Dougal's here. He's got a beard. It's wrong."}
+{"at": "2026-11-21 19:31", "who": "jarvis", "text": "How's Leeds?"}
+{"at": "2026-11-21 19:32", "who": "you", "text": "He likes it. Says his new job's fine, didn't say much."}
+{"at": "2026-11-21 19:33", "who": "you", "text": "We're getting chips."}
+{"at": "2026-11-23 16:30", "who": "you", "text": "Fridge is making the noise again."}
+{"at": "2026-11-23 16:31", "who": "jarvis", "text": "It may need the back cleared for airflow."}
+{"at": "2026-11-23 16:32", "who": "you", "text": "It needs Priyam to stop wedging things behind it."}
+{"at": "2026-11-26 18:05", "who": "you", "text": "Choir. The Britten is coming. Slowly."}
+{"at": "2026-11-26 18:06", "who": "you", "text": "Sam wants black and a red scarf this time."}
+{"at": "2026-11-26 18:07", "who": "jarvis", "text": "You didn't own the green one."}
+{"at": "2026-11-26 18:08", "who": "you", "text": "I borrowed Wendeline's. Buy a red scarf."}
+{"at": "2026-11-28 12:15", "who": "you", "text": "Grocer's Yard has satsumas. Get the big bag. Well, I'll get it."}
+{"at": "2026-11-28 12:16", "who": "jarvis", "text": "Added."}
+{"at": "2026-11-28 12:17", "who": "you", "text": "And foil."}
+{"at": "2026-11-30 17:10", "who": "you", "text": "Last day of November and I've bought no presents."}
+{"at": "2026-11-30 17:11", "who": "jarvis", "text": "Want to start a list?"}
+{"at": "2026-11-30 17:12", "who": "you", "text": "Start a list. Put \"panic\" at the top."}
+{"at": "2026-11-30 17:13", "who": "did", "text": "created list \"Presents\" with 1 item"}
+{"at": "2026-12-01 15:15", "who": "you", "text": "Flu jab done at work. Arm's dead."}
+{"at": "2026-12-01 15:16", "who": "you", "text": "Can you turn the heating up, it's grim."}
+{"at": "2026-12-01 15:17", "who": "jarvis", "text": "Turned up to nineteen."}
+{"at": "2026-12-03 15:45", "who": "you", "text": "Is it mad to make my own wedding cards? No, don't answer."}
+{"at": "2026-12-03 15:46", "who": "jarvis", "text": "I'll say nothing."}
+{"at": "2026-12-03 15:47", "who": "you", "text": "Good choice."}
+{"at": "2026-12-05 11:45", "who": "you", "text": "Cracked the glue job on the Ekco, like, finished it. You can't see the line."}
+{"at": "2026-12-05 11:46", "who": "jarvis", "text": "That's excellent."}
+{"at": "2026-12-05 11:47", "who": "you", "text": "Don't. Tell. Rafe."}
+{"at": "2026-12-08 16:25", "who": "jarvis", "text": "Do you want the choir folder printed again?"}
+{"at": "2026-12-08 16:26", "who": "you", "text": "Just pages three to eight."}
+{"at": "2026-12-08 16:27", "who": "did", "text": "sent pages 3-8 of britten.pdf to printer"}
+{"at": "2026-12-10 16:10", "who": "you", "text": "Voice is croaky two days before the concert."}
+{"at": "2026-12-10 16:11", "who": "jarvis", "text": "Warm drinks and rest."}
+{"at": "2026-12-10 16:12", "who": "you", "text": "Rest. Ha."}
+{"at": "2026-12-10 16:13", "who": "you", "text": "Honey. Where's the honey."}
+{"at": "2026-12-12 22:30", "who": "you", "text": "Concert done. The Britten held together. Mum didn't cry, a first."}
+{"at": "2026-12-12 22:31", "who": "you", "text": "Mr Oyelaran came! My actual manager, sitting in the front row."}
+{"at": "2026-12-15 14:30", "who": "you", "text": "Priyam's put fairy lights on the tortoise box."}
+{"at": "2026-12-15 14:31", "who": "jarvis", "text": "Is that safe?"}
+{"at": "2026-12-15 14:32", "who": "you", "text": "Outside the box. Ines checked. Twice."}
+{"at": "2026-12-17 16:00", "who": "you", "text": "Secret Santa at work. I got Sam, what does a new parent want."}
+{"at": "2026-12-17 16:01", "who": "jarvis", "text": "Sleep, and good coffee."}
+{"at": "2026-12-17 16:02", "who": "you", "text": "Coffee it is."}
+{"at": "2026-12-19 15:45", "who": "you", "text": "Did the parcel come?"}
+{"at": "2026-12-19 15:46", "who": "jarvis", "text": "Ines signed for something at noon."}
+{"at": "2026-12-19 15:47", "who": "you", "text": "That's Rafe's present, well, Hollis's. Don't ask."}
+{"at": "2026-12-21 15:05", "who": "you", "text": "Shortest day. Didn't see any of it."}
+{"at": "2026-12-21 15:06", "who": "jarvis", "text": "Sunset was just before four."}
+{"at": "2026-12-21 15:07", "who": "you", "text": "Exactly."}
+{"at": "2026-12-22 14:30", "who": "you", "text": "Where's the tape. The sticky tape."}
+{"at": "2026-12-22 14:31", "who": "jarvis", "text": "Unknown, but Priyam has everything."}
+{"at": "2026-12-22 14:32", "who": "you", "text": "Ha. You learned."}
+{"at": "2026-12-24 09:05", "who": "you", "text": "Working Christmas Eve, naturally. Well, finished. Now sleep."}
+{"at": "2026-12-24 09:06", "who": "jarvis", "text": "Merry Christmas Eve."}
+{"at": "2026-12-24 09:07", "who": "you", "text": "Wake me at three, I'm on the Mum train."}
+{"at": "2026-12-27 13:25", "who": "you", "text": "Leftovers. What can I do with roast potatoes and a mackerel."}
+{"at": "2026-12-27 13:26", "who": "jarvis", "text": "A warm salad with mustard dressing."}
+{"at": "2026-12-27 13:27", "who": "you", "text": "Posh. Okay."}
+{"at": "2026-12-28 15:20", "who": "you", "text": "Quiet week. I'm going to get the tuner to show a waveform."}
+{"at": "2026-12-28 15:21", "who": "did", "text": "ran cargo add minifb in ~/tuner, ok"}
+{"at": "2026-12-28 15:22", "who": "you", "text": "Window opens. It's black. Progress."}
+{"at": "2026-12-29 16:50", "who": "you", "text": "Where did I put the multimeter."}
+{"at": "2026-12-29 16:51", "who": "jarvis", "text": "Last mentioned near the radios in July."}
+{"at": "2026-12-29 16:52", "who": "you", "text": "Under the Bush. Obviously."}
+{"at": "2026-12-30 16:00", "who": "you", "text": "Year's nearly done. Remind me to ring Hapgood's about the fitting."}
+{"at": "2026-12-30 16:01", "who": "jarvis", "text": "Reminder set for 4 January."}

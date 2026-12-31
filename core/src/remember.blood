@@ -9,6 +9,8 @@ const LEARNER: str = "learner"
 
 /// The words of the user with what the memory knows about them.
 pub fn Core.with_hint(mut c: Core, text: str) -> str needs { World } {
+    // The first words of a conversation: from here on it knows what was said by itself.
+    if c.agent_at("main") is .Some(i) && c.agents[i].turns == 0 { c.memory.talk_began(wall_ms()) }
     let hint = c.memory.hint(text, wall_ms())
     let _ = c.memory.note(.You, text, wall_ms())
     hint

@@ -27,6 +27,9 @@ pub struct Memory {
     pub limits: MemoryLimits = MemoryLimits {}
     /// Groups of words that mean about the same.
     alike: Vec<Vec<u32>> = []
+    /// When the present conversation began. What was said since then still stands in it and isn't put in front of a message
+    /// again.
+    began: Option<Moment> = .None
     /// Up to when the talk was read for facts.
     learned_to: Moment = Moment { day: 0, minute: 0 }
 }
@@ -50,6 +53,9 @@ pub fn Memory.note(mut m: Memory, who: Who, text: str, wall: u64) -> bool needs 
 pub fn Memory.note_at(mut m: Memory, who: Who, text: str, at: Moment) -> bool needs { std.sys.Fs } { try { m.days.add(who, text, at)?; true } catch { std.sys.IoError { .. } => false } }
 
 pub fn Memory.tend(mut m: Memory) -> bool needs { std.sys.Fs } { m.days.tend() }
+
+/// Call this when a new conversation begins.
+pub fn Memory.talk_began(mut m: Memory, wall: u64) needs { std.sys.Clock } { m.began = .Some(moment_of(wall)) }
 
 // --- What a message asks for ---
 
@@ -108,6 +114,7 @@ pub fn span_of(words: Vec<str>, w: Words, today: i64, mut used: Vec<bool>) -> Op
         }
         if next is "day" | "days" | "week" | "weeks" | "month" | "months" && after == "ago" {
             let many = if x is "a" | "an" { 1 } else if x == "few" { 3 } else { (w.number(x) ?? continue).to_i64() }
+            if many < 0 || many > 5000 { continue }
             used[i] = true; used[i + 1] = true; used[i + 2] = true
             return .Some(if next.starts_with("day") { Span { from: today - many, to: today - many } } else if next.starts_with("week") { Span { from: today - many * 7 - 3, to: today - many * 7 + 3 } } else { Span { from: today - many * 30 - 15, to: today - many * 30 + 15 } })
         }
@@ -359,7 +366,10 @@ pub fn Memory.find(mut m: Memory, text: str, at: Moment, asked: bool) -> (Inquir
     let out: Vec<Find> = []
     if q.sought.is_empty() && q.span.is_none() { return (q, out) }
     m.follow_facts(mut q, at.day)
-    let hits = m.days.search(mut q.sought, at, q.span)
+    // For a hint nothing from the conversation itself.
+    let here: Option<Moment> = if asked { .None } else { m.began }
+    let upto = if here is .Some(b) && (b.day < at.day || (b.day == at.day && b.minute < at.minute)) { b } else { at }
+    let hits = m.days.search(mut q.sought, upto, q.span)
     let weights = weigh(mut q, m.days.count())
     let total: f64 = 0.0
     for x in weights { total += x }
@@ -371,7 +381,7 @@ pub fn Memory.find(mut m: Memory, text: str, at: Moment, asked: bool) -> (Inquir
     let ended: Vec<str> = []
     for i in 0..m.facts.all.len() {
         let f = m.facts.all[i]
-        if f.source > at.text() { continue }
+        if f.source > upto.text() { continue }
         let holds = f.holds(at.day)
         if !holds { ended.push(f.source.clone()) }
         if !holds && !q.past { continue }

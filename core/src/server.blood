@@ -11,6 +11,10 @@ pub struct Conn {
     /// Whether it ends once everything is sent.
     pub last: bool = false
     pub waits_to_write: bool = false
+    /// What its first message took: `hello` may be long, and only what comes after it counts as being behind.
+    pub first: u64 = 0
+    /// When it last did something.
+    pub at: u64 = 0
     /// Whether its request is still being answered.
     pub busy: bool = false
 }
@@ -31,7 +35,7 @@ pub fn Core.accept(mut c: Core, listener: i32) needs { World } {
             c.hang_up(k)
         }
         std.sys.Poll.register(mut c.poll, fd, std.sys.Token { raw: mark_of(FROM_SCREEN, fd) }, std.sys.Interest.of(.Readable)) catch { _ => { close_socket(fd); continue } }
-        c.conns.push(Conn { fd })
+        c.conns.push(Conn { fd, at: now_ms() })
     }
 }
 
@@ -48,6 +52,7 @@ pub fn Core.on_conn(mut c: Core, fd: i32) needs { World } {
     let ended = try { std.sys.Net.recv_upto(f, mut c.conns[k].inbox, 65_536)? == 0 } catch { std.sys.IoError { kind, .. } => !(kind is .WouldBlock || std.sys.IoKind.is_interrupted(kind)) }
     let _ = std.os.into_raw(move f)
     if ended { c.hang_up(k); return }
+    c.conns[k].at = now_ms()
     if c.conns[k].listens { c.conns[k].inbox.clear(); return }
     c.read_requests(k)
 }
@@ -156,6 +161,7 @@ priv fn Core.handle_get(mut c: Core, k: u64, r: Request) needs { World } {
         let missed: Option<str> = if since.is_empty() { .None } else { c.events.after(number_of(since)) }
         let text = missed ?? c.events.hello(wall_ms(), c.hello())
         c.conns[k].out.push_str(text)
+        c.conns[k].first = c.conns[k].out.len()
         return
     }
     if r.path == "/state" { let text = "{${c.hello()}}"; c.respond(k, 200, "application/json", std.bytes.of_str(text)); return }
@@ -234,6 +240,21 @@ priv fn Core.send_fresh_except(mut c: Core, but: u64) {
 /// Keeps quiet connections alive, and finds out which are gone.
 pub fn Core.ping(mut c: Core) { for x in mut c.conns { if x.listens && x.out.is_empty() { x.out.push_str(": \n\n") } } }
 
+/// So long a connection may do nothing, and so long a request may take to arrive.
+const IDLE_CONN_MS: u64 = 30_000
+const REQUEST_MS: u64 = 10_000
+
+/// Lets go of connections that only hold a place.
+pub fn Core.drop_idle(mut c: Core) needs { World } {
+    let now = now_ms()
+    let k: u64 = 0
+    while k < c.conns.len() {
+        let x = c.conns[k]
+        let most = if !x.inbox.is_empty() { REQUEST_MS } else { IDLE_CONN_MS }
+        if !x.listens && !x.busy && now.saturating_sub(x.at) > most { c.hang_up(k) } else { k += 1 }
+    }
+}
+
 /// Sends as much as the connections take.
 pub fn Core.flush(mut c: Core) needs { World } {
     let k: u64 = 0
@@ -248,8 +269,10 @@ pub fn Core.flush(mut c: Core) needs { World } {
         } catch { std.sys.IoError { kind, .. } => !(kind is .WouldBlock || std.sys.IoKind.is_interrupted(kind)) }
         let _ = std.os.into_raw(move f)
         c.conns[k].out.consume(sent)
+        if sent > 0 { c.conns[k].at = now_ms() }
+        c.conns[k].first = c.conns[k].first.saturating_sub(sent)
         let left = !c.conns[k].out.is_empty()
-        if broken || c.conns[k].out.len() > MOST_BEHIND || (!left && c.conns[k].last) { c.hang_up(k); continue }
+        if broken || (c.conns[k].listens && c.conns[k].out.len() > MOST_BEHIND + c.conns[k].first) || (!left && c.conns[k].last) { c.hang_up(k); continue }
         if left != c.conns[k].waits_to_write {
             c.conns[k].waits_to_write = left
             let interest = if left { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }

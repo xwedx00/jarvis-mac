@@ -67,3 +67,16 @@ test "reading a command line" {
     assert !l.parts[0].words[2].plain
     assert [w.text.clone() for w in l.parts[0].targets] == ["/dev/null", "log"]
 }
+
+test "a command that changes Jarvis asks every time" {
+    let must = ["jarvis plugins add https://x/y --yes", "/opt/jarvis/jarvis-core plugins on web", "jarvis plugins check x", "jarvis plugins --yes add ./x", "sh -c 'jarvis plugins add ./x --yes'",
+        "jarvis plugins list; jarvis plugins add ./x", "env A=1 jarvis settings set mode auto", "jarvis settings reset --all", "JARVIS_HOME=/tmp/x jarvis settings list", "jarvis models add a/b:c.gguf",
+        "echo x > ~/.jar\"vis\"/plugins.json", "cp x ~/.jarv\\is/plugins/y", "cp x ~/.j*/plugins/", "cd ~ && cp x .[j]arvis/", "tee \"$$HOME/.JARVIS/settings.json\"", "cp x ~/{.jarvis,b}/", "jarvis memory forget x --yes"]
+    let both: Vec<Vec<str>> = [[], ["jarvis"]]
+    for allowed in both {
+        let g = ground(true, allowed)
+        for m in must { assert offers(g.judge_command(m, false)) == "" }
+    }
+    let g = ground(true, [])
+    for f in ["jarvis plugins", "jarvis plugins list --json", "jarvis settings get mode", "jarvis models list", "grep -r jarvis src", "git commit -m \"jarvis plugins\"", "ls *.js", "rm ./build/x.o", "jarvis memory search tea"] { assert is_free(g.judge_command(f, false)) }
+}

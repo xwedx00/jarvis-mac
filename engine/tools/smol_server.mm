@@ -1210,8 +1210,9 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
             if (!req.reasoning_effort.empty()) {
                 std::string eff = req.reasoning_effort;
                 if (st.eng.arch_name() == "qwen4exp") {
+                    if (eff.size() >= 2 && eff.front() == '"' && eff.back() == '"') eff = eff.substr(1, eff.size() - 2); // a word comes as JSON
                     if (!req.enable_thinking || eff == "none" || eff == "off" || eff == "0.0") eff = "\"off\"";
-                    else if (eff == "minimal" || eff == "low") eff = "\"low\"";
+                    else if (eff == "minimal" || eff == "low" || eff == "0.2" || eff == "0.20" || eff == "0.1" || eff == "0.10") eff = "\"low\"";
                     else if (eff == "max" || eff == "xhigh")   eff = "\"xhigh\"";
                     else                                       eff = "\"high\"";
                 }

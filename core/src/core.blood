@@ -30,6 +30,7 @@ pub struct Core {
     pub loaded: str = ""
     pub in_a_row: u64 = 0
     pub asks: Vec<Ask> = []
+    pub talk: Talk = Talk {}
     pub next_ask: u64 = 1
     pub said: u64 = 0
     pub speaking: bool = false
@@ -55,6 +56,8 @@ pub struct Core {
     pub mac_news: str = ""
     pub next_look: u64 = 0
     pub base_text: str = ""
+    /// Only for tests: how long a model may say nothing. 0 is the usual.
+    pub patience_ms: u64 = 0
     /// The model that answered last, and whether the guard has put the model to sleep.
     pub served: Load = .None
     pub rested: bool = false
@@ -72,7 +75,7 @@ pub struct Core {
 }
 
 /// A command that an agent started.
-pub struct Shell { pub id: str, pub agent: str, pub pid: i32, pub text: str, pub began: u64, pub server: bool = false, pub paused: bool = false, pub used: u64 = 0, pub peak: u64 = 0, pub expected: u64 = 0 }
+pub struct Shell { pub id: str, pub agent: str, pub pid: i32, pub text: str, pub began: u64, pub server: bool = false, pub paused: bool = false, pub used: u64 = 0, pub peak: u64 = 0, pub expected: u64 = 0, pub call: str = "", pub told: bool = false }
 
 const FROM_LISTENER: u64 = 1
 const FROM_SIGNAL: u64 = 2
@@ -116,7 +119,16 @@ pub fn Core.tell_agents(mut c: Core) needs { World } {
 pub fn Core.hello(c: Core) -> str {
     let agents = ["{${a.fields()}}" for a in c.agents if !a.bare]
     let asks = ["{${a.fields()}}" for a in c.asks]
-    "\"version\":\"$VERSION\",\"model\":${q(c.keeper.model)},\"workspace\":${q(c.set.text("workspace"))},\"settings\":${c.set.json()},\"agents\":[${std.text.join(agents, ",")}],\"engine\":{${c.engine_told}},\"memory\":{${c.memory_told}},\"voice\":{\"speechIn\":${c.speech_in},\"speechOut\":${c.speech_out}},\"mic\":{\"open\":${c.mic.open},\"still\":${c.mic.still}},\"jobs\":[${std.text.join(["{${x.fields()}}" for x in c.journal.jobs], ",")}],\"cards\":[${std.text.join(["{\"at\":${seconds(k.at)},${k.fields}}" for k in c.cards], ",")}],\"asks\":[${std.text.join(asks, ",")}]"
+    "\"version\":\"$VERSION\",\"model\":${q(c.keeper.model)},\"workspace\":${q(c.set.text("workspace"))},\"settings\":${c.set.json()},\"agents\":[${std.text.join(agents, ",")}],\"engine\":{${c.engine_told}},\"memory\":{${c.memory_told}},\"voice\":{\"speechIn\":${c.speech_in},\"speechOut\":${c.speech_out}},\"mic\":{\"open\":${c.mic.open},\"still\":${c.mic.still}},\"jobs\":[${std.text.join(["{${x.fields()}}" for x in c.jobs_shown()], ",")}],\"cards\":[${std.text.join(["{\"at\":${seconds(k.at)},${k.fields}}" for k in c.cards], ",")}],\"asks\":[${std.text.join(asks, ",")}]"
+}
+
+/// The jobs that are open, and the newest of those that are over.
+pub fn Core.jobs_shown(c: Core) -> Vec<Job> {
+    let over = c.journal.jobs.count({ x => x.is_over() })
+    let skip = over.saturating_sub(20)
+    let out: Vec<Job> = []
+    for x in c.journal.jobs { if x.is_over() && skip > 0 { skip -= 1; continue }; out.push(x.clone()) }
+    out
 }
 
 // --- The voice. Only `main` has one. ---

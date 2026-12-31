@@ -43,7 +43,7 @@ pub fn tools_of(helper: bool, write: bool = true) -> Vec<engine.ToolSpec> {
         tool("edit", "Replace text that occurs once in a file", "\"path\":$TEXT,\"oldString\":$TEXT,\"newString\":$TEXT", "\"path\",\"oldString\",\"newString\""),
         tool("shell", "Run a command. timeout in ms, then it goes on in the background. background: servers and long builds", "\"command\":$TEXT,\"timeout\":$NUMBER,\"background\":{\"type\":\"boolean\"}", "\"command\""),
         tool("use", "Open a plugin: without input its instructions or tools, with input the call. name: plugin or plugin.tool; \"find\" with input {words} searches others", "\"name\":$TEXT,\"input\":{\"type\":\"object\"}", "\"name\""),
-        tool("recall", "Search facts and past days, learn a fact, or forget", "\"words\":$TEXT,\"forget\":$TEXT,\"learn\":{\"type\":\"object\",\"properties\":{\"subject\":$TEXT,\"relation\":$TEXT,\"value\":$TEXT,\"since\":$TEXT}}", ""),
+        tool("recall", "Search facts and past days, learn a fact, or forget. If the user asks about something they told you and no memory line has it, search with the words they would have used before you say you don't know.", "\"words\":$TEXT,\"forget\":$TEXT,\"learn\":{\"type\":\"object\",\"properties\":{\"subject\":$TEXT,\"relation\":$TEXT,\"value\":$TEXT,\"since\":$TEXT}}", ""),
     ]
     if !write { list.retain { t => !(t.name is "write" | "edit") } }
     if helper {
