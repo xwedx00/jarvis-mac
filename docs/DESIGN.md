@@ -112,28 +112,17 @@ the review of finished work.
 
 ## Memory of the Mac: everything runs, the model gives way
 
-The engine can give its memory back while it lives (`POST /v1/memory {"cache_mib": N}` on the engine, applied between two tokens). With
-less it answers more slowly, never wrongly. So nothing has to stop when builds and browsers need room.
+`docs/LOAD.md` has the calculation, the sources and all thresholds; this is the rule that follows from it. Every number is a setting.
 
-The guard reads every second: total, available, compressed, swap in use and its growth, macOS pressure (`kern.memorystatus_vm_pressure_level`), the
-engine's footprint and that of every tool's process group, and the processor load.
-
-1. **Continuous give and take.** Target: 600 MB available. `next = cache + (available - 600)`, in steps of 128 MB or more, between 260 MB
-   (about 2 tokens a second) and the full size. Down at once, up after 5 s of calm and at most 512 MB at a time.
-2. **Room before a start.** Before a tool that is known or remembered to be large (its own peak of last time is stored by command), the
-   cache shrinks first and the tool starts when the room is there.
-3. **Soft limits for tools.** Builds and tests run with a lower priority (`taskpolicy -c utility`, `nice`), with worker counts for this Mac
-   (`-j2`, one Playwright worker, `NODE_OPTIONS=--max-old-space-size` from the room there is). Dev servers that nobody used for 5 minutes are
-   paused (`SIGSTOP`) and wake up with the next request of a tool or the user.
-4. **Hard limits.** When the cache is at its smallest and pressure is still critical: freeze helpers from the lowest priority, then pause
-   the largest tool group of the lowest priority, one at a time, each with a reason on the screen. They come back in reverse order.
-5. **Last resort: parking.** Only when 1 to 4 are used up, or the user asks: the engine stores its conversation and leaves the memory
-   entirely (about 5 s to come back).
-
-- Levels for the screen: `free` (the full cache), `shared` (smaller), `tight` (the smallest), `parked`.
-- Every decision is a pure function of readings and history, tested with recorded and invented courses: no flapping, no starving, always
-  back to full when the room returns.
-- `main` is told in one line when the state changes while it works ("a build runs, you are slow for now"), because it may plan around it.
+- **The engine can give its memory back while it lives** (`POST /v1/memory {"cache_mib": N}`, applied between two tokens). With less it answers more slowly, never wrongly.
+- **The reading that counts** is the room until macOS itself warns, calculated from the compressor's share of the memory that is not wired. "Available memory" says nothing on a Mac.
+- **Large or smallest.** Sizes in between bring little, so the guard goes to the smallest size at once and back to full after 10 s of calm.
+- **Room is made before** a tool that is known to be large starts. Its last peak is remembered by command. A sudden demand beats every guard that only reacts.
+- **Order of the levers:** smaller cache; fewer workers (`cargo -j4`, one Playwright worker, Node's heap); builds in the class `utility` (never background), the engine's thread first;
+  a build that does not fit waits for the one before it; idle dev servers are ended and started again when needed; the newest build is paused; a rest after each token; parking the engine.
+- **Dory** (see "Two models") takes over when Qwen sleeps, or when Qwen has been slower than 3 tokens a second for 20 s and there is room. The change frees no memory, it brings speed.
+- Every decision is a pure function of readings, history and settings, tested with recorded and invented courses. Each one is said on the screen in one sentence, with a way to undo it.
+- Levels for the screen: `free`, `shared`, `tight`, `parked`.
 
 ## Memory of the assistant
 

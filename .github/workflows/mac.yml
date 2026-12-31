@@ -3,7 +3,7 @@ on:
   push: {branches: [main]}
   workflow_dispatch:
 permissions: {contents: read}
-concurrency: {group: "mac-${{ github.ref }}", cancel-in-progress: true}
+concurrency: {group: "mac-${{ github.ref }}", cancel-in-progress: false}
 jobs:
   engine:
     runs-on: macos-15
