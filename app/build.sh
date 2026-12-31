@@ -7,10 +7,22 @@ die() { printf 'STOP: %s\n' "$*" >&2; exit 1; }
 
 [ "$(uname -sm)" = "Darwin arm64" ] || die "the app can only be built on a Mac with Apple Silicon"
 command -v swift >/dev/null || die "the command line tools are missing: xcode-select --install"
-version=$(swift --version 2>/dev/null | sed -nE 's/.*Swift version ([0-9]+)\.([0-9]+).*/\1 \2/p' | head -1)
-read -r major minor <<<"${version:-0 0}"
-[ "$major" -gt 6 ] || { [ "$major" -eq 6 ] && [ "$minor" -ge 2 ]; } ||
-  die "Swift 6.2 or newer is needed, this is $major.$minor: update the Command Line Tools in System Settings, General, Software Update"
+new_enough() {
+  local v major minor
+  v=$(swift --version 2>/dev/null | sed -nE 's/.*Swift version ([0-9]+)\.([0-9]+).*/\1 \2/p' | head -1)
+  read -r major minor <<<"${v:-0 0}"
+  [ "$major" -gt 6 ] || { [ "$major" -eq 6 ] && [ "$minor" -ge 2 ]; }
+}
+# GitHub's Macs have several Xcodes and an older one switched on.
+if ! new_enough; then
+  for xcode in /Applications/Xcode*.app; do
+    [ -d "$xcode/Contents/Developer" ] || continue
+    export DEVELOPER_DIR=$xcode/Contents/Developer
+    new_enough && { echo "Using $xcode"; break; }
+    unset DEVELOPER_DIR
+  done
+fi
+new_enough || die "Swift 6.2 or newer is needed: update the Command Line Tools in System Settings, General, Software Update"
 
 # Two jobs: more need more memory than a small Mac has left.
 swift build -c release --arch arm64 --jobs "${JOBS:-2}" --scratch-path "$WORK"
