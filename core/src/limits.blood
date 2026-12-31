@@ -29,13 +29,13 @@ pub struct Counted {
 /// Marks of a tool call or of thoughts that a model wrote into its answer.
 pub fn is_garbled(text: str) -> bool {
     let t = text.trim()
-    t.contains("<tool_call") || t.contains("</tool_call") || t.contains("<think>") || t.contains("<function=") || t.starts_with("{\"name\"") || t.starts_with("{\"function\"")
+    t.contains("<tool_call") || t.contains("</tool_call") || t.contains("<think>") || t.contains("<function=") || t.contains("</function>") || t.contains("<tool=") || t.contains("<｜DSML｜") || t.starts_with("{\"name\"") || t.starts_with("{\"function\"")
 }
 
 /// Whether a text could still become such a mark, so that it isn't spoken yet.
 pub fn may_become_garbled(text: str) -> bool {
     let t = text.trim()
-    for m in ["<tool_call", "<think>", "<function=", "{\"name\"", "{\"function\""] { if t.len() < m.len() && !t.is_empty() && m.starts_with(t) { return true } }
+    for m in ["<tool_call", "<think>", "<function=", "<tool=", "<｜DSML｜", "{\"name\"", "{\"function\""] { if t.len() < m.len() && !t.is_empty() && m.starts_with(t) { return true } }
     false
 }
 

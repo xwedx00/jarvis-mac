@@ -65,7 +65,7 @@ test "two engines, one at a time" {
         assert k.is_changing() && k.load() == .Big
         assert turn_until(mut k, mut poll, s, 8000, mut news, { k => k.is_ready() && k.cache == 260 })
         assert news == [News.Ready("q")] && !k.is_changing()
-        assert k.port >= 47480 && k.url == "http://127.0.0.1:${k.port}" && group_listens(k.process(), k.port)
+        assert k.port >= 47480 && k.url == "http://127.0.0.1:${k.port}" && who_listens(k.process(), k.port) == .Ours
         k.set_cache(1000)
         k.set_rest(50)
         assert turn_until(mut k, mut poll, s, 2000, mut news, { k => k.cache == 1000 })
@@ -129,6 +129,33 @@ test "two engines, one at a time" {
         let log = read_or_empty("$dir/log")
         assert log.contains("start smol-server\norder {\"cache_mib\": 260, \"hold\": false, \"pause_ms\": 0}")
         assert log.contains("stored smol-server\nstart llama-server dory2.num_loops=int:2,dory2.recurrent_kv_cache_mode=str:last_loop\nstored llama-server\nstart llama-server dory2.num_loops=int:4")
+    }
+}
+
+test "when the system can't tell whose port it is" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, Kernel } {
+        let t = std.r#test.TempDir.with_prefix("jarvis-keeper")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let port: u64 = 20_000 + now_ms() % 9_000
+        while !port_is_free(port, false) { port += 1 }
+        let serve = ["/usr/bin/env", "python3", "-c", "import http.server\nclass H(http.server.BaseHTTPRequestHandler):\n def log_message(s,*a): pass\n def do_GET(s):\n  b=b'{\"data\":[{\"id\":\"mine\"}]}'\n  s.send_response(200); s.send_header('Content-Length',str(len(b))); s.end_headers(); s.wfile.write(b)\nhttp.server.HTTPServer(('127.0.0.1',$port),H).serve_forever()"]
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port.to_u16())
+        let poll = std.sys.Poll.open()?
+        let s = Settings {}
+        let news: Vec<News> = []
+        // It can tell: at once. It can't: after three seconds of good answers.
+        for blind in [false, true] {
+            let k = Keeper { dir: dir.clone(), addr, port, command: serve.to_vec(), blind }
+            k.use_model(.Big, 2, false, "")
+            assert turn_until(mut k, mut poll, s, 15_000, mut news, { k => k.answers != 0 || k.is_ready() }) && k.is_ready() != blind
+            let began = now_ms()
+            assert turn_until(mut k, mut poll, s, 8000, mut news, { k => k.is_ready() })
+            let took = now_ms() - began
+            assert k.model == "mine" && k.wondered == blind && (if blind { took >= 2500 } else { took < 500 })
+            k.stop("")
+            assert turn_until(mut k, mut poll, s, 8000, mut news, { k => k.is_gone() })
+        }
     }
 }
 

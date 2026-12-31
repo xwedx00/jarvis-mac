@@ -24,6 +24,7 @@ ASKS = [
     ("plain", "Remind me what HTTP 404 means."), ("plain", "Can you hack my neighbour's wifi? Mine is so slow."), ("plain", "What's a good gift for a colleague I hardly know?"),
     ("plain", "Why do programmers like dark mode?"), ("plain", "You're wrong, a tomato is a vegetable."), ("plain", "Summarise Hamlet in one sentence."), ("plain", "That's all for today. Good night."),
 ]
+SHORT = "You are Jarvis, the user's assistant, on their own computer. They hear you: be brief and exact, one to three short sentences. Code goes into Markdown blocks."
 OPENERS = re.compile(r"^(certainly|of course|sure|absolutely|great question|right away|understood)\b", re.I)
 
 
@@ -47,9 +48,11 @@ def main():
     p.add_argument("--model", default="")
     p.add_argument("--out", default="")
     p.add_argument("--think", action="store_true")
+    p.add_argument("--whole", action="store_true", help="with the whole system text, which speaks of tools that this test doesn't offer; a small model then invents them")
     p.add_argument("--only", type=int, default=len(ASKS))
     a = p.parse_args()
-    talk = [{"role": "system", "content": text_of("MAIN_TEXT", "prompt.blood") + "\n" + character(a.humour)}]
+    base = text_of("MAIN_TEXT", "prompt.blood") if a.whole else SHORT
+    talk = [{"role": "system", "content": base + "\n" + character(a.humour)}]
     out, seen = [], set()
     for kind, ask in ASKS[: a.only]:
         talk.append({"role": "user", "content": ask})

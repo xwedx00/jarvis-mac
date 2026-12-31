@@ -375,18 +375,18 @@
       "title": "Loops on battery or when it is hot",
       "help": "Also when builds use nearly every core. Never more than the usual number of loops.",
       "type": "int",
-      "default": 1,
+      "default": 2,
       "min": 1,
       "max": 4,
       "step": 1,
       "live": false,
       "restart": true,
       "better": "Fewer: less heat, and the battery lasts longer.",
-      "worse": "Fewer: weaker answers.",
+      "worse": "One: I often use my tools in a wrong way.",
       "advanced": false,
       "doc": "docs/SETTINGS.md#small-loops_low",
       "where": "core/src/models.blood: small.loops_low",
-      "source": "chosen by us: docs/MODELS.md, \"Loops\""
+      "source": "measured on 31 December: 2 of 5 tasks with tools right with 1 loop, 5 of 5 with 2"
     },
     {
       "key": "small.reasoning",
@@ -394,7 +394,7 @@
       "title": "It thinks before it answers",
       "help": "Its thoughts are never read out.",
       "type": "bool",
-      "default": true,
+      "default": false,
       "live": false,
       "restart": true,
       "better": "On: better answers to hard questions.",
@@ -402,7 +402,7 @@
       "advanced": false,
       "doc": "docs/SETTINGS.md#small-reasoning",
       "where": "core/src/models.blood: small.reasoning",
-      "source": "NVIDIA's model card uses it: docs/MODELS.md; not measured here"
+      "source": "measured on 31 December: the same answers to three easy questions, 163 tokens instead of 4 for one of them"
     },
     {
       "key": "small.thinking_tokens",
@@ -1199,7 +1199,7 @@
       "values": {
         "model.effort": "high",
         "small.loops": 4,
-        "small.loops_low": 2,
+        "small.reasoning": true,
         "conversation.new_after_tokens": 20000
       }
     },
@@ -1208,7 +1208,6 @@
       "about": "No thinking and short talks. Beside a build the small model takes over sooner.",
       "values": {
         "model.effort": "none",
-        "small.reasoning": false,
         "conversation.new_after_tokens": 6000,
         "guard.crawl_tokens_s": 5
       }

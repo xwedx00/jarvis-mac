@@ -58,14 +58,14 @@ engine.spin | bool | false | | Wait for the graphics chip without sleeping. May 
 engine.ready_s | int | 180 | 10 3600 | How long a model may take to load.
 small.enabled | bool | true | | The small model may take over.
 small.loops | int | 2 | 1 4 | How often Dory runs its shared layers for each token. More is better and slower.
-small.loops_low | int | 1 | 1 4 | The same on battery, when hot, or when builds use every core.
+small.loops_low | int | 2 | 1 4 | The same on battery, when hot, or when builds use every core.
 small.last_loop | bool | true | | Keep only the last loop's K/V cache. Saves memory, costs almost no quality.
 small.context | int | 12288 | 2048 262144 | How many tokens the small model can keep in view.
 small.context_building | int | 8192 | 2048 262144 | The same while something is built, to need less memory.
 small.batch | int | 128 | 32 4096 | Tokens that the small model reads at once. More reads faster and needs more memory.
 small.temperature | real | 1.0 | 0 2 | Chance in the small model's answers. NVIDIA recommends 1.0.
 small.top_p | real | 0.95 | 0.05 1 | Only the likeliest words up to this sum. NVIDIA recommends 0.95.
-small.reasoning | bool | true | | The small model thinks before it answers.
+small.reasoning | bool | false | | The small model thinks before it answers.
 small.thinking_tokens | int | 0 | 0 8192 | The most tokens that the small model may think before it answers. 0 is no limit.
 small.keep_loaded_s | int | 15 | 1 600 | How long the small model is held in memory after its last token. Afterwards macOS may take the memory.
 small.fold_cache_mb | int | 256 | 0 4096 | Memory in which the small model keeps earlier talks. 0 is off.

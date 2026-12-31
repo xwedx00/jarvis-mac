@@ -25,11 +25,12 @@ test "who listens at a port" {
         let until = now_ms() + 8000
         while port_is_free(port, true) && now_ms() < until { std.sys.Clock.sleep(std.time.millis(20)) }
         let other = start(Start { argv: ["/bin/sleep", "9"] })?
-        let (its, not_its, elsewhere) = (group_listens(child.pid, port), group_listens(other.pid, port), group_listens(child.pid, port + 1))
+        let (its, not_its, elsewhere) = (who_listens(child.pid, port), who_listens(other.pid, port), who_listens(child.pid, port + 1))
         let _ = signal_group(child.pid, KILL)
         let _ = signal_group(other.pid, KILL)
         for fd in [child.out, other.out] { std.sys.close_raw(fd) }
-        assert its && !not_its && !elsewhere
+        assert its == .Ours && not_its == .Foreign
+        assert elsewhere == (if std.os.linux() { Listener.Nobody } else { Listener.Unknown })
     }
 }
 

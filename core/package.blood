@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     entry: "jarvis.main"
     unloaded: ["test/memory/*"]
-    ffi: Ffi { symbols: ["kill", "sysctlbyname", "host_statistics64", "mach_host_self", "proc_listpgrppids", "proc_pid_rusage", "mach_timebase_info", "notify_register_check", "notify_get_state", "statfs", "setpriority", "proc_pidinfo", "proc_pidfdinfo"] }
+    ffi: Ffi { symbols: ["kill", "sysctlbyname", "host_statistics64", "mach_host_self", "proc_listpgrppids", "proc_pid_rusage", "mach_timebase_info", "notify_register_check", "notify_get_state", "statfs", "setpriority", "proc_pidinfo", "proc_pidfdinfo", "proc_listallpids"] }
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "regex", source: .Blood }

@@ -1,16 +1,8 @@
-# Backlog (work through from the top, tick what is checked)
+# Backlog (from the top)
 
-- [x] Engine: memory given back while running, hold, errors, one command buffer in exact mode
-- [x] Engine: second hostile review and repairs; fast mode by hits, `--routing exact|balanced|fast|auto`
-- [x] Core: base, jobs, journal, freezing, microphone, memory of the assistant connected
-- [ ] Core: settings, models, plugins for the screen; guard connected; `jarvis check`; hostile review; the real small model
-- [ ] Settings: core/settings.schema.json, docs/SETTINGS.md
-- [x] Screen: the fibre of light is in `screen/`; run its test again on the final core
-- [x] App: first version, one review repaired
-- [ ] App: again after the first compile on a Mac
-- [x] Load: calculation and simulator
-- [ ] Load: real builds against the finished guard (`bench/stress.py`), checked calculation
-- [x] Installer and its test
-- [ ] Installer: ready-made package once GitHub's Macs run
-- [ ] Documentation: README with pictures, where everything is and why
-- [ ] GitHub's Macs: first complete run
+- [ ] First run on GitHub's Macs or a real one: `docs/FIRST-HOUR.md`; repair what breaks
+- [ ] Put the measured numbers into `bench/cases.json`, `docs/LOAD.md`, `engine/docs/memory-and-speed.md`; decide between `auto` and `balanced`
+- [ ] A first release (`git tag v0.1.0`): then `scripts/release.txt` gets the address and checksum, and the installer fetches instead of building
+- [ ] The known gaps in `docs/STATUS.md`
+- [ ] All 26 tasks of `core/test/real_model.py` with Dory and with Qwen 4
+- [ ] MCP servers that need a sign-in in the browser; more hooks of OpenCode's plugins

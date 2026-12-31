@@ -14,6 +14,8 @@ shareable extern service Kernel {
     @target(os: "macos")
     fn usage(pid: i32, flavor: i32, @ptr mut into: [u8]) -> i32 = "proc_pid_rusage";
     @target(os: "macos")
+    fn all_pids(@ptr mut into: [u8], size: i32) -> i32 = "proc_listallpids";
+    @target(os: "macos")
     fn descriptors(pid: i32, flavor: i32, arg: u64, @ptr mut into: [u8], size: i32) -> i32 = "proc_pidinfo";
     @target(os: "macos")
     fn descriptor(pid: i32, fd: i32, flavor: i32, @ptr mut into: [u8], size: i32) -> i32 = "proc_pidfdinfo";
@@ -392,14 +394,37 @@ priv fn Sensor.read_linux(mut s: Sensor, mut r: Readings) needs { World } {
     for d in std.sys.Fs.list("/sys/class/power_supply") ?? [] { if read_or_empty("/sys/class/power_supply/${d.name}/status").trim() == "Discharging" { r.battery = true } }
 }
 
-/// Whether a process of this group waits for connections at a port of this computer. So nothing is ever said to a program
-/// that only happens to sit where the engine was expected.
-pub fn group_listens(group: i32, port: u64) -> bool needs { World } {
-    if group <= 1 { return false }
-    let pids = (Sensor {}).pids(group, if std.os.macos() { [] } else { linux_groups() })
-    if std.os.target() is .MacOs { return pids.any({ pid => mac_listens(pid, port) }) }
-    let inodes = [i.clone() for i in linux_listeners(port)]
-    !inodes.is_empty() && pids.any({ pid => (std.sys.Fs.list("/proc/$pid/fd") ?? []).any({ e => inodes.contains(std.sys.Fs.read_link("/proc/$pid/fd/${e.name}") ?? "") }) })
+/// Who waits for connections at a port of this computer.
+@derive(Copy, Eq, Show)
+pub enum Listener {
+    /// A process of the group that was asked about.
+    Ours
+    /// Certainly another one.
+    Foreign
+    /// Certainly nobody. Only Linux says that.
+    Nobody
+    /// It can't be told: the system gave an error or no match, or its records look different from what is known here.
+    Unknown
+}
+
+/// Who listens at a port: a process of this group, or somebody else? So nothing is said to a program that only happens to sit
+/// where the engine was expected.
+pub fn who_listens(group: i32, port: u64) -> Listener needs { World } {
+    let pids: Vec<i32> = if group <= 1 { [] } else { (Sensor {}).pids(group, if std.os.macos() { [] } else { linux_groups() }) }
+    if std.os.target() is .MacOs {
+        if pids.any({ pid => mac_listens(pid, port) }) { return .Ours }
+        let b: Vec<u8> = Vec.filled(16_384, 0)
+        let n = Kernel.all_pids(mut b, 16_384)
+        for i in 0..std.num.clamp(n.to_i64(), 0, 4096).to_u64() {
+            let pid = std.bytes.load_u32_le(b, i * 4).to_i32()
+            if pid > 0 && !pids.contains(pid) && mac_listens(pid, port) { return .Foreign }
+        }
+        return .Unknown
+    }
+    if !(std.sys.Fs.exists("/proc/net/tcp") ?? false) { return .Unknown }
+    let inodes = linux_listeners(port)
+    if inodes.is_empty() { return .Nobody }
+    if pids.any({ pid => (std.sys.Fs.list("/proc/$pid/fd") ?? []).any({ e => inodes.contains(std.sys.Fs.read_link("/proc/$pid/fd/${e.name}") ?? "") }) }) { .Ours } else { .Foreign }
 }
 
 /// Offsets from `struct proc_fdinfo` and `struct socket_fdinfo` in Apple's sys/proc_info.h, computed by a compiler for arm64

@@ -1,7 +1,7 @@
 namespace jarvis
 
 test "calls and thoughts written as text" {
-    for t in ["<tool_call>{\"name\": \"x\"}", "Sure.\n<tool_call>", " {\"name\": \"shell\"}", "<think>hm", "</tool_call>"] { assert is_garbled(t) }
+    for t in ["<tool_call>{\"name\": \"x\"}", "Sure.\n<tool_call>", " {\"name\": \"shell\"}", "<think>hm", "</tool_call>", "<tool=read>\n<parameter=path>", "<｜DSML｜tool_calls>"] { assert is_garbled(t) }
     for t in ["Use the <b> tag.", "{ \"a\": 1 }", "I think so."] { assert !is_garbled(t) }
     assert may_become_garbled("<tool_c") && may_become_garbled("{\"na") && !may_become_garbled("") && !may_become_garbled("Hello")
 }

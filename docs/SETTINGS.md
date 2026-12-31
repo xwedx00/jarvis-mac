@@ -53,7 +53,7 @@ A preset sets its own values and puts everything that any other preset touches b
 | Preset | Sets | Why |
 |---|---|---|
 | Everyday | nothing | the usual values |
-| Best answers | `model.effort` high, `small.loops` 4, `small.loops_low` 2, a new talk after 20,000 tokens | the most that both models can give. An answer may take minutes |
+| Best answers | `model.effort` high, `small.loops` 4, Dory thinks before it answers, a new talk after 20,000 tokens | the most that both models can give. An answer may take minutes |
 | Quick | no thinking in both models, a new talk after 6,000 tokens, `guard.crawl_tokens_s` 5 | the loops stay at 2: with one loop a whole answer isn't ready sooner (docs/MODELS.md) |
 | Room for builds | `guard.while_building` stop, `guard.target_mb` 1200, `max_agents` 2 | no model beside a build gives about 3 GB more room than a slow Qwen. The small model would need more memory, not less |
 | Quiet | `voice` off, `max_agents` 2 | nothing is read out, and fewer helpers means fewer questions. Questions before a command still come: that is `mode`, which no preset changes |
@@ -292,27 +292,27 @@ How often Dory runs its middle 24 of 52 layers for each token. It is fixed while
 
 ### small.loops_low
 
-**Loops on battery or when it is hot** · int, usual `1`, from 1 to 4 · counts when Dory is loaded again, which happens at once if it is loaded
+**Loops on battery or when it is hot** · int, usual `2`, from 1 to 4 · counts when Dory is loaded again, which happens at once if it is loaded
 
 Taken instead of `small.loops` when the Mac runs on battery, is hot, or has its processor at 90 % or more at the moment when Dory is loaded.
 
-- **When:** Raise it to the same number as `small.loops` when quality matters more than the battery.
-- 1: least work for each token.
+- **When:** Lower it to 1 when the battery matters more than getting work done.
+- 1: least work for each token, but Dory then often calls its tools in forms of its own.
 - 4: no difference to the usual number, because the smaller of the two counts.
 - **Where:** `core/src/models.blood`, `small.loops_low`
-- **Why this value:** 1 reads 2.04 GB of memory for each token instead of 2.86 (calculated from the file). Source: chosen by us: docs/MODELS.md, "Loops".
+- **Why this value:** With 1 loop 2 of 5 tasks with tools were right, with 2 loops all 5 (one pass each, on a Linux laptop, 31 December). 1 would read 2.04 GB of memory for each token instead of 2.86 (calculated).
 
 ### small.reasoning
 
-**It thinks before it answers** · bool, usual `true` · counts when Dory is loaded again, which happens at once if it is loaded
+**It thinks before it answers** · bool, usual `false` · counts when Dory is loaded again, which happens at once if it is loaded
 
 Starts llama.cpp with `--reasoning on` or `off`.
 
-- **When:** Switch it off when you want quick answers beside a build.
+- **When:** Switch it on for hard questions when time matters less.
 - Off: it answers at once.
 - On: it thinks first, up to `small.thinking_tokens`.
 - **Where:** `core/src/models.blood`, `small.reasoning`
-- **Why this value:** On, as the maker shows it. Thinking arrives apart from the answer and is not spoken. Source: NVIDIA's model card uses it: docs/MODELS.md; not measured here.
+- **Why this value:** Measured on a Linux laptop on 31 December: three easy questions got the same answers with and without, one of them with 163 tokens instead of 4. The maker's own example switches it on; for hard questions that may be better, which was not measured.
 
 ### small.thinking_tokens
 

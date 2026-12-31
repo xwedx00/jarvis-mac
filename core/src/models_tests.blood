@@ -83,7 +83,7 @@ test "Dory's template and command" {
     assert l.has_big && l.has_small && l.small_mb == mb
     assert s.merge("{\"model.big\":\"gone\",\"small.enabled\":false}").is_ok()
     assert !limits_for(all, s, false).has_big && !limits_for(all, s, false).has_small
-    assert loops_for(s, Readings {}, false) == 2 && loops_for(s, Readings { battery: true }, false) == 1 && loops_for(s, Readings {}, true) == 4
+    assert loops_for(s, Readings {}, false) == 2 && loops_for(s, Readings { battery: true }, false) == 2 && loops_for(s, Readings {}, true) == 4
 }
 
 test "sizes are rounded" {

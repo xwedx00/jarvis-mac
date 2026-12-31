@@ -77,6 +77,11 @@ pub struct Keeper {
     /// When it died, to notice that starting it again doesn't help.
     deaths: Vec<u64> = []
     not_before: u64 = 0
+    /// Since when it answers although nobody could tell whose port that is, and whether that was logged.
+    answers: u64 = 0
+    wondered: bool = false
+    /// For tests: as if the system never said who listens.
+    blind: bool = false
     /// Since when a port that was named is in use by somebody else.
     blocked: u64 = 0
     /// Models that can't be started.
@@ -90,6 +95,8 @@ const PROBE_MS: u64 = 250
 /// Ports for our engines: far from those that dev servers like, and below those that systems give out by themselves.
 const FIRST_PORT: u64 = 47480
 const PORTS: u64 = 200
+/// So long has a port to answer whose owner can't be told, before it is taken for our engine.
+const TRUST_MS: u64 = 3_000
 /// How long a named port may be in use by somebody else before that is a failure.
 const BLOCKED_MS: u64 = 5_000
 /// An engine that hasn't said anything for so long about its memory is asked again.
@@ -164,13 +171,14 @@ pub fn Keeper.tend(mut k: Keeper, mut poll: std.sys.Poller, s: Settings) -> Vec<
     if k.link.is_some() && now.saturating_sub(k.asked) >= LINK_MS && !(k.part == .Starting) { k.drop_link(mut poll) }
     if k.part == .Starting {
         if now.saturating_sub(k.since) >= k.ready_timeout_ms {
-            let late = "the model didn't answer within ${k.ready_timeout_ms / 1000} s${if k.outside || port_is_free(k.port, true) || group_listens(k.pid, k.port) { "" } else { "; another program is using port ${k.port}" }}"
+            let late = "the model didn't answer within ${k.ready_timeout_ms / 1000} s${if !k.outside && k.listener() == .Foreign { "; another program is using port ${k.port}" } else { "" }}"
             if k.outside { k.since = now; news.push(.Failed(late)) } else { k.give_up(late, mut news); k.end(mut poll, now) }
         }
         else if k.link.is_none() && now >= k.next_ask {
             k.next_ask = now + PROBE_MS
-            // Nothing is said to a port before our own process listens there. Somebody else may have taken it meanwhile.
-            if !k.outside && !group_listens(k.pid, k.port) { return news }
+            // Nothing is said to a port where somebody else listens. When the system can't tell who it is, the port was free
+            // just before our engine started, so it is asked; see `on_event`.
+            if !k.outside && k.listener() is .Foreign | .Nobody { k.answers = 0; return news }
             // llama.cpp answers /v1/models before it has loaded anything; /health says when it is ready.
             k.ask(mut poll, "GET", if k.is_ours() { "/v1/models" } else { "/health" }, "", false)
         } else if k.link.is_some() && now.saturating_sub(k.asked) >= LINK_MS { k.drop_link(mut poll) }
@@ -185,6 +193,25 @@ pub fn Keeper.tend(mut k: Keeper, mut poll: std.sys.Poller, s: Settings) -> Vec<
         else if k.wish.hold && now.saturating_sub(k.asked) >= 60_000 { k.send_orders(mut poll) }
     }
     news
+}
+
+priv fn Keeper.listener(k: Keeper) -> Listener needs { World } { if k.blind { .Unknown } else { who_listens(k.pid, k.port) } }
+
+/// Whether a good answer came from our engine. Usually the system says whose port it is. That check reads records of the
+/// kernel by their offsets, and it must not keep every model from starting if macOS has changed them. So when it can't tell,
+/// three seconds of good answers are enough: the port was free before the start, and our process lives.
+priv fn Keeper.is_trusted(mut k: Keeper) -> bool needs { World } {
+    if k.outside { return true }
+    match k.listener() {
+        .Ours => { return true },
+        .Foreign | .Nobody => { k.answers = 0; return false },
+        .Unknown => {},
+    }
+    let now = now_ms()
+    if k.answers == 0 { k.answers = now }
+    if now.saturating_sub(k.answers) < TRUST_MS || birth_of(k.pid) == 0 { return false }
+    if !k.wondered { k.wondered = true; std.sys.Stdio.eprintln("jarvis: could not check who listens on ${k.port}") }
+    true
 }
 
 /// Something has happened on the connection to the engine: call it when the queue shows its mark.
@@ -204,6 +231,9 @@ pub fn Keeper.on_event(mut k: Keeper, mut poll: std.sys.Poller) -> Vec<News> nee
             k.pending = field_flag(k.body, "pending") ?? false
             k.filling = field_flag(k.body, "filling") ?? false
         } else { k.next_ask = now_ms() + PROBE_MS }
+    } else if good && k.part == .Starting && !k.is_trusted() {
+        k.body.clear()
+        return news
     } else if good && k.part == .Starting {
         let name = first_model(k.body)
         if !name.is_empty() { k.model = name }
@@ -213,7 +243,7 @@ pub fn Keeper.on_event(mut k: Keeper, mut poll: std.sys.Poller) -> Vec<News> nee
         k.next_ask = 0
         news.push(.Ready(k.model.clone()))
         if k.wish.hold && !k.is_ours() { k.freeze(true) }
-    }
+    } else if k.part == .Starting { k.answers = 0 }
     k.body.clear()
     news
 }
@@ -263,6 +293,7 @@ priv fn Keeper.begin(mut k: Keeper, s: Settings, now: u64, mut news: Vec<News>) 
     k.done = .None
     k.since = now
     k.next_ask = now
+    k.answers = 0
     note_process(k.dir, child.pid)
     write_private("${k.dir}/engine.pid", std.bytes.of_str("${child.pid}\n")) ?? ()
 }

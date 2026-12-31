@@ -616,7 +616,7 @@ def test_idle_connections_do_not_lock_the_screen_out():
 
 
 def test_the_character_speaks_by_itself():
-    r = Run([{"when": "hard", "wait": 9, "text": "Forty-two."}, {"when": "", "text": "Ok.", "once": False}], {"manner.reactions": True, "manner.humour": 2, "manner.address": "Umar"})
+    r = Run([{"when": "hard", "wait": 9, "text": "Forty-two."}, {"when": "", "text": "Ok.", "once": False}], {"manner.reactions": True, "manner.humour": 2, "manner.address": "Captain"})
     m = r.say("a hard question about a very long report")
     r.until(lambda e: e["type"] == "say" and e["text"] == "Forty-two.", m)
     told = r.spoken(m)
@@ -628,7 +628,7 @@ def test_the_character_speaks_by_itself():
     m = r.say("thanks!")
     r.until(lambda e: e["type"] == "say" and e["text"], m)
     assert r.spoken(m) and len(r.requests()) == asked, r.spoken(m)
-    assert "Umar" in json.loads(r.requests()[-1])["messages"][0]["content"]
+    assert "Captain" in json.loads(r.requests()[-1])["messages"][0]["content"]
     r.close()
 
 

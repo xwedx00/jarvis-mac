@@ -87,7 +87,7 @@ the review of finished work.
   twice, then to `main`.
 - **Writing:** one writing job per folder at a time, `main` included.
 - **Messages** go through the journal, are delivered exactly once and bundled into the receiver's next turn. A helper can ask `main` or the user and
-  waits as `asking`. Asking another job directly is a setting (`helpers.direct_messages`, off): measurements show that it costs more than
+  waits as `asking`. Asking another job directly is not built: measurements show that it costs more than
   it brings. A question that would close a circle is refused and goes to `main`. At most 10 messages per job.
 - `main` never waits: `helper` returns at once and results wake it.
 - Tools: `main` has `helper {job, check?, write?, id?}`, a helper has `ask {to, text, options?}` and `finish {ok, note}`:

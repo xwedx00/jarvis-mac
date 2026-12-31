@@ -80,8 +80,8 @@ Dory runs its middle 24 of 52 layers one to four times for each token (`small.lo
 - Reading a prompt: 60 to 150 tokens a second, calculated from the same two sources. So a hand-over of 1,500 tokens takes 10 to 25 s. When the user waits it has to
   be short, about 400 tokens.
 
-**So 2 loops**: the largest step in quality, and because answers get shorter, one answer is ready even a little sooner than with 1. **1** on battery, when the Mac is hot or every core is busy
-(`small.loops_low`). **4** only for a single hard question.
+**So 2 loops**: the largest step in quality, and because answers get shorter, one answer is ready even a little sooner than with 1. The same on battery and when every core is busy
+(`small.loops_low`): with 1 loop only 2 of 5 tasks with tools were right here. **4** only for a single hard question.
 
 ### How it is started
 

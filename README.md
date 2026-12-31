@@ -12,7 +12,7 @@ The pictures show the real interface with example data.
 | ![A question with three answers](docs/pictures/question.jpg) | ![The finished page with what works and what does not yet](docs/pictures/result.jpg) |
 
 > **State on 31 December 2026: not yet run on a Mac.** Every part is written and tested as far as that works without one: with stand-ins for
-> the model, for macOS and for the graphics chip. [docs/STATUS.md](docs/STATUS.md) says for each part what was tested and what was not. The first installation on a real Mac
+> the model, for macOS and for the graphics chip, and with the real small model on Linux. [docs/STATUS.md](docs/STATUS.md) says for each part what was tested and what was not. The first installation on a real Mac
 > is a test. Please report what breaks.
 
 ## Install
