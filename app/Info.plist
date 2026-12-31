@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key><string>local.jarvis.app</string>
+	<key>CFBundleName</key><string>Jarvis</string>
+	<key>CFBundleDisplayName</key><string>Jarvis</string>
+	<key>CFBundleExecutable</key><string>Jarvis</string>
+	<key>CFBundleIconFile</key><string>Jarvis</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleShortVersionString</key><string>0.1</string>
+	<key>CFBundleVersion</key><string>1</string>
+	<key>CFBundleDevelopmentRegion</key><string>en</string>
+	<key>LSMinimumSystemVersion</key><string>15.0</string>
+	<key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+	<key>NSPrincipalClass</key><string>NSApplication</string>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Jarvis listens while you hold the key or while hands-free is on. The sound never leaves this Mac.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Until its own speech model is there, Jarvis uses the recognition of this Mac. The sound never leaves this Mac.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>A command or file you gave Jarvis is on your desktop.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>A command or file you gave Jarvis is in your documents.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>A command or file you gave Jarvis is in your downloads.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key><true/>
+		<key>NSExceptionDomains</key>
+		<dict>
+			<key>127.0.0.1</key>
+			<dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>
+		</dict>
+	</dict>
+</dict>
+</plist>
