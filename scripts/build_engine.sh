@@ -21,7 +21,7 @@ cp build/engine/smol-{server,bench,repack,inspect,kvcheck} "$D/bin/"
 cp -R build/engine/shaders "$D/shaders"
 cp -RP "$L"/build/bin/*.dylib "$D/lib/"
 for b in "$D"/bin/*; do
-  otool -l "$b" | awk '/LC_RPATH/{f=1} f&&/ path /{print $2; f=0}' | sort -u | while read -r r; do install_name_tool -delete_rpath "$r" "$b" 2>/dev/null || true; done
+  otool -l "$b" | sed -n '/LC_RPATH/,/path/s/^ *path \(.*\) (offset [0-9]*)$/\1/p' | sort -u | while read -r r; do install_name_tool -delete_rpath "$r" "$b" 2>/dev/null || true; done
   install_name_tool -add_rpath @executable_path/../lib "$b"; codesign -f -s - "$b"
 done
 if otool -l "$D"/lib/*.dylib "$D"/bin/* | grep -F "$PWD"; then echo "STOP: a program still points into the build folder"; exit 1; fi

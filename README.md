@@ -5,6 +5,8 @@ your builds, your dev servers and your browser. No cloud, no account, no key.
 
 ![Jarvis thinks](docs/pictures/thinking.jpg)
 
+The pictures show the real interface with example data.
+
 | It asks | It is done |
 |---|---|
 | ![A question with three answers](docs/pictures/question.jpg) | ![The finished page with what works and what does not yet](docs/pictures/result.jpg) |
@@ -19,8 +21,9 @@ your builds, your dev servers and your browser. No cloud, no account, no key.
 curl -fsSL https://raw.githubusercontent.com/xwedx00/jarvis-mac/main/install.sh | bash
 ```
 
-It checks the Mac, builds or fetches the programs, loads the voices and the small model (about 3 GB together), asks which large model you want, and tests
-itself. It needs macOS 15 or newer, and about 35 GB of free space with Qwen 4. Do you prefer to let Claude or another agent do it? Give it this
+It asks which large model you want, checks the Mac, builds the programs (about 20 minutes on an M1), loads the voices and the small model (about 3 GB
+together) and tests itself. It needs **macOS 15.6 or newer with the Command Line Tools 26** (Swift 6.2; the installer checks this first), 12 GB of free space, and
+about 40 GB with Qwen 4. Do you prefer to let Claude or another agent do it? Give it this
 address, it finds its instructions in [AGENTS.md](AGENTS.md).
 
 Then open Jarvis and **press space twice**, or Option-Space anywhere.
@@ -31,7 +34,7 @@ Then open Jarvis and **press space twice**, or Option-Space anywhere.
 - **It works while you do other things.** It reads and writes files, runs programs, starts dev servers, tests its own work, gives side jobs to helpers and
   shows you the finished thing: the page, the file, the picture. With what works, what doesn't yet, and what it needs from you.
 - **It gives way.** When a build needs the memory, the model shrinks and goes on slowly. When the build is done, it is fast again.
-- **Two models, one at a time.** Qwen 4 (35B) for everything hard. NVIDIA's Dory 2.0 (4B) when Qwen sleeps or crawls. Any other GGUF file from Hugging Face can take
+- **Two models, one at a time.** Qwen 4 (35B) for everything hard. NVIDIA's Dory 2.0 (4B, in the compressed version by JoaoZaokk) when Qwen sleeps or crawls. Any other GGUF file from Hugging Face can take
   either place, fine-tuned versions too: `jarvis models add <address>`.
 - **It remembers** what you told it, in plain files you can read, and forgets what you want forgotten.
 - **Everything can be changed:** each parameter has a line in the settings with an explanation, and everything beyond the core is a [plugin](docs/PLUGINS.md): skills, MCP
@@ -54,8 +57,9 @@ The calculations and their sources: [memory and load](docs/LOAD.md), [engine](en
 - It asks before each command and change. You can let it go ahead alone (`mode`): it then still asks before it deletes or writes outside its folder, uses `sudo`, pushes, or
   touches your keys. That second mode is new and has not been tried on a Mac: keep the first one for now.
 - It listens on this Mac only (127.0.0.1) and every request needs a key that lies in `~/.jarvis/token`.
-- `jarvis --help` in the terminal can do everything the app can. `scripts/doctor.sh` finds what is wrong. `./uninstall.sh` moves everything to the Trash.
-- `python3 bench/stress.py` shows on your own Mac what happens with three builds at once.
+- `jarvis --help` in the terminal can do everything the app can. The source lies in `~/.jarvis/source`: `scripts/doctor.sh`
+  there finds what is wrong, `./uninstall.sh` moves everything to the Trash, and starting the installer again updates.
+- `python3 ~/.jarvis/source/bench/stress.py` shows on your own Mac what happens with three builds at once.
 
 Do you want to change it? [docs/MAP.md](docs/MAP.md) says where everything is and why.
 

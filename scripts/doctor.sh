@@ -20,8 +20,12 @@ if [ -x "$B/jarvis" ]; then
   else try "models are there" "scripts/setup.sh small big" "$B/jarvis" models check; fi
 fi
 if [ "$DEEP" = --deep ] && [ -x "$A" ]; then
-  try "voice: speaks and understands itself" "scripts/setup.sh voice" "$A" --self-test
-  try "models answer" "jarvis check, and ~/.jarvis/logs" "$B/jarvis" check
+  if [ -n "$(find "$HOME/Library/Application Support/FluidAudio" "$HOME/Library/Application Support/Jarvis" -type f -print -quit 2>/dev/null)" ]; then
+    try "voice: speaks and understands itself" "scripts/setup.sh voice" "$A" --self-test
+  else hint "no voice models: Apple's voice speaks (scripts/setup.sh voice fetches them)"; fi
+  if pgrep -x jarvis-core >/dev/null 2>&1; then hint "Jarvis is running, so the models are not asked a second time"
+  elif [ -n "$("$B/jarvis" models list 2>/dev/null | grep -F '.gguf')" ]; then try "models answer" "jarvis check, and ~/.jarvis/logs" "$B/jarvis" check
+  else hint "no model yet: jarvis models add"; fi
 fi
 if [ -f "$H/token" ] && curl -fsS -m 3 -H "X-Jarvis-Token: $(cat "$H/token")" http://127.0.0.1:4747/state >/dev/null 2>&1; then ok "running"; else hint "not running now (it starts with the app)"; fi
 exit $bad

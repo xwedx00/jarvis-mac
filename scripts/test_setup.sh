@@ -2,7 +2,7 @@
 # Tests install.sh, setup.sh and uninstall.sh on any computer, with stand-ins for macOS and for the long builds.
 set -euo pipefail
 cd "$(dirname "$0")/.."; W=$(mktemp -d); BASHX=${BASHX:-bash}
-mkdir -p "$W/fake" "$W/home" "$W/repo"; git ls-files -co --exclude-standard scripts install.sh uninstall.sh | tar -cf - -T - | tar -xf - -C "$W/repo"
+mkdir -p "$W/fake" "$W/home" "$W/repo"; find scripts install.sh uninstall.sh -type f | tar -cf - -T - | tar -xf - -C "$W/repo"
 mkdir -p "$W/repo/screen" "$W/repo/app"; echo page > "$W/repo/screen/index.html"; mkdir -p "$W/repo/core" "$W/repo/docs"; cp core/settings.schema.json "$W/repo/core/"; cp docs/SETTINGS.md "$W/repo/docs/"
 f() { cat > "$W/fake/$1"; chmod +x "$W/fake/$1"; }
 f uname <<<'#!/bin/sh
@@ -23,6 +23,8 @@ f shasum <<<'#!/bin/sh
 shift 2; exec sha256sum "$@"'
 f stat <<<'#!/bin/sh
 exit 0'
+f pgrep <<<'#!/bin/sh
+exit 1'
 f swift <<<'#!/bin/sh
 echo "Apple Swift version ${FAKE_SWIFT:-6.2.1} (swiftlang)"'
 missing=$(grep -oE '(scripts|app)/[a-z_]+\.sh' scripts/setup.sh | sort -u | while read -r x; do [ -f "$x" ] || echo "$x"; done)
@@ -47,6 +49,10 @@ echo 999999 > "$W/home/.jarvis/setup.lock/pid"
 c=$(cat "$W/home/calls"); has "voice models" "$c" "app --get-models"; has "small model" "$c" "2p0GB.gguf --as small"; has "large model" "$c" "IQ1_M.gguf --as big"; has "it is prepared" "$c" "models prepare"
 o=$(run install.sh --yes --small none --no-voice --big none) || bad "a second time" "$o"; has "a second time" "$o" "Ready."
 o=$(printf '3\n/tmp/my model.gguf\n' | run install.sh) || bad "own file" "$o"; has "own file with a blank in its name" "$(tail -3 "$W/home/calls")" "models add /tmp/my model.gguf --as big"
+o=$(run install.sh < /dev/null) || bad "nobody there to answer" "$o"; has "nobody there to answer: no large model, no silent end" "$o" "Ready."
+o=$(FAKE_FREE=25 run install.sh --yes --big qwen4) && bad "too little space for Qwen" "$o"; has "too little space for Qwen is said at the start" "$o" "40 GB of free disk"
+o=$(run install.sh --help) || bad help "$o"; has "help names the options" "$o" "--no-voice"
+o=$(run install.sh --big) && bad "--big alone" "$o"; has "--big without a value" "$o" "needs a value"
 o=$(printf '5\n' | run install.sh) || bad "no large model" "$o"; has "no large model" "$o" "none"
 [ -x "$W/home/.jarvis/bin/jarvis" ] && [ -d "$W/home/.jarvis/bin/old/engine" ] && ok "programs in place, the former ones kept" || bad "programs" "$(ls -R "$W/home/.jarvis/bin")"
 echo kept > "$W/home/.jarvis/facts"; o=$(printf 'n\nn\n' | run uninstall.sh) || bad "uninstall" "$o"

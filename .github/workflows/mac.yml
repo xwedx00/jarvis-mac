@@ -6,7 +6,7 @@ permissions: {contents: read}
 concurrency: {group: "mac-${{ github.ref }}", cancel-in-progress: false}
 jobs:
   engine:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4

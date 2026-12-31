@@ -6,3 +6,4 @@ build-tests/
 *.q4pack
 *.log
 *.bin
+__pycache__/
