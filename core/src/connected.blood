@@ -1,0 +1,25 @@
+namespace jarvis
+
+// The news of the plugins for the rest of the program.
+
+pub fn Core.tend_plugins(mut c: Core) needs { World } {
+    for n in c.plugins.tend(mut c.poll) {
+        match n {
+            .Done { sid, call, text, failed } => c.helm.answer(sid, call, engine.Outcome { text: text.clone(), failed }),
+            .Ask { id, sid, title, detail, lasting, .. } => {
+                let who = if c.agent_of(sid) is .Some(i) { c.agents[i].doing = .Asking; c.agents[i].id.clone() } else { "main" }
+                let options: Vec<Choice> = [Choice { key: "yes", text: "Yes" }, Choice { key: "no", text: "No" }]
+                if lasting { options.push(Choice { key: "always", text: "Always" }) }
+                c.open_ask(Ask { n: 0, agent: who, call: id.clone(), kind: .Allow, title: title.clone(), detail: detail.clone(), options, always: if lasting { title.clone() } else { "" } })
+            },
+            .Dropped { id } => c.drop_ask(id),
+            .Started { pid } => note_process(c.dir, pid),
+            .Ended { pid } => forget_process(c.dir, pid),
+            .Changed => {
+                c.tell("plugins", "")
+                // A conversation that hasn't begun can still be told about it.
+                if c.agent_at("main") is .Some(i) && c.agents[i].turns == 0 && !c.agents[i].busy { c.agents[i].stale = true }
+            },
+        }
+    }
+}

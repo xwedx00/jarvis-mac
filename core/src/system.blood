@@ -20,7 +20,6 @@ shareable extern service Kernel {
     @target(os: "macos")
     fn notify_state(token: i32, mut state: u64) -> u32 = "notify_get_state";
     fn disk(path: std.ffi.CStr, @ptr mut into: [u8]) -> i32 = "statfs";
-    fn priority(which: i32, who: u32, value: i32) -> i32 = "setpriority";
 }
 
 /// All that the program needs from the computer.
@@ -113,10 +112,19 @@ pub enum Pressure { Normal, Warning, Critical }
 pub struct Readings {
     pub at: u64 = 0
     pub total_mb: u64 = 8192
-    /// What programs can get without anything being compressed or swapped.
+    /// What programs can get without anything being compressed or swapped. macOS keeps this small in any case, so it says
+    /// little; `room_mb` is what counts.
     pub available_mb: u64 = 0
+    /// How much more programs can take until macOS warns, and until it begins to swap. Below 0 it is beyond that already.
+    pub room_mb: i64 = 0
+    pub until_swap_mb: i64 = 0
     pub compressed_mb: u64 = 0
     pub swap_mb: u64 = 0
+    /// What is being taken out of the compressor again, in MB a second.
+    pub unpacking: u64 = 0
+    /// What is being written to the swap, in MB a second, and all of it since the first look.
+    pub swapping: u64 = 0
+    pub swapped_out_mb: u64 = 0
     pub pressure: Pressure = .Normal
     /// The load of all cores together, 0 to 100.
     pub cpu: u64 = 0
@@ -126,6 +134,35 @@ pub struct Readings {
     /// 0 is cool, 1 moderate, 2 and more: the Mac slows itself down.
     pub thermal: u64 = 0
     pub groups: Vec<Group> = []
+}
+
+/// The pages of the Mac, in MB, as `host_statistics64` counts them.
+@derive(Copy)
+pub struct Pages {
+    /// Free, with what was read ahead.
+    pub free: u64 = 0
+    pub active: u64 = 0
+    pub inactive: u64 = 0
+    pub purgeable: u64 = 0
+    /// Copies of files.
+    pub external: u64 = 0
+    /// What the compressor takes, and what is in it.
+    pub compressor: u64 = 0
+    pub packed: u64 = 0
+}
+
+/// Files and free pages that macOS keeps, whatever happens. An assumption of docs/LOAD.md, to be checked on the Mac.
+const KEPT_MB: u64 = 460
+
+/// How much programs can still take until macOS warns, and until it swaps. docs/LOAD.md, "The reading that counts": the
+/// kernel compares the compressor with all memory that isn't wired, and warns at 50 %, swaps at 60 % and is critical at 65.7 %
+/// (xnu, doc/vm/memorystatus_notify.md). What is compressed shrinks to a third or two thirds, usually to half.
+pub fn Pages.room(p: Pages) -> (i64, i64) {
+    let unwired = (p.free + p.active + p.inactive + p.compressor).to_f64()
+    let spare = (p.free + p.purgeable + p.external).saturating_sub(KEPT_MB).to_f64()
+    let ratio = if p.compressor < 64 { 2.0 } else { std.num.clamp(p.packed.to_f64() / p.compressor.to_f64(), 1.5, 3.0) }
+    let warns = spare + (ratio - 1.0) * (0.5 * unwired - p.compressor.to_f64())
+    (warns.to_i64(), (warns + (ratio - 1.0) * 0.1 * unwired).to_i64())
 }
 
 /// What has to be remembered between two readings.
@@ -139,13 +176,12 @@ pub struct Sensor {
     thermal: i32 = -1
     busy: u64 = 0
     all: u64 = 0
+    swapouts: u64 = 0
+    unpacked: u64 = 0
+    first_swapouts: Option<u64> = .None
     at: u64 = 0
     times: Map<i32, u64> = Map.new()
 }
-
-/// macOS keeps the files of running programs in memory, too. So much of it counts as used, because without it every
-/// click reads from the SSD. A choice, not a measurement: to be checked on the Mac.
-const FILES_MB: u64 = 500
 
 const MOST_PIDS: u64 = 1024
 
@@ -232,6 +268,15 @@ priv fn Sensor.load(mut s: Sensor, busy: u64, all: u64) -> u64 {
     if first || a == 0 { 0 } else { std.num.min(100, b * 100 / a) }
 }
 
+/// The swap as a counter that only grows, in MB.
+priv fn Sensor.swap_out(mut s: Sensor, now: u64, mut r: Readings) {
+    let first = s.first_swapouts ?? now
+    s.first_swapouts = .Some(first)
+    if s.at != 0 && r.at > s.at { r.swapping = now.saturating_sub(s.swapouts) * 1000 / (r.at - s.at) }
+    s.swapouts = now
+    r.swapped_out_mb = now.saturating_sub(first)
+}
+
 priv fn mac_number(name: std.ffi.CStr) -> u64 needs { World } {
     if !(std.os.target() is .MacOs) { return 0 }
     let b: [u8; 8] = [0; 8]
@@ -259,8 +304,16 @@ priv fn Sensor.read_mac(mut s: Sensor, mut r: Readings) needs { World } {
     let count: u32 = 40
     if Kernel.host_stats(s.host, 4, mut vm, mut count) == 0 {
         // free (with what was read ahead) + purgeable + what is only a copy of a file
-        r.available_mb = pages_mb(vm, 0, s.page) + pages_mb(vm, 88, s.page) + pages_mb(vm, 136, s.page).saturating_sub(FILES_MB)
-        r.compressed_mb = pages_mb(vm, 128, s.page)
+        let p = Pages { free: pages_mb(vm, 0, s.page), active: pages_mb(vm, 4, s.page), inactive: pages_mb(vm, 8, s.page), purgeable: pages_mb(vm, 88, s.page), external: pages_mb(vm, 136, s.page), compressor: pages_mb(vm, 128, s.page), packed: std.bytes.load_u64_le(vm, 144) * s.page / 1_048_576 }
+        r.available_mb = (p.free + p.purgeable + p.external).saturating_sub(KEPT_MB)
+        r.compressed_mb = p.compressor
+        let (warns, swaps) = p.room()
+        r.room_mb = warns
+        r.until_swap_mb = swaps
+        let unpacked = std.bytes.load_u64_le(vm, 96) * s.page / 1_048_576
+        if s.at != 0 && r.at > s.at { r.unpacking = unpacked.saturating_sub(s.unpacked) * 1000 / (r.at - s.at) }
+        s.unpacked = unpacked
+        s.swap_out(std.bytes.load_u64_le(vm, 120) * s.page / 1_048_576, mut r)
     }
     let swap: [u8; 32] = [0; 32]
     let size: u64 = 32
@@ -290,6 +343,10 @@ priv fn Sensor.read_linux(mut s: Sensor, mut r: Readings) needs { World } {
     r.total_mb = line_number(m, "MemTotal:") / 1024
     r.available_mb = line_number(m, "MemAvailable:") / 1024
     r.compressed_mb = line_number(m, "Zswap:") / 1024
+    // Linux doesn't compress on its own, so its room is what is available.
+    r.room_mb = r.available_mb.to_i64() - KEPT_MB.to_i64()
+    r.until_swap_mb = r.room_mb
+    s.swap_out(line_number(read_or_empty("/proc/vmstat"), "pswpout ") / 256, mut r)
     r.swap_mb = line_number(m, "SwapTotal:").saturating_sub(line_number(m, "SwapFree:")) / 1024
     let stat = read_or_empty("/proc/stat")
     r.cores = std.num.max(1, [l.clone() for l in stat.split("\n") if l.starts_with("cpu")].len().saturating_sub(1))
@@ -308,15 +365,7 @@ priv fn Sensor.read_linux(mut s: Sensor, mut r: Readings) needs { World } {
     for d in std.sys.Fs.list("/sys/class/power_supply") ?? [] { if read_or_empty("/sys/class/power_supply/${d.name}/status").trim() == "Discharging" { r.battery = true } }
 }
 
-/// All processes of a group that run now.
-pub fn group_pids(group: i32) -> Vec<i32> needs { World } { (Sensor {}).pids(group, if std.os.macos() { [] } else { linux_groups() }) }
-
-/// `set_calm` for a whole group. What its members start later inherits it (xnu, osfmk/kern/task_policy.c).
-pub fn calm_group(group: i32, on: bool) needs { World } { for pid in group_pids(group) { set_calm(pid, on) } }
-
-/// Puts a process into the background or back: on a Mac on the slow cores and with slow access to the SSD, which can be
-/// undone at any time. On Linux only a lower priority, which can't.
-pub fn set_calm(pid: i32, on: bool) needs { Kernel } {
-    if std.os.target() is .MacOs { let _ = Kernel.priority(4, pid.to_u32(), if on { 0x1000 } else { 0 }) }
-    else if on { let _ = Kernel.priority(0, pid.to_u32(), 10) }
-}
+/// Words in front of the command of a build, so that it gives way when every core is busy. On a Mac the class "utility":
+/// both kinds of cores, but behind the engine and the screen. Never the class "background", which has only the slow cores: a
+/// build then takes about eight times as long and holds its memory for all that time (docs/LOAD.md).
+pub fn build_words() -> Vec<str> { if std.os.macos() { ["/usr/sbin/taskpolicy", "-c", "utility"] } else { ["nice", "-n", "10"] } }

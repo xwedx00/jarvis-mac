@@ -1,14 +1,12 @@
 namespace jarvis
 
 test "system text and tools stay under 900 tokens" {
-    let many = ["a skill with quite a long description that goes on and on and on number $i, and then some more words follow" for i in 0..60]
     for helper in [false, true] {
         for t in tools_of(helper) { assert is_object(t.schema) }
         let bare = system_text(helper, Setting { workspace: "/Users/somebody/Projects/app", date: "Thursday, 2026-12-31" })
-        let some = system_text(helper, Setting { workspace: "/Users/a/app", date: "Thursday, 2026-12-31", core: std.text.repeat("fact ", 50), connected: many.clone() })
-        let full = system_text(helper, Setting { workspace: "/Users/somebody/Projects/app", date: "Thursday, 2026-12-31", core: std.text.repeat("fact ", 200), connected: many.clone() })
+        let full = system_text(helper, Setting { workspace: "/Users/somebody/Projects/app", date: "Thursday, 2026-12-31", core: std.text.repeat("fact ", 200) })
         assert bare.len() + tools_bytes(helper) < 3000
-        assert some.contains("number 0")
-        assert (full.len() + tools_bytes(helper)) / 4 <= 900
+        assert full.len() + tools_bytes(helper) <= PROMPT_BYTES
+        assert PROMPT_BYTES / 4 <= 900
     }
 }

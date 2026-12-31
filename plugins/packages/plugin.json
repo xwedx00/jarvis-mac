@@ -1,0 +1,8 @@
+{
+  "name": "packages",
+  "version": "0.1.0",
+  "about": "Newest version of an npm, PyPI, crates or brew package",
+  "kind": "opencode",
+  "seconds": 20,
+  "may": {"net": true}
+}

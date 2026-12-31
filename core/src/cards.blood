@@ -14,6 +14,8 @@ pub struct Card {
     pub title: str
     pub text: str = ""
     pub open: Option<Look> = .None
+    pub at: u64 = 0
+    pub fields: str = ""
 }
 
 const KEPT_CARDS: u64 = 50
@@ -22,8 +24,10 @@ pub fn Core.show_card(mut c: Core, move k: Card) needs { World } {
     let old = if c.cards.find_index({ x => x.key == k.key }) is .Some(i) { let id = c.cards[i].id.clone(); let _ = c.cards.remove(i) ?? return; id } else { "" }
     c.next_card += 1
     k.id = "k${c.next_card}"
+    k.at = wall_ms()
     let open = if k.open is .Some(o) { ",\"open\":{\"what\":\"${o.what}\",\"ref\":${q(o.ref)}}" } else { "" }
-    c.tell("card", "\"id\":\"${k.id}\",\"job\":${q(k.job)},\"kind\":\"${k.kind}\",\"title\":${q(k.title)},\"text\":${q(head(k.text, 2000))}$open${if old.is_empty() { "" } else { ",\"replaces\":\"$old\"" }}")
+    k.fields = "\"id\":\"${k.id}\",\"job\":${q(k.job)},\"kind\":\"${k.kind}\",\"title\":${q(k.title)},\"text\":${q(head(k.text, 2000))}$open"
+    c.tell("card", "${k.fields}${if old.is_empty() { "" } else { ",\"replaces\":\"$old\"" }}")
     c.cards.push(k)
     if c.cards.len() > KEPT_CARDS { let _ = c.cards.remove(0) ?? return }
 }

@@ -11,7 +11,8 @@ namespace engine
 /// hidden arrives as an empty `Thought` and its `Signature`, and must be kept: some models refuse a
 /// conversation that lost one.
 pub fn stream_model(p: Provider, call: ModelCall, stop: std.sync.Atomic<bool>, on: (Delta) -> ()) needs { Io } fails { ModelError } {
-    stream_model_within(p, call, stop, 300_000_000_000, on)?
+    // Ours: a model on this computer may read a long prompt for an hour before its first word.
+    stream_model_within(p, call, stop, if http_is_local(p.base) { 7_200_000_000_000 } else { 300_000_000_000 }, on)?
 }
 
 priv fn stream_model_within(p: Provider, call: ModelCall, stop: std.sync.Atomic<bool>, idle_ns: u64, on: (Delta) -> ()) needs { Io } fails { ModelError } {

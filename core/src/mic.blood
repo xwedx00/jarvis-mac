@@ -4,7 +4,7 @@ namespace jarvis
 // without delay. The model and all commands of agents stand still where they are.
 
 /// So long after the last sound the work goes on, although the microphone is open.
-const SILENCE_MS: u64 = 120_000
+const SILENCE_S: u64 = 120
 
 pub struct Mic {
     pub open: bool = false
@@ -33,6 +33,7 @@ priv fn Core.stand_still(mut c: Core) needs { World } {
     c.mic.still = true
     c.helm.hold_all(true)
     c.keeper.hold(mut c.poll, true)
+    c.plugins.hold(true)
     // A server that the user is looking at goes on.
     let all = [x.pid for x in c.shells if !x.server]
     for x in c.checks { if x.pid > 0 { all.push(x.pid) } }
@@ -47,13 +48,14 @@ priv fn Core.move_on(mut c: Core) needs { World } {
     c.mic.still = false
     let stopped = std.mem.replace(mut c.mic.stopped, [])
     stopped.reverse()
-    for p in stopped { let _ = signal_group(p, CONT) }
+    for p in stopped { if !c.balance.guard.is_paused(p) && !c.shells.any({ x => x.pid == p && x.paused }) { let _ = signal_group(p, CONT) } }
+    c.plugins.hold(false)
     c.keeper.hold(mut c.poll, false)
     c.helm.hold_all(false)
     c.tell("mic", "\"open\":${c.mic.open},\"still\":false")
 }
 
-pub fn Core.tend_mic(mut c: Core) needs { World } { if c.mic.still && now_ms().saturating_sub(c.mic.heard) >= SILENCE_MS { c.move_on() } }
+pub fn Core.tend_mic(mut c: Core) needs { World } { if c.mic.still && now_ms().saturating_sub(c.mic.heard) >= c.number_or("mic.silence_s", SILENCE_S) * 1000 { c.move_on() } }
 
 // --- One command alone ---
 

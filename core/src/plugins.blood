@@ -1,0 +1,618 @@
+namespace jarvis
+
+// Plugins: everything that is connected when it is needed. A skill (text), an MCP server, an OpenCode plugin or a program.
+// The model has one tool for all of them, `use {name, input?}`, and one line for each in what it is told at the start.
+//
+// This file knows which plugins there are and says it in words. `plugin_run.blood` starts, calls and stops them,
+// `plugin_fence.blood` keeps them where they belong, `plugin_command.blood` is `jarvis plugins`, `plugin_ocb.blood`
+// is what ocb does for them. How to write one: docs/PLUGINS.md.
+
+@derive(Copy, Eq, Show)
+pub enum PluginKind { Skill, Mcp, OpenCode, Program }
+
+pub fn PluginKind.word(k: PluginKind) -> str { match k { .Skill => "skill", .Mcp => "mcp", .OpenCode => "opencode", .Program => "program" } }
+
+/// What a plugin says it may do. All of them may read the user's files, except the protected ones.
+@derive(Eq, Show)
+pub struct PluginMay {
+    /// Folders it writes in, besides the one that is its own.
+    pub write: Vec<str> = []
+    pub net: bool = false
+    /// Whether it may control other apps of the Mac.
+    pub apps: bool = false
+    /// Without the fence. For what has a sandbox of its own, such as a browser.
+    pub free: bool = false
+}
+
+@derive(Eq, Show)
+pub struct PluginTool {
+    pub name: str
+    pub about: str = ""
+    /// What it takes, as JSON Schema.
+    pub schema: str = "{}"
+    /// Whether each call needs the person's yes.
+    pub asks: bool = false
+}
+
+pub struct Plugin {
+    pub name: str
+    pub kind: PluginKind
+    pub about: str = ""
+    pub version: str = ""
+    /// Its folder, or "" for one that only stands in a settings file, and the file that names it.
+    pub dir: str = ""
+    pub from: str = ""
+    pub command: Vec<str> = []
+    pub env: Vec<(str, str)> = []
+    pub cwd: str = ""
+    pub url: str = ""
+    pub headers: Vec<(str, str)> = []
+    /// The file or folder of an OpenCode plugin.
+    pub entry: str = ""
+    pub tools: Vec<PluginTool> = []
+    /// Whether `tools` is what it has: from its description, or because it was asked before.
+    pub known: bool = false
+    pub may: PluginMay = PluginMay {}
+    /// Whether it is started for each call, with the call as its last argument, and what it prints is the answer.
+    pub once: bool = false
+    pub seconds: u64 = 60
+    pub mb: u64 = 300
+    /// Whether it came with the project in the workspace, and not from the user.
+    pub theirs: bool = false
+    /// Why it can't be used, or "".
+    pub fault: str = ""
+    pub off: bool = false
+    /// Changes with everything that it runs.
+    pub print: str = ""
+}
+
+/// What is kept about plugins in `~/.jarvis/plugins.json`.
+pub struct PluginNotes {
+    pub off: Vec<str> = []
+    /// What the user has allowed for good: the plugin, and the print of what it wanted then.
+    pub yes: Map<str, str> = Map.new()
+    /// Folders beyond what a plugin says it may write in.
+    pub wider: Vec<(str, str)> = []
+    /// How often each was used. It decides who is named at the start when there are many.
+    pub used: Map<str, u64> = Map.new()
+    /// Where those came from that were added by command.
+    pub source: Map<str, str> = Map.new()
+}
+
+const MOST_PLUGINS_NAMED: u64 = 25
+/// A line in the prompt: about 14 tokens, a tenth of a second of reading.
+const PLUGIN_LINE_BYTES: u64 = 56
+const FIND_PLUGINS: str = "find"
+
+pub fn notes_file(dir: str) -> str { "$dir/plugins.json" }
+
+pub fn read_notes(raw: str) -> PluginNotes {
+    let n = PluginNotes {}
+    let v = std.json.Value.parse(raw) ?? return n
+    n.off = ocb.texts_at(v, "off")
+    for (key, value) in texts_by_name(v, "yes") { n.yes.insert(key.clone(), value.clone()) }
+    for (key, value) in texts_by_name(v, "source") { n.source.insert(key.clone(), value.clone()) }
+    if v.get_view("used") is .Some(u) { for k in engine.fields_of(u) { n.used.insert(k.clone(), ocb.num_at(u, k)) } }
+    if v.get_view("wider") is .Some(w) { for k in engine.fields_of(w) { for path in ocb.texts_at(w, k) { n.wider.push((k.clone(), path.clone())) } } }
+    n
+}
+
+pub fn PluginNotes.json(n: PluginNotes) -> str {
+    let yes = ["${q(k)}:${q(n.yes.lookup(k) ?? "")}" for k in n.yes.keys_view()]
+    let source = ["${q(k)}:${q(n.source.lookup(k) ?? "")}" for k in n.source.keys_view()]
+    let used = ["${q(k)}:${n.used.lookup(k) ?? 0}" for k in n.used.keys_view()]
+    let names: Vec<str> = []
+    for w in n.wider { if !names.contains(w.0) { names.push(w.0.clone()) } }
+    let wider = ["${q(name)}:${q_list([w.1.clone() for w in n.wider if w.0 == name])}" for name in names]
+    "{\n  \"off\": ${q_list(n.off)},\n  \"yes\": {${std.text.join(yes, ",")}},\n  \"wider\": {${std.text.join(wider, ",")}},\n  \"source\": {${std.text.join(source, ",")}},\n  \"used\": {${std.text.join(used, ",")}}\n}\n"
+}
+
+/// Changes the notes on disk. The file is locked meanwhile, because the command line changes it, too.
+pub fn change_notes(dir: str, change: (mut PluginNotes) -> ()) -> str needs { World } {
+    let path = notes_file(dir)
+    let lock = std.sys.Fs.lock_path_within(path, std.time.seconds(5)) catch { std.sys.IoError { kind, .. } => return "plugins.json is locked: ${kind.message()}" }
+    defer std.sys.Fs.Lock.release(move lock)
+    let n = read_notes(read_or_empty(path))
+    change(mut n)
+    write_private(path, std.bytes.of_str(n.json())) catch { std.sys.IoError { kind, .. } => return "plugins.json can't be written: ${kind.message()}" }
+    ""
+}
+
+/// The texts of an object in a field, by name.
+priv fn texts_by_name(v: std.json.Value, field: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(o) = v.get_view(field) else { return out }
+    for k in engine.fields_of(o) { if o.get_view(k) is .Some(x) && x.as_str() is .Some(s) { out.push((k.clone(), s)) } }
+    out
+}
+
+priv fn pairs_text(all: Vec<(str, str)>) -> str {
+    let out = ""
+    for x in all { out.push("${x.0}=${x.1}\n") }
+    out
+}
+
+/// A name that can stand in `use` and be a folder. "" when nothing is left of it.
+pub fn plugin_name(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if std.text.is_ascii_alpha(c) || (c >= '0' && c <= '9') || c == '_' || c == '-' { out.push_byte(c) }
+        else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    while out.ends_with("-") { out = out[..out.len() - 1].clone() }
+    out = head(out, 40)
+    if out == FIND_PLUGINS { "find-it" } else { out }
+}
+
+// --- Reading what there is ---
+
+/// Where to look.
+pub struct PluginPlaces {
+    /// `~/.jarvis`, the user's home, and the folder that is worked in.
+    pub dir: str
+    pub home: str
+    pub workspace: str
+}
+
+pub fn plugins_dir(dir: str) -> str { "$dir/plugins" }
+pub fn plugin_data_dir(dir: str, name: str) -> str { "$dir/plugin-data/$name" }
+
+/// A path as people write it, from a folder on.
+priv fn path_from(path: str, base: str, home: str) -> str {
+    if path == "~" { home.clone() } else if path.starts_with("~/") { std.path.normalize("$home${path[1..]}") }
+    else if path.starts_with("/") { std.path.normalize(path) } else { std.path.normalize("$base/$path") }
+}
+
+/// Puts variables of the environment into a text of a settings file: `${X}`, `${X:-usual}` and OpenCode's `{env:X}`.
+priv fn with_env(text: str) -> str needs { std.sys.Env } {
+    let out = text.clone()
+    for (open, close) in [("$${", "}"), ("{env:", "}")] {
+        let from: u64 = 0
+        while true {
+            let at = out.find_from(open, from) ?? break
+            let end = out.find_from(close, at) ?? break
+            let inner = out[at + open.len()..end].clone()
+            let cut = inner.find(":-") ?? inner.len()
+            let usual = if cut < inner.len() { inner[cut + 2..].clone() } else { "" }
+            let value = std.sys.Env.var(inner[..cut].clone()) ?? usual
+            out = "${out[..at]}$value${out[end + close.len()..]}"
+            from = at + value.len()
+        }
+    }
+    out
+}
+
+/// What a folder holds, two levels deep, as a text that changes when a file does.
+priv fn plugin_tree_stamp(path: str, deep: u64, mut out: str) needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? { out.push("-"); return }
+    out.push("${st.modified.ns}.${st.len};")
+    if !(st.kind is .Dir) || deep == 0 { return }
+    let seen: u64 = 0
+    for e in std.sys.Fs.list(path) ?? [] {
+        if e.name.starts_with(".") || e.name is "node_modules" | "__pycache__" | "venv" { continue }
+        seen += 1
+        if seen > 200 { return }
+        out.push(e.name)
+        plugin_tree_stamp("$path/${e.name}", deep - 1, mut out)
+    }
+}
+
+/// The settings files that can name plugins, whether each belongs to the project, and whether it is OpenCode's.
+priv fn setting_files(w: PluginPlaces) -> Vec<(str, bool, bool)> {
+    [("${w.dir}/mcp.json", false, false), ("${w.dir}/opencode.json", false, true), ("${w.home}/.config/opencode/opencode.json", false, true), ("${w.home}/.config/opencode/opencode.jsonc", false, true),
+        ("${w.workspace}/.mcp.json", true, false), ("${w.workspace}/opencode.json", true, true), ("${w.workspace}/opencode.jsonc", true, true)]
+}
+
+priv fn skill_dirs(w: PluginPlaces) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = [("${w.dir}/skills", false), ("${w.home}/.agents/skills", false)]
+    if w.workspace != w.home { out.push(("${w.workspace}/.agents/skills", true)) }
+    out
+}
+
+/// A text that changes when any plugin does. Costs a few hundred looks at files.
+pub fn plugins_stamp(w: PluginPlaces) -> str needs { World } {
+    let out = ""
+    plugin_tree_stamp(plugins_dir(w.dir), 2, mut out)
+    for s in skill_dirs(w) { plugin_tree_stamp(s.0, 2, mut out) }
+    for f in setting_files(w) { plugin_tree_stamp(f.0, 0, mut out) }
+    for n in [notes_file(w.dir)] { plugin_tree_stamp(n, 0, mut out) }
+    short_hash(out)
+}
+
+pub fn short_hash(text: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))[..24].clone() }
+
+/// All plugins, by name. Of two with one name the first counts, and what the user has comes before what a project brings.
+pub fn find_plugins(w: PluginPlaces, notes: PluginNotes) -> Vec<Plugin> needs { World } {
+    let all: Vec<Plugin> = []
+    for e in std.sys.Fs.list(plugins_dir(w.dir)) ?? [] {
+        if e.name.starts_with(".") { continue }
+        let folder = "${plugins_dir(w.dir)}/${e.name}"
+        // A link to a folder is fine: it is how one is written elsewhere and tried here.
+        if !((std.sys.Fs.stat(std.sys.Fs.resolve(folder) ?? continue) ?? continue).kind is .Dir) { continue }
+        add_plugin(mut all, read_plugin(folder, w))
+    }
+    let late: Vec<Plugin> = []
+    for (folder, theirs) in skill_dirs(w) {
+        for d in engine.lent_skills(folder) {
+            let p = skill_plugin(d)
+            p.theirs = theirs
+            if theirs { late.push(p) } else { add_plugin(mut all, p) }
+        }
+    }
+    for (path, theirs, theirs_way) in setting_files(w) {
+        for found in read_settings_file(path, theirs_way, w) { let p = found.clone(); p.theirs = theirs; if theirs { late.push(p) } else { add_plugin(mut all, p) } }
+    }
+    for p in late { add_plugin(mut all, p.clone()) }
+    for p in mut all {
+        if notes.off.contains(p.name) { p.off = true }
+        for x in notes.wider { if x.0 == p.name { p.may.write.push(x.1.clone()) } }
+        let tree = ""
+        if !p.dir.is_empty() { plugin_tree_stamp(p.dir, 2, mut tree) }
+        p.print = short_hash("${p.wishes()}\n$tree\n${pairs_text(p.env)}\n${pairs_text(p.headers)}")
+        if !p.known { p.take_kept(w.dir) }
+    }
+    all.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    all
+}
+
+priv fn add_plugin(mut all: Vec<Plugin>, move p: Plugin) { if !p.name.is_empty() && !all.any({ x => x.name == p.name }) { all.push(p) } }
+
+priv fn skill_plugin(d: engine.SkillDef) -> Plugin {
+    let p = Plugin { name: plugin_name(d.id), kind: .Skill, about: if d.about is .Some(x) { x.clone() } else { "" }, entry: d.path.clone(), from: d.path.clone(), known: true }
+    if p.about.is_empty() { p.fault = "its SKILL.md has no `description`" }
+    p
+}
+
+/// Reads one plugin from its folder.
+pub fn read_plugin(folder: str, w: PluginPlaces) -> Plugin needs { World } {
+    let leaf = folder[(folder.rfind("/") ?? 0) + 1..].clone()
+    let path = "$folder/plugin.json"
+    let text = read_or_empty(path)
+    let own_skill = [d.clone() for d in engine.lent_skills(folder) if d.path == "$folder/SKILL.md"]
+    if text.trim().is_empty() {
+        if own_skill.is_empty() { return Plugin { name: plugin_name(leaf), kind: .Program, dir: folder.clone(), from: path, fault: "it has neither a plugin.json nor a SKILL.md" } }
+        let p = skill_plugin(own_skill[0])
+        p.name = plugin_name(leaf)
+        p.dir = folder.clone()
+        return p
+    }
+    let p = Plugin { name: plugin_name(leaf), kind: .Program, dir: folder.clone(), from: path }
+    let v = engine.read_jsonc(text) ?? { p.fault = "plugin.json isn't valid JSON, near line ${engine.fault_line(text)}"; return p }
+    p.about = one_line(ocb.text_at(v, "about"), 300)
+    if p.about.is_empty() { p.about = one_line(ocb.text_at(v, "description"), 300) }
+    p.version = one_line(ocb.text_at(v, "version"), 20)
+    p.kind = match ocb.text_at(v, "kind") {
+        "skill" => .Skill, "mcp" => .Mcp, "opencode" => .OpenCode, "program" => .Program,
+        _ => { p.fault = "`kind` has to be skill, mcp, opencode or program"; return p },
+    }
+    p.take_common(v, folder, w)
+    p.command = [if x.starts_with("./") { "$folder/${x[2..]}" } else { x.clone() } for x in p.command]
+    match p.kind {
+        .Skill => {
+            if own_skill.is_empty() { p.fault = "there is no SKILL.md that says `name` and `description` between two lines `---`"; return p }
+            p.entry = own_skill[0].path.clone()
+            if p.about.is_empty() { p.about = skill_plugin(own_skill[0]).about }
+            p.known = true
+        },
+        .OpenCode => { p.entry = if ocb.text_at(v, "entry").is_empty() { folder.clone() } else { path_from(ocb.text_at(v, "entry"), folder, w.home) } },
+        .Mcp => { if p.command.is_empty() == p.url.is_empty() { p.fault = "an MCP server needs either `command`, a list, or `url`" } },
+        .Program => {
+            if p.command.is_empty() { p.fault = "a program needs `command`, a list of the program and its arguments" }
+            p.once = ocb.flag_at(v, "once")
+            if v.get_view("tools") is .Some(list) {
+                for i in 0..list.len() { if list.at_view(i) is .Some(t) { p.tools.push(plugin_tool_from(t)) } }
+            }
+            p.known = true
+            if p.fault.is_empty() && p.tools.is_empty() { p.fault = "a program needs `tools`, a list of {name, about, input}" }
+            for t in p.tools { if t.name.is_empty() || plugin_name(t.name) != t.name { p.fault = "a tool's name has only letters, digits, `_` and `-`: \"${t.name}\"" } }
+        },
+    }
+    if p.fault.is_empty() && p.about.is_empty() { p.fault = "`about` is missing: one line that says what it is good for" }
+    p
+}
+
+/// The fields that all descriptions share.
+priv fn Plugin.take_common(mut p: Plugin, v: std.json.Value, base: str, w: PluginPlaces) needs { std.sys.Env } {
+    p.command = if v.get_view("command") is .Some(c) && c.as_str() is .Some(one) { [one] } else { ocb.texts_at(v, "command") }
+    for a in ocb.texts_at(v, "args") { p.command.push(a.clone()) }
+    p.command = [with_env(x) for x in p.command]
+    for field in ["env", "environment"] { for (k, x) in texts_by_name(v, field) { p.env.push((k.clone(), with_env(x))) } }
+    for (k, x) in texts_by_name(v, "headers") { p.headers.push((k.clone(), with_env(x))) }
+    p.url = with_env(ocb.text_at(v, "url"))
+    let cwd = ocb.text_at(v, "cwd")
+    p.cwd = if cwd.is_empty() { base.clone() } else { path_from(cwd, base, w.home) }
+    if ocb.num_at(v, "seconds") > 0 { p.seconds = std.num.min(ocb.num_at(v, "seconds"), 3600) }
+    if ocb.num_at(v, "mb") > 0 { p.mb = std.num.min(ocb.num_at(v, "mb"), 2000) }
+    if v.get_view("may") is .Some(m) {
+        p.may = PluginMay { write: [path_from(x, base, w.home) for x in ocb.texts_at(m, "write")], net: ocb.flag_at(m, "net"), apps: ocb.flag_at(m, "apps"), free: ocb.flag_at(m, "free") }
+        if m.get_view("write") is .Some(x) && !x.is_array() { p.fault = "`may.write` has to be a list of folders" }
+    }
+}
+
+/// A tool as `plugin.json` describes it. `input` is a JSON Schema, or short: {"title": "text", "count?": "number", "how": "a|b"}.
+priv fn plugin_tool_from(t: std.json.Value) -> PluginTool {
+    let out = PluginTool { name: ocb.text_at(t, "name"), about: one_line(ocb.text_at(t, "about"), 400), asks: ocb.flag_at(t, "asks") }
+    let .Some(input) = t.get_view("input") else { return out }
+    if input.get_view("properties").is_some() { out.schema = input.encode(); return out }
+    let (fields, needed): (Vec<str>, Vec<str>) = ([], [])
+    for key in engine.fields_of(input) {
+        let word = ocb.text_at(input, key)
+        let name = if key.ends_with("?") { key[..key.len() - 1].clone() } else { needed.push(q(key)); key.clone() }
+        // Behind a colon it can say what is meant.
+        let cut = word.find(":") ?? word.len()
+        let told = if cut < word.len() { ",\"description\":${q(word[cut + 1..].trim())}" } else { "" }
+        let kind = word[..cut].trim()
+        let of = match kind {
+            "number" => "\"type\":\"number\"", "yes/no" | "boolean" | "bool" => "\"type\":\"boolean\"", "list" => "\"type\":\"array\",\"items\":{\"type\":\"string\"}", "object" => "\"type\":\"object\"",
+            _ => if kind.contains("|") { "\"enum\":${q_list([x.trim() for x in kind.split("|")])}" } else { "\"type\":\"string\"" },
+        }
+        fields.push("${q(name)}:{$of$told}")
+    }
+    out.schema = "{\"type\":\"object\",\"properties\":{${std.text.join(fields, ",")}},\"required\":[${std.text.join(needed, ",")}]}"
+    out
+}
+
+/// The servers and plugins that a settings file names: `mcp.json` in the usual form, or OpenCode's.
+priv fn read_settings_file(path: str, opencode: bool, w: PluginPlaces) -> Vec<Plugin> needs { World } {
+    let out: Vec<Plugin> = []
+    let text = read_or_empty(path)
+    if text.trim().is_empty() { return out }
+    let v = engine.read_jsonc(text) ?? return out
+    let base = path[..path.rfind("/") ?? 0].clone()
+    let lists: Vec<std.json.Value> = []
+    let keys: Vec<str> = if opencode { ["mcp"] } else { ["mcpServers", "servers"] }
+    for key in keys { if v.get_view(key) is .Some(x) { lists.push(x.to_owned()) } }
+    if opencode && !lists.is_empty() && lists[0].get_view("servers") is .Some(x) && ocb.text_at(x, "type").is_empty() { lists = [x.to_owned()] }
+    for list in lists {
+        for name in engine.fields_of(list) {
+            let .Some(s) = list.get_view(name) else { continue }
+            if !s.is_object() { continue }
+            let p = Plugin { name: plugin_name(name), kind: .Mcp, from: path.clone(), about: one_line(ocb.text_at(s, "description"), 300), may: PluginMay { net: true } }
+            p.take_common(s, if base.starts_with(w.dir) || base.contains("/.config/") { w.workspace } else { base }, w)
+            if p.command.is_empty() && p.url.is_empty() { continue }
+            // Folders among its arguments are what it was told to work with.
+            if s.get_view("may").is_none() && !p.command.is_empty() { p.may.write = [path_from(a, p.cwd, w.home) for a in p.command.slice(1, p.command.len()) if (a.starts_with("/") || a.starts_with("~/")) && is_folder(path_from(a, p.cwd, w.home))] }
+            if s.get_view("enabled") is .Some(e) && e.as_bool() == .Some(false) { p.off = true }
+            if ocb.flag_at(s, "disabled") { p.off = true }
+            out.push(p)
+        }
+    }
+    if !opencode { return out }
+    for key in ["plugin", "plugins"] {
+        for target in engine.listed_plugins(text, key) {
+            if target.is_empty() || target.starts_with("-") || target.ends_with("*") { continue }
+            let p = Plugin { name: plugin_name(target[(target.rfind("/") ?? 0) + 1..]), kind: .OpenCode, from: path.clone(), cwd: w.workspace.clone(), may: PluginMay { net: true } }
+            if target.starts_with(".") || target.starts_with("/") || target.starts_with("~/") { p.entry = path_from(target, base, w.home) }
+            else {
+                p.name = plugin_name(engine.package_name(target))
+                p.entry = package_folder(w.dir, target)
+                if p.entry.is_empty() { p.fault = "the package isn't here. The user can get it with: jarvis plugins add $target" }
+            }
+            out.push(p)
+        }
+    }
+    out
+}
+
+pub fn is_folder(path: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.stat(std.sys.Fs.resolve(path) ?? return false) ?? return false).kind is .Dir }
+
+/// Where the host of OpenCode's plugins has put a package from npm, or "".
+pub fn package_folder(dir: str, target: str) -> str needs { std.sys.Fs } {
+    let safe = ""
+    for i in 0..target.len() { let c = target.byte(i); if std.text.is_ascii_alpha(c) || (c >= '0' && c <= '9') || c is '_' | '@' | '.' | '~' | '-' { safe.push_byte(c) } else { safe.push("_") } }
+    let path = "$dir/ocb/plugins/npm/$safe/node_modules/${engine.package_name(target)}"
+    if is_folder(path) { path } else { "" }
+}
+
+// --- What was learned from a plugin the last time ---
+
+priv fn kept_file(dir: str, name: str) -> str { "$dir/plugin-data/.tools/$name.json" }
+
+priv fn Plugin.take_kept(mut p: Plugin, dir: str) needs { World } {
+    let v = std.json.Value.parse(read_or_empty(kept_file(dir, p.name))) ?? return
+    if p.about.is_empty() { p.about = ocb.text_at(v, "about") }
+    if ocb.text_at(v, "print") != p.print { return }
+    let .Some(list) = v.get_view("tools") else { return }
+    for i in 0..list.len() {
+        let .Some(t) = list.at_view(i) else { continue }
+        p.tools.push(PluginTool { name: ocb.text_at(t, "name"), about: ocb.text_at(t, "about"), schema: if t.get_view("schema") is .Some(s) { s.encode() } else { "{}" }, asks: ocb.flag_at(t, "asks") })
+    }
+    p.known = true
+}
+
+/// Keeps what a plugin offers, so that asking for it the next time starts nothing.
+pub fn Plugin.keep_tools(p: Plugin, dir: str) needs { World } {
+    let rows = ["{\"name\":${q(t.name)},\"about\":${q(t.about)},\"asks\":${t.asks},\"schema\":${if is_object(t.schema) { t.schema } else { "{}" }}}" for t in p.tools]
+    make_private_dir("$dir/plugin-data") ?? return
+    make_private_dir("$dir/plugin-data/.tools") ?? return
+    write_private(kept_file(dir, p.name), std.bytes.of_str("{\"print\":${q(p.print)},\"about\":${q(p.about)},\"tools\":[${std.text.join(rows, ",")}]}")) ?? ()
+}
+
+// --- In words, for the model ---
+
+pub fn Plugin.usable(p: Plugin) -> bool { !p.off && p.fault.is_empty() }
+
+priv fn Plugin.line(p: Plugin) -> str { one_line("${p.name}: ${if p.about.is_empty() { p.kind.word() } else { p.about }}", PLUGIN_LINE_BYTES) }
+
+/// One line for each plugin that a conversation is told of, in no more than `room` bytes. Those that were used most come
+/// first when there are too many, and the last line says how to find the others. The order is by name, so that the same
+/// plugins give the same bytes.
+pub fn plugin_lines(all: Vec<Plugin>, notes: PluginNotes, room: u64) -> Vec<str> {
+    let ready = [p.clone() for p in all if p.usable()]
+    let by_use = ready.clone()
+    by_use.sort_by { a, b =>
+        let (x, y) = (notes.used.lookup(a.name) ?? 0, notes.used.lookup(b.name) ?? 0)
+        if x == y { std.text.cmp(a.name, b.name) } else { y.cmp(x) }
+    }
+    let chosen: Vec<str> = []
+    let spent: u64 = 0
+    // Room for the line about `find`, with what stands around each line.
+    let left = room.saturating_sub(70)
+    for p in by_use {
+        let n = p.line().len() + 3
+        if chosen.len() == MOST_PLUGINS_NAMED || spent + n > left { break }
+        spent += n
+        chosen.push(p.name.clone())
+    }
+    let out = [p.line() for p in ready if chosen.contains(p.name)]
+    if chosen.len() < ready.len() && room >= 70 { out.push("$FIND_PLUGINS: ${ready.len() - chosen.len()} more; input {words} searches them") }
+    out
+}
+
+/// A type of JSON Schema in a word or two.
+priv fn type_words(s: std.json.Value, top: std.json.Value, deep: u64) -> str {
+    if s.get_view("$$ref") is .Some(r) {
+        let name = r.as_str() ?? ""
+        let parts = name.split("/")
+        for key in ["$$defs", "definitions"] { if deep < 3 && top.get_view(key) is .Some(d) && d.get_view(parts[parts.len() - 1]) is .Some(x) { return type_words(x, top, deep + 1) } }
+        return "object"
+    }
+    if s.get_view("const") is .Some(x) { return x.encode() }
+    if s.get_view("enum") is .Some(e) && e.is_array() {
+        let words = [if e.at_view(i) is .Some(x) { x.as_str() ?? x.encode() } else { "" } for i in 0..std.num.min(e.len(), 8)]
+        return "${std.text.join(words, "|")}${if e.len() > 8 { "|..." } else { "" }}"
+    }
+    for key in ["anyOf", "oneOf"] {
+        if s.get_view(key) is .Some(list) && list.is_array() {
+            let words: Vec<str> = []
+            for i in 0..std.num.min(list.len(), 4) { if list.at_view(i) is .Some(x) { let word = type_words(x, top, deep + 1); if word != "null" && !words.contains(word) { words.push(word) } } }
+            return std.text.join(words, "|")
+        }
+    }
+    let kind = ocb.text_at(s, "type")
+    if kind.is_empty() { for word in ocb.texts_at(s, "type") { if word != "null" { kind = word.clone(); break } } }
+    match kind {
+        "string" => "text", "integer" | "number" => "number", "boolean" => "true|false", "null" => "null",
+        "array" => "[${if s.get_view("items") is .Some(x) { type_words(x, top, deep + 1) } else { "any" }}]",
+        _ => if deep < 3 && s.get_view("properties") is .Some(_) { fields_words(s, top, deep + 1) } else { "object" },
+    }
+}
+
+/// The fields of an object: `{title: text, tags?: [text]}`.
+priv fn fields_words(s: std.json.Value, top: std.json.Value, deep: u64) -> str {
+    let needed = ocb.texts_at(s, "required")
+    let .Some(all) = s.get_view("properties") else { return "{}" }
+    let out: Vec<str> = []
+    for key in engine.fields_of(all) { if all.get_view(key) is .Some(x) { out.push("$key${if needed.contains(key) { "" } else { "?" }}: ${type_words(x, top, deep)}") } }
+    "{${std.text.join(out, ", ")}}"
+}
+
+/// A tool on one line: `add {title: text, tags?: [text]} Writes a note`.
+pub fn PluginTool.line(t: PluginTool) -> str {
+    let v = std.json.Value.parse(t.schema) ?? std.json.Value.Null
+    "${t.name} ${head(fields_words(v, v, 0), 400)}${if t.about.is_empty() { "" } else { " ${one_line(t.about, 160)}" }}"
+}
+
+/// A tool with all that is said about its fields.
+pub fn PluginTool.whole(t: PluginTool) -> str {
+    let v = std.json.Value.parse(t.schema) ?? std.json.Value.Null
+    let needed = ocb.texts_at(v, "required")
+    let out = "${t.name}: ${head(t.about.trim(), 1500)}"
+    if v.get_view("properties") is .Some(all) {
+        for key in engine.fields_of(all) {
+            let .Some(x) = all.get_view(key) else { continue }
+            let about = one_line(ocb.text_at(x, "description"), 300)
+            out.push("\n- $key: ${type_words(x, v, 1)}${if needed.contains(key) { ", needed" } else { "" }}${if about.is_empty() { "" } else { ". $about" }}")
+        }
+    }
+    out
+}
+
+const TOOLS_BYTES: u64 = 3000
+
+/// The tools of a plugin, as much as fits.
+pub fn Plugin.tools_text(p: Plugin) -> str {
+    let out = "${p.name}: ${one_line(p.about, 200)}\nCall: use {name: \"${p.name}.TOOL\", input: {...}}"
+    let rest: Vec<str> = []
+    for t in p.tools {
+        let line = t.line()
+        if out.len() + line.len() > TOOLS_BYTES { rest.push(t.name.clone()) } else { out.push("\n- $line") }
+    }
+    if p.tools.is_empty() { out.push("\nIt has no tools.") }
+    if !rest.is_empty() { out.push("\nAlso: ${head(std.text.join(rest, ", "), 1500)}. `use {name: \"${p.name}.TOOL\"}` shows the fields of one.") }
+    out
+}
+
+/// What is wrong with an input, or "". Only what a server would trip over: what is missing, and names that don't exist.
+pub fn PluginTool.fault(t: PluginTool, input: std.json.Value) -> str {
+    let v = std.json.Value.parse(t.schema) ?? return ""
+    let missing = [key.clone() for key in ocb.texts_at(v, "required") if input.get_view(key).is_none()]
+    if !missing.is_empty() { return "`${std.text.join(missing, "`, `")}` missing. ${t.line()}" }
+    let .Some(all) = v.get_view("properties") else { return "" }
+    if v.get_view("additionalProperties") is .Some(x) && x.as_bool() != .Some(false) { return "" }
+    let known = engine.fields_of(all)
+    if known.is_empty() { return "" }
+    let strange = [key.clone() for key in engine.fields_of(input) if !known.contains(key)]
+    if strange.is_empty() { "" } else { "there is no `${std.text.join(strange, "`, `")}`. ${t.line()}" }
+}
+
+/// Plugins for words, the best first.
+pub fn search_plugins(all: Vec<Plugin>, words: str) -> str {
+    let wanted = [w.clone() for w in std.text.lower(words.replace(",", " ").replace(".", " ")).split(" ") if w.len() > 1]
+    let hits: Vec<(u64, u64)> = []
+    for i in 0..all.len() {
+        let p = all[i]
+        if !p.usable() { continue }
+        let (name, about) = (std.text.lower(p.name), std.text.lower(p.about))
+        let tools = std.text.lower(std.text.join(["${t.name} ${head(t.about, 200)}" for t in p.tools], " "))
+        let score: u64 = 0
+        for w in wanted {
+            // Without its ending a word finds more: `notes` and `note`.
+            let stem = if w.len() > 4 && w.ends_with("s") { w[..w.len() - 1].clone() } else { w.clone() }
+            if name.contains(stem) { score += 5 }
+            if about.contains(stem) { score += 3 }
+            if tools.contains(stem) { score += 1 }
+        }
+        if score > 0 || wanted.is_empty() { hits.push((score, i)) }
+    }
+    if hits.is_empty() { return "No plugin fits \"${one_line(words, 80)}\". Do it with `run`, or tell the user what is missing." }
+    hits.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+    let out = [all[hits[k].1].line() for k in 0..std.num.min(hits.len(), 12)]
+    if hits.len() > 12 { out.push("${hits.len() - 12} more; use other words") }
+    std.text.join(["- $l" for l in out], "\n")
+}
+
+/// Splits `notes.add` into the plugin and its tool. People and models also write `/`, `:` and `__`.
+pub fn split_target(all: Vec<Plugin>, given: str) -> Option<(u64, str)> {
+    let name = given.trim()
+    let low = std.text.ascii_lower_str(name)
+    if all.find_index({ p => std.text.ascii_lower_str(p.name) == low }) is .Some(i) { return .Some((i, "")) }
+    for sign in [".", "/", ":", "__", "_", "-"] {
+        let from: u64 = 0
+        while true {
+            let at = low.find_from(sign, from) ?? break
+            if at + sign.len() < name.len() && all.find_index({ p => std.text.ascii_lower_str(p.name) == low[..at] }) is .Some(i) { return .Some((i, name[at + sign.len()..].clone())) }
+            from = at + sign.len()
+        }
+    }
+    .None
+}
+
+// --- For the person ---
+
+/// What a plugin does and may do, in lines for the person who has to say yes. Without the values of its environment.
+pub fn Plugin.wishes(p: Plugin) -> str {
+    let out: Vec<str> = []
+    if p.kind == .Skill { return "Text that the model reads. It runs nothing by itself." }
+    if !p.command.is_empty() { out.push("Runs: ${head(std.text.join(p.command, " "), 500)}") }
+    if !p.url.is_empty() { out.push("Sends what the model gives it to: ${p.url.split("?")[0]}") }
+    if p.kind == .OpenCode { out.push("Runs with Bun or Node: ${p.entry}") }
+    if !p.env.is_empty() { out.push("Gets from the settings: ${std.text.join([x.0.clone() for x in p.env], ", ")}") }
+    if p.url.is_empty() {
+        if p.may.free { out.push("Runs WITHOUT a fence: it may do whatever you may") }
+        else {
+            out.push("Writes in: ${if p.may.write.is_empty() { "its own folder only" } else { std.text.join(p.may.write, ", ") }}")
+            out.push(if p.may.net { "Uses the network, and can read your files" } else { "No network" })
+            if p.may.apps { out.push("Controls other apps") }
+        }
+    }
+    if p.theirs { out.push("It came with the project, not from you: ${p.from}") }
+    std.text.join(out, "\n")
+}
+
+pub fn Plugin.json(p: Plugin, notes: PluginNotes, state: str, mb: u64) -> str {
+    let tools = ["{\"name\":${q(t.name)},\"about\":${q(one_line(t.about, 200))},\"asks\":${t.asks}}" for t in p.tools]
+    let allowed = p.kind == .Skill || notes.yes.lookup(p.name) == .Some(short_hash(p.wishes()))
+    "{\"name\":${q(p.name)},\"kind\":\"${p.kind.word()}\",\"about\":${q(p.about)},\"version\":${q(p.version)},\"on\":${!p.off},\"fault\":${q(p.fault)},\"state\":\"$state\",\"mb\":$mb,\"used\":${notes.used.lookup(p.name) ?? 0},\"allowed\":$allowed,\"wishes\":${q(p.wishes())},\"from\":${q(p.from)},\"source\":${q(notes.source.lookup(p.name) ?? "")},\"theirs\":${p.theirs},\"known\":${p.known},\"tools\":[${std.text.join(tools, ",")}]}"
+}

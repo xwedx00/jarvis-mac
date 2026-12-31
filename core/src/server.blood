@@ -25,7 +25,11 @@ pub fn Core.accept(mut c: Core, listener: i32) needs { World } {
         let got: Option<i32> = try { .Some(std.os.into_raw(std.sys.Net.accept_nonblocking(l)?)) } catch { std.sys.IoError { .. } => .None }
         let _ = std.os.into_raw(move l)
         let .Some(fd) = got else { return }
-        if c.conns.len() >= MOST_CONNS { close_socket(fd); continue }
+        if c.conns.len() >= MOST_CONNS {
+            // The oldest that only holds a place makes room.
+            let .Some(k) = (c.conns.find_index { x => !x.listens && !x.busy }) else { close_socket(fd); continue }
+            c.hang_up(k)
+        }
         std.sys.Poll.register(mut c.poll, fd, std.sys.Token { raw: mark_of(FROM_SCREEN, fd) }, std.sys.Interest.of(.Readable)) catch { _ => { close_socket(fd); continue } }
         c.conns.push(Conn { fd })
     }
@@ -90,7 +94,7 @@ priv fn Core.handle(mut c: Core, k: u64, r: Request) needs { World } {
     if !r.is_ours(c.port) { c.conns[k].last = true; c.refuse(k, 403, "this address or page isn't allowed"); return }
     let get = r.method == "GET"
     let is_page = r.path == "/" || r.path == "/index.html"
-    let is_call = r.path is "/events" | "/state" | "/say" | "/stop" | "/freeze" | "/thaw" | "/answer" | "/settings" | "/heard" | "/level" | "/mic" | "/voice" | "/open" | "/jobs" || r.path.starts_with("/agents/")
+    let is_call = r.path is "/events" | "/state" | "/say" | "/stop" | "/freeze" | "/thaw" | "/answer" | "/settings" | "/heard" | "/level" | "/mic" | "/voice" | "/plugins" | "/models" | "/open" | "/jobs" || r.path.starts_with("/agents/")
     let given = if !r.token.is_empty() { r.token.clone() } else if is_page || r.path is "/events" | "/open" { r.asked("t") } else { "" }
     let known = same_secret(given, c.token)
     // The files of the screen hold nothing secret, and a page can't send a header for its own scripts.
@@ -112,7 +116,15 @@ priv fn Core.handle(mut c: Core, k: u64, r: Request) needs { World } {
             let open = c.answer(field_number(body, "ask"), d)
             c.done(k, if open { .Ok(()) } else { .Err("that question isn't open any more") })
         },
-        "/settings" => { let done = c.change_settings(body); c.done(k, done) },
+        "/settings" => { match c.change_settings(body) { .Ok(said) => c.respond(k, 200, "application/json", std.bytes.of_str(said)), .Err(e) => c.refuse(k, 400, e) } },
+        "/models" => {
+            if field_text(body, "do") == "load" { let done = c.load_by_hand(field_text(body, "role")); c.done(k, done); return }
+            let before = "${c.set.text("model.big")} ${c.set.text("model.small")}"
+            let said = models_do(c.dir, mut c.set, c.keeper, mut c.fetches, body)
+            if "${c.set.text("model.big")} ${c.set.text("model.small")}" != before { c.keeper.restart("another model was chosen") }
+            match said { .Ok(x) => c.respond(k, 200, "application/json", std.bytes.of_str(x)), .Err(e) => c.refuse(k, 400, e) }
+        },
+        "/plugins" => { let said = c.plugins.post(body); c.respond(k, 200, "application/json", std.bytes.of_str(said)) },
         "/mic" => { c.set_mic(field_flag(body, "open") ?? false); c.done(k, .Ok(())) },
         "/voice" => {
             c.speech_in = field_flag(body, "speechIn") ?? c.speech_in
@@ -147,6 +159,7 @@ priv fn Core.handle_get(mut c: Core, k: u64, r: Request) needs { World } {
         return
     }
     if r.path == "/state" { let text = "{${c.hello()}}"; c.respond(k, 200, "application/json", std.bytes.of_str(text)); return }
+    if r.path == "/plugins" { let text = c.plugins.json(); c.respond(k, 200, "application/json", std.bytes.of_str(text)); return }
     if r.path == "/jobs" { let text = c.jobs_said(); c.respond(k, 200, "application/json", std.bytes.of_str(text)); return }
     if r.path == "/open" {
         match c.look_at(r.asked("ref")) {
@@ -156,7 +169,8 @@ priv fn Core.handle_get(mut c: Core, k: u64, r: Request) needs { World } {
         }
         return
     }
-    if r.path == "/settings" { let text = c.set.json(); c.respond(k, 200, "application/json", std.bytes.of_str(text)); return }
+    if r.path == "/models" { let text = models_page(c.dir, c.set, c.keeper, c.fetches); c.respond(k, 200, "application/json", std.bytes.of_str(text)); return }
+    if r.path == "/settings" { let text = c.set.page(); c.respond(k, 200, "application/json", std.bytes.of_str(text)); return }
     if r.path.starts_with("/agents/") {
         let id = r.path[8..].clone()
         let .Some(i) = c.agent_at(id) else { c.refuse(k, 404, "there is no agent $id"); return }
@@ -169,7 +183,14 @@ priv fn Core.handle_get(mut c: Core, k: u64, r: Request) needs { World } {
     c.refuse(k, 405, "only POST")
 }
 
-priv fn Core.change_settings(mut c: Core, body: str) -> Result<(), str> needs { World } {
+/// Whoever changed them, they count from now on.
+pub fn Core.settings_changed(mut c: Core) needs { World } {
+    c.write_base()
+    if !c.set.flag("voice") && c.speaking { c.hush() }
+    c.tell("settings", "\"settings\":${c.set.json()}")
+}
+
+priv fn Core.change_settings(mut c: Core, body: str) -> Result<str, str> needs { World } {
     let patch = body.clone()
     if field_raw(body, "workspace").is_some() {
         let named = field_text(body, "workspace")
@@ -180,7 +201,13 @@ priv fn Core.change_settings(mut c: Core, body: str) -> Result<(), str> needs { 
         rest.push("\"workspace\":${q(path)}")
         patch = "{${std.text.join(rest, ",")}}"
     }
-    c.set.change(c.dir, patch)
+    let before = c.set.text("workspace")
+    let said = c.set.change_page(c.dir, patch)
+    let load = c.keeper.load()
+    if texts_of(said, "restart").any({ k => load_of_setting(k) == load || (k == "model.big" && load == .Big) || (k == "model.small" && load == .Small) }) { c.keeper.restart("the settings of the model have changed") }
+    if c.set.text("workspace") != before { c.plugins.move_to(c.set.text("workspace")) }
+    c.settings_changed()
+    .Ok(said)
 }
 
 priv fn Core.send_file(mut c: Core, k: u64, path: str) needs { World } {

@@ -32,7 +32,9 @@ class Run:
         self.home, self.ws, self.fake = (os.path.join(self.root, d) for d in ("home", "ws", "fake"))
         for d in (self.home, self.ws, self.fake): os.mkdir(d)
         self.port, self.engine_port = free_port(), free_port()
-        self.env, self.events, self.proc, self.stream = dict(env or {}), [], None, None
+        # The memory of the computer that runs the tests must not decide how they go.
+        with open(os.path.join(self.root, "memory"), "w") as f: json.dump(dict(total_mb=8192, room_mb=4000, until_swap_mb=5000, available_mb=3000, pressure=1, swapping=0, cpu=10, disk_free_mb=50000), f)
+        self.env, self.events, self.proc, self.stream = {"HOME": self.root, "JARVIS_TEST_MEMORY": os.path.join(self.root, "memory"), **(env or {})}, [], None, None
         self.rules(rules)
         command = engine or [sys.executable, os.path.join(HERE, "fake_engine.py"), "--port", str(self.engine_port), "--dir", self.fake]
         with open(os.path.join(self.home, "config.json"), "w") as f:
@@ -161,7 +163,7 @@ class Run:
         shutil.rmtree(self.root, ignore_errors=True)
 
 
-def call(name, **args): return {"name": name, "args": args}
+def call(tool, **args): return {"name": tool, "args": args}
 
 
 # --- one agent ---
@@ -467,11 +469,149 @@ def test_without_a_model():
     r.root = r.home = tempfile.mkdtemp(prefix="jarvis-e2e-"); r.ws = r.root + "/ws"; r.fake = r.root; os.mkdir(r.ws)
     r.port, r.env, r.events = free_port(), {}, []
     r.start(wait=False)
-    r.until(lambda e: e["type"] == "card" and e["kind"] == "need" and "model" in e["title"], 0)
+    r.when(lambda: any(k["kind"] == "need" and "model" in k["title"] for k in r.ask("GET", "/state")[1]["cards"]))
     f = r.events[r.rests(r.say("hello"))]
     assert f["state"] == "failed" and "model" in f["why"], f
     r.stop()
     shutil.rmtree(r.root)
+
+
+def test_the_model_gives_way_to_a_build():
+    root = tempfile.mkdtemp(prefix="jarvis-e2e-")
+    def memory(**kw):
+        with open(root + "/m.new", "w") as f: json.dump(kw, f)
+        os.replace(root + "/m.new", root + "/m")
+    roomy = dict(total_mb=8192, room_mb=2500, until_swap_mb=3500, available_mb=1500, pressure=1, swapping=0, cpu=20)
+    memory(**{**roomy, "room_mb": 8000, "until_swap_mb": 9000, "available_mb": 5000})
+    r = Run([{"when": "go", "calls": [call("shell", command="echo -n $CARGO_BUILD_JOBS > jobs; cargo --version; sleep 6")]}, {"when": "", "text": "Ok.", "once": False}], {"mode": "auto"}, env={"JARVIS_TEST_MEMORY": root + "/m"})
+    def cache():
+        c = http.client.HTTPConnection("127.0.0.1", r.engine_port); c.request("GET", "/v1/memory"); return json.loads(c.getresponse().read())["cache_mib"]
+    time.sleep(1.5)
+    full = cache()
+    assert full > 2000, full
+    memory(**roomy)
+    m = r.say("go")
+    r.when(lambda: os.path.exists(r.ws + "/jobs"), 15)
+    assert open(r.ws + "/jobs").read() not in ("",), "a build hears how many workers it may have"
+    memory(**{**roomy, "room_mb": -300, "until_swap_mb": 200, "available_mb": 200, "pressure": 2})
+    r.when(lambda: cache() < full, 8)
+    small = cache()
+    assert any(e["type"] == "guard" and e["action"] == "cache" and e["why"] for e in r.events[m:]), [e for e in r.events[m:] if e["type"] == "guard"]
+    # What the model gave back and what the build had is free now.
+    memory(**{**roomy, "room_mb": 7500, "until_swap_mb": 8500, "available_mb": 4500})
+    r.when(lambda: cache() > small, 60)
+    assert [e for e in r.events if e["type"] == "memory"][-1]["total"] == 8192
+    r.close()
+    shutil.rmtree(root)
+
+
+def test_another_model_takes_over():
+    root = tempfile.mkdtemp(prefix="jarvis-e2e-")
+    r = Run.__new__(Run)
+    r.root, r.home, r.ws, r.fake = root, root + "/home", root + "/ws", root + "/fake"
+    for d in (r.home, r.ws, r.fake, r.home + "/bin/engine/bin", r.home + "/bin/dory"): os.makedirs(d)
+    r.port, r.engine_port, r.events, r.proc = free_port(), free_port(), [], None
+    with open(root + "/memory", "w") as f: json.dump(dict(total_mb=8192, room_mb=4000, until_swap_mb=5000, available_mb=3000, pressure=1, cpu=10, disk_free_mb=50000), f)
+    r.env = {"HOME": root, "JARVIS_TEST_MEMORY": root + "/memory"}
+    for path in ("engine/bin/smol-server", "dory/llama-server"):
+        with open(f"{r.home}/bin/{path}", "w") as f: f.write(f"#!/bin/sh\nexec {sys.executable} {HERE}/fake_engine.py --dir {r.fake} \"$@\"\n")
+        os.chmod(f"{r.home}/bin/{path}", 0o755)
+    models = []
+    for name, family, engine in (("qwen", "qwen4moe", "smol"), ("dory", "dory2", "llama")):
+        with open(f"{r.home}/{name}.gguf", "w") as f: f.write("x" * 100)
+        models.append({"name": name, "family": family, "file": f"{r.home}/{name}.gguf", "bytes": 100, "engine": engine, "context": 32768})
+    with open(r.home + "/models.json", "w") as f: json.dump({"models": models}, f)
+    with open(r.home + "/config.json", "w") as f: json.dump({"engine": {"port": r.engine_port}}, f)
+    with open(r.home + "/settings.json", "w") as f: json.dump({"mode": "auto", "guard.on": False}, f)
+    r.rules([{"when": "^Paint", "text": "Which colour?"}, {"when": "Hand-over.*Paint the barn.*Which colour.*blue", "text": "Blue it is."}, {"when": "slow", "text": "tick " * 400, "slow": 0.02}, {"when": "Hand-over.*slow.*Go on now", "text": "Here I go on."}, {"when": "", "text": "?", "once": False}])
+    RUNS.append(r)
+    r.start()
+    assert r.events[r.until(lambda e: e["type"] == "hello", 0)]["model"] == "qwen" or r.ask("GET", "/state")[1]["model"] == "qwen"
+    r.rests(r.say("Paint the barn"))
+    r.post("/models", do="load", role="small")
+    r.until(lambda e: e["type"] == "engine" and e["state"] == "ready" and e["model"] == "dory", 0)
+    m = r.say("blue")
+    r.rests(m)
+    assert "Blue it is." in r.text(m), json.loads(r.requests()[-1])["messages"]
+    assert len(json.loads(r.requests()[-1])["messages"]) <= 3
+    m = r.say("slow work")
+    r.until(lambda e: e["type"] == "text", m)
+    r.post("/models", do="load", role="big")
+    r.until(lambda e: e["type"] == "say" and e["text"] == "Here I go on.", m)
+    assert not subprocess.run(["pgrep", "-f", root + "/home/bin/dory"], capture_output=True).stdout
+    r.close()
+
+
+MCP = r'''
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m: continue
+    k = m["method"]
+    if k == "initialize": a = {"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "w", "version": "1"}}
+    elif k == "tools/list": a = {"tools": [{"name": "today", "description": "The weather", "inputSchema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}]}
+    elif k == "tools/call": a = {"content": [{"type": "text", "text": "Sunny in " + m["params"]["arguments"]["city"]}]}
+    else: a = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": a}), flush=True)
+'''
+
+
+def test_a_plugin_is_used_and_shown():
+    r = Run([{"when": "weather", "calls": [call("use", name="weather")]}, {"when": "today", "calls": [call("use", name="weather.today", input={"city": "Lahore"})]}, {"when": "Sunny in Lahore", "text": "It's sunny."}, {"when": "", "text": "Hm.", "once": False}], {"mode": "auto"})
+    r.stop()
+    d = r.home + "/plugins/weather"
+    os.makedirs(d)
+    with open(d + "/server.py", "w") as f: f.write(MCP)
+    with open(d + "/plugin.json", "w") as f: json.dump({"name": "weather", "version": "1", "title": "Weather", "kind": "mcp", "about": "Weather for a city", "command": [sys.executable, d + "/server.py"]}, f)
+    r.start()
+    status, page = r.ask("GET", "/plugins")
+    assert status == 200 and [p["name"] for p in page["plugins"]] == ["weather"], page
+    m = r.say("the weather in Lahore")
+    end = time.time() + 15
+    while time.time() < end and not any(e["type"] == "say" and "sunny" in e["text"] for e in r.events[m:]):
+        for e in list(r.events[m:]):
+            if e["type"] == "ask" and not e.get("done"): e["done"] = True; r.post("/answer", ask=e["ask"], yes=True)
+        time.sleep(0.02)
+    assert any(e["type"] == "say" and "sunny" in e["text"] for e in r.events[m:]), r.results()
+    r.close()
+
+
+def test_settings_count_at_once():
+    r = Run([{"when": "", "text": "One. Two.", "once": False}])
+    r.rests(r.say("a"))
+    assert json.loads(r.requests()[-1])["reasoning_effort"] == "none"
+    r.post("/settings", **{"model.effort": "low", "voice": False})
+    m = r.say("b"); r.rests(m)
+    assert json.loads(r.requests()[-1])["reasoning_effort"] == "low", json.loads(r.requests()[-1]).keys()
+    assert not r.spoken(m) and "Two." in r.text(m)
+    r.close()
+
+
+def test_pages_of_settings_and_models():
+    r = Run()
+    status, p = r.ask("GET", "/settings")
+    assert status == 200 and p["settings"] and p["values"], p
+    status, a = r.ask("POST", "/settings", {"max_agents": 3, "guard.target_mb": 9999})
+    assert status == 200 and "guard.target_mb" in a["refused"], a
+    assert r.ask("GET", "/settings")[1]["values"]["max_agents"] == 3
+    status, m = r.ask("GET", "/models")
+    assert status == 200 and "models" in m and "known" in m, m
+    assert r.ask("POST", "/models", {"do": "nonsense"})[0] == 400
+    with open(r.home + "/settings.json") as f: s = json.load(f)
+    s["voice"] = False
+    with open(r.home + "/settings.json", "w") as f: json.dump(s, f)
+    r.until(lambda e: e["type"] == "settings" and e["settings"]["voice"] is False, 0)
+    r.close()
+
+
+def test_idle_connections_do_not_lock_the_screen_out():
+    r = Run()
+    idle = [socket.create_connection(("127.0.0.1", r.port)) for _ in range(90)]
+    assert r.ask("GET", "/state")[0] == 200
+    r.post("/heard", text="x", final=True)
+    r.until(lambda e: e["type"] == "heard", 0)
+    for s in idle: s.close()
+    r.close()
 
 
 def test_an_event_stream_stays_open():
@@ -619,12 +759,12 @@ def test_settings():
     r = Run([{"when": "", "text": "Ok.", "once": False}])
     other = r.root + "/other"; os.mkdir(other)
     r.post("/settings", mode="auto", workspace=other)
-    assert r.ask("GET", "/settings")[1]["mode"] == "auto"
-    assert r.ask("POST", "/settings", {"workspace": "/"})[0] == 400 and r.ask("POST", "/settings", {"nope": 1})[0] == 400
+    assert r.ask("GET", "/settings")[1]["values"]["mode"] == "auto"
+    assert r.ask("POST", "/settings", {"workspace": "/"})[0] == 400 and r.ask("POST", "/settings", {"nope": 1})[1]["refused"]
     r.rests(r.say("hi"))
     assert other in json.loads(r.requests()[-1])["messages"][0]["content"]
     r.stop(); r.start()
-    assert r.ask("GET", "/settings")[1]["mode"] == "auto"
+    assert r.ask("GET", "/settings")[1]["values"]["mode"] == "auto"
     r.close()
 
 

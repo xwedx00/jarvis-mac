@@ -2,11 +2,11 @@ namespace jarvis
 
 // Puts the pieces of an answer of the engine together.
 
-pub struct CallPart { pub index: u64, pub name: str = "", pub args: str = "" }
+pub struct AnswerPart { pub index: u64, pub name: str = "", pub args: str = "" }
 
 pub struct Answer {
     pub text: str = ""
-    pub parts: Vec<CallPart> = []
+    pub parts: Vec<AnswerPart> = []
     /// Why it ended, as the engine says, or "" while it goes on.
     pub finish: str = ""
     pub complete: bool = false
@@ -63,7 +63,7 @@ priv fn Answer.read_chunk(mut a: Answer, c: std.json.Cursor) -> Piece fails { st
 priv fn Answer.take_call(mut a: Answer, call: std.json.Cursor, at: u64) fails { std.json.Bad } {
     let index = call.u64_or("index", at)?
     let i = (a.parts.find_index { p => p.index == index }) ?? a.parts.len()
-    if i == a.parts.len() { a.parts.push(CallPart { index }) }
+    if i == a.parts.len() { a.parts.push(AnswerPart { index }) }
     let .Some(f) = call.opt_field("function")? else { return }
     // Some servers send the name again with every piece.
     if f.opt_str("name")? is .Some(n) && a.parts[i].name.is_empty() { a.parts[i].name = n.clone() }

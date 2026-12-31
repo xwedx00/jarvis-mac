@@ -3,8 +3,9 @@ namespace engine
 // The read and write tools, and what they share with edit: opening a file that was judged, and
 // replacing one in a single step.
 
-const MAX_READ_LINES: u64 = 2_000
-const MAX_READ_BYTES: u64 = 51_200
+// Ours: 2,000 lines and 50 KB in ocb. A model on this Mac reads about 150 tokens a second.
+const MAX_READ_LINES: u64 = 400
+const MAX_READ_BYTES: u64 = 16_384
 const READ_CHUNK: u64 = 65_536
 /// How much of a line too large for a page is shown.
 const EXCERPT_BYTES: u64 = 2_000

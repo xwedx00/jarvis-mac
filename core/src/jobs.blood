@@ -16,7 +16,7 @@ pub struct Check {
     pub late: bool = false
 }
 
-const CHECK_MS: u64 = 300_000
+const CHECK_S: u64 = 300
 
 /// Writes what the journal has decided, and tells the screen about each job that changed.
 pub fn Core.write_journal(mut c: Core) needs { World } {
@@ -188,7 +188,7 @@ pub fn Core.tend_checks(mut c: Core) needs { World } {
         let pid = c.checks[k].pid
         let exit = reap(pid)
         if exit is .None {
-            if now_ms().saturating_sub(c.checks[k].began) > CHECK_MS { c.checks[k].late = true; let _ = signal_group(pid, KILL) }
+            if now_ms().saturating_sub(c.checks[k].began) > c.number_or("jobs.check_s", CHECK_S) * 1000 { c.checks[k].late = true; let _ = signal_group(pid, KILL) }
             continue
         }
         if c.checks[k].fd >= 0 { c.on_check(c.checks[k].fd) }
@@ -198,7 +198,7 @@ pub fn Core.tend_checks(mut c: Core) needs { World } {
         let said = tail(plain_output(std.text.from_utf8_lossy(c.checks[k].out)).trim(), 800)
         let how = match exit { .Some(.Code { code }) => "exit $code", .Some(.Signal { number }) => "ended by signal $number", _ => "ended" }
         let passed = exit is .Some(.Code { code: 0 })
-        let fault = if c.checks[k].late { "the check took more than ${CHECK_MS / 1000} s" } else if passed { "" } else { "the check failed" }
+        let fault = if c.checks[k].late { "the check took more than ${c.number_or("jobs.check_s", CHECK_S)} s" } else if passed { "" } else { "the check failed" }
         c.end_check(id, passed, fault, "$how${if said.is_empty() { "" } else { "\n$said" }}")
     }
 }
@@ -223,10 +223,23 @@ pub fn Core.end_check(mut c: Core, id: str, passed: bool, fault: str, evidence: 
 /// Starts jobs while there is room for helpers, and brings `main` its letters.
 pub fn Core.tend_jobs(mut c: Core) needs { World } {
     if c.quitting { return }
+    c.forget_helpers()
     let working = c.journal.jobs.count({ x => x.state is .Running | .Asking | .Checking })
     let main_writes = if c.agent_at("main") is .Some(m) && c.agents[m].runs.any({ r => r.name is "write" | "edit" }) { c.agents[m].workspace.clone() } else { "" }
     if working < c.set.number("max_agents") && c.may_help(working) && c.journal.next(main_writes) is .Some(id) { c.start_job(id) }
     c.deliver()
+}
+
+/// How many helpers that are done can still be continued.
+const KEPT_HELPERS: u64 = 12
+
+priv fn Core.forget_helpers(mut c: Core) needs { World } {
+    if c.agents.count({ a => a.over && !a.busy }) <= KEPT_HELPERS { return }
+    let i = c.agents.find_index({ a => a.over && !a.busy }) ?? return
+    let a = c.agents.remove(i) ?? return
+    c.helm.drop_session(a.sid)
+    std.sys.Fs.rename("${c.dir}/agents/${a.id}.json", "${c.dir}/agents/old/${wall_ms()}-${a.id}.json") ?? ()
+    c.tell("gone", "\"id\":${q(a.id)}")
 }
 
 /// Whether the memory has room for one more helper.

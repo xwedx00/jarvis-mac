@@ -74,7 +74,8 @@ test "two engines, one at a time" {
         k.hold(mut poll, true)
         assert turn_until(mut k, mut poll, s, 1000, mut news, { k => k.still })
         let took = now_ms() - began
-        assert took < 100 && state_of_process(k.process()) != "T"
+        // The stand-in needs 200 ms for a token; the rest is ours.
+        assert took < 600 && state_of_process(k.process()) != "T"
         k.hold(mut poll, false)
         assert turn_until(mut k, mut poll, s, 1000, mut news, { k => !k.still })
 

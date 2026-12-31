@@ -1,0 +1,18 @@
+{
+  "name": "mac",
+  "version": "0.1.0",
+  "about": "Volume, apps, reminders, clipboard, notifications",
+  "kind": "program",
+  "command": ["/usr/bin/osascript", "-l", "JavaScript", "main.js"],
+  "once": true,
+  "seconds": 30,
+  "tools": [
+    {"name": "volume", "about": "Says how loud it is, or sets it", "input": {"level?": "number: 0 to 100", "mute?": "yes/no"}},
+    {"name": "app", "about": "Opens, quits or lists apps", "input": {"do": "open|quit|list", "name?": "text: as in the Applications folder"}},
+    {"name": "remind", "about": "Makes a reminder in Reminders", "input": {"text": "text", "when?": "text: 2027-01-31 15:00", "list?": "text"}},
+    {"name": "reminders", "about": "The open reminders", "input": {"list?": "text"}},
+    {"name": "clipboard", "about": "Reads the clipboard, or puts a text there", "input": {"text?": "text"}},
+    {"name": "notify", "about": "Shows a notification", "input": {"text": "text", "title?": "text"}}
+  ],
+  "may": {"apps": true}
+}

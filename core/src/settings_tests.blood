@@ -40,6 +40,13 @@ test "the file keeps what it doesn't understand, and changes of others" {
         let text = std.sys.Fs.read_text(settings_file(dir))?
         assert text.contains("\"later\": {\"a\":[1,2]}") && text.contains("\"guard.new_one\": 1") && !text.contains("999")
         assert s.change(dir, "{\"voice\":null,\"small.loops\":null}").is_ok() && s.flag("voice") && s.number("small.loops") == 2
+        // The screen's page.
+        let answer = s.change_page(dir, "{\"voice\":false,\"small.loops\":3,\"nope\":1,\"max_agents\":0,\"small\":{\"top_p\":0.95}}")
+        assert field_flag(answer, "ok") == .Some(false) && field_raw(answer, "restart") == .Some("[\"small.loops\"]") && !s.flag("voice") && s.number("small.loops") == 3
+        assert answer.contains("\"nope\":\"there is no such setting\"") && answer.contains("\"max_agents\":\"max_agents has to be from 1 to 32\"")
+        assert s.change_page(dir, "{\"voice\":null,\"small.loops\":null}") == "{\"ok\":true,\"restart\":[\"small.loops\"],\"refused\":{}}" && s.flag("voice")
+        let page = s.page()
+        assert is_object(page) && field_raw(page, "values") == .Some(s.json()) && read_schema(page)?.len() == s.rules.len()
         assert s.change(dir, "{\"nope\":null}").is_err() && s.change(dir, "{\"voice\":1}").is_err()
         std.sys.write_text(settings_file(dir), "{broken")?
         assert s.refresh(dir, mut wrong) && s.number("max_agents") == 3 && s.change(dir, "{\"voice\":false}").is_err()

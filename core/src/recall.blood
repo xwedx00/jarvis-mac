@@ -410,7 +410,7 @@ pub fn Memory.find(mut m: Memory, text: str, at: Moment, asked: bool) -> (Inquir
     let rough: Vec<(f64, u64)> = []
     for k in 0..hits.len() {
         let h = hits[k]
-        if h.at.who == .Read && !asked { continue }
+        if h.who == .Read && !asked { continue }
         let score: f64 = 0.0
         let matched: u64 = 0
         for g in 0..weights.len() {
@@ -427,23 +427,21 @@ pub fn Memory.find(mut m: Memory, text: str, at: Moment, asked: bool) -> (Inquir
             let content = weights.len() > 0 && total > 1.5
             // A named day is worth more than a word that fits elsewhere; a whole month says less.
             let near = s.to - s.from <= 3
-            if s.has(h.at.day) { v = if !content { 0.5 + 0.03 * h.class.to_f64() } else if near { 0.5 + 0.6 * v } else { 0.2 + 0.9 * v } } else { v = v * (if near { 0.35 } else { 0.55 }) }
+            if s.has(h.day.to_i64()) { v = if !content { 0.5 + 0.03 * h.class.to_u64().to_f64() } else if near { 0.5 + 0.6 * v } else { 0.2 + 0.9 * v } } else { v = v * (if near { 0.35 } else { 0.55 }) }
         }
-        v = v * (1.0 - 0.03 * h.class.to_f64()) * freshness(at.day - h.at.day)
+        v = v * (1.0 - 0.03 * h.class.to_u64().to_f64()) * freshness(at.day - h.day.to_i64())
         // One word in common is no reason to interrupt somebody who asks nothing.
         if !asked && !q.is_question && matched < 2 { v = 0.0 }
-        if v > 0.12 { rough.push((v, k)) }
+        if v > 0.12 && (rough.len() < CANDIDATES || v > rough[rough.len() - 1].0) { rough.insert_top_k((v, k), CANDIDATES, { a, b => a.0 > b.0 }) }
     }
-    rough.sort_by { a, b => falling(a.0, b.0) }
-    rough.truncate(CANDIDATES)
     for r in rough {
         let h = hits[r.1]
-        let said = m.days.text_of(h.at)
-        let v = r.0 * m.worth(q, said, h.at.who, mut small, mut terms)
-        let when = Moment { day: h.at.day, minute: h.at.minute }.text()
+        let said = m.days.text_of(h)
+        let v = r.0 * m.worth(q, said, h.who, mut small, mut terms)
+        let when = Moment { day: h.day.to_i64(), minute: h.minute.to_u64() }.text()
         // The answer to a question of Jarvis has none of its words.
-        if h.at.who == .You && h.own == 0 && h.beside != 0 && m.with_question(h, said) != said { v = v * 1.7 }
-        if h.at.who == .You && ended.contains(when) && !q.past { v = v * 0.5 }
+        if h.who == .You && h.own == 0 && h.beside != 0 && m.with_question(h, said) != said { v = v * 1.7 }
+        if h.who == .You && ended.contains(when) && !q.past { v = v * 0.5 }
         out.push(Find { score: v, text: said, hit: .Some(h) })
     }
     out.sort_by { a, b => falling(a.score, b.score) }
@@ -500,17 +498,17 @@ priv fn Memory.choose(m: Memory, found: Vec<Find>, at: Moment, least: f64, most:
     let left = tokens
     let shown: Vec<str> = []
     let told: Vec<u32> = []
-    let rows: Vec<(u64, u64)> = []
+    let rows: Vec<(u32, u32)> = []
     for f in found {
         if out.len() == most || f.score < least || f.score < found[0].score * 0.45 { break }
         let line = ""
         if f.hit is .Some(h) {
             // The same talk again: what Jarvis repeated, or the source of a fact that is shown already.
-            if rows.any({ r => r.0 == h.month && ((h.at.who != .You && r.1 + 1 == h.row) || (h.at.who == .You && h.row + 1 == r.1)) }) { continue }
-            let when = Moment { day: h.at.day, minute: h.at.minute }.text()
+            if rows.any({ r => r.0 == h.month && ((h.who != .You && r.1 + 1 == h.row) || (h.who == .You && h.row + 1 == r.1)) }) { continue }
+            let when = Moment { day: h.day.to_i64(), minute: h.minute.to_u64() }.text()
             if shown.contains(when) { continue }
-            let who = match h.at.who { .You => "user", .Jarvis => "Jarvis", .Did => "done", .Read => "Jarvis, from outside" }
-            line = "- ${short_day(h.at.day, at.day)}, $who: ${m.with_question(h, f.text)}"
+            let who = match h.who { .You => "user", .Jarvis => "Jarvis", .Did => "done", .Read => "Jarvis, from outside" }
+            line = "- ${short_day(h.day.to_i64(), at.day)}, $who: ${m.with_question(h, f.text)}"
             rows.push((h.month, h.row))
         } else if f.fact is .Some(i) {
             line = "- ${f.text}"
@@ -536,9 +534,9 @@ priv fn Memory.choose(m: Memory, found: Vec<Find>, at: Moment, least: f64, most:
 
 /// A short answer is only understood with the question before it.
 priv fn Memory.with_question(m: Memory, h: Hit, text: str) -> str needs { std.sys.Fs } {
-    if h.at.who != .You || text.split(" ").len() > 8 { return text.clone() }
-    let all = m.days.entries(h.at.day)
-    let .Some(k) = (all.find_index { e => e.at.minute == h.at.minute && e.who == .You && one_line(e.text, 4096) == text }) else { return text.clone() }
+    if h.who != .You || text.split(" ").len() > 8 { return text.clone() }
+    let all = m.days.entries(h.day.to_i64())
+    let .Some(k) = (all.find_index { e => e.at.minute == h.minute.to_u64() && e.who == .You && one_line(e.text, 4096) == text }) else { return text.clone() }
     if k == 0 || all[k - 1].who != .Jarvis || !all[k - 1].text.trim().ends_with("?") { return text.clone() }
     "($HINT_ASKED ${tail_words(all[k - 1].text, 10)}) $text"
 }
@@ -565,7 +563,8 @@ priv fn shorten(line: str, tokens: u64) -> str {
 
 // --- The tool ---
 
-/// What `recall` answers to the model.
+/// What `recall` answers to the model. It searches with the words the model chose. That is the way out when the user asks in
+/// quite different words than those that were said: one such call found 12 of 20 of these where the hint found 1.
 pub struct Recalled {
     pub text: str
     pub ok: bool = true
@@ -589,7 +588,7 @@ pub fn Memory.recall_at(mut m: Memory, args: str, at: Moment) -> Recalled needs 
     let words = field_text(args, "words").trim()
     if words.is_empty() { return Recalled { text: "Give `words` to search, `learn` to keep a fact, or `forget`.", ok: false } }
     let lines = m.search_lines(words, at)
-    if lines.is_empty() { return Recalled { text: "Nothing about that in the memory. Say so instead of guessing." } }
+    if lines.is_empty() { return Recalled { text: "Nothing found by these words. Try once with the words the user would have said it in, then say that you don't know." } }
     Recalled { text: std.text.join(lines, "\n") }
 }
 
@@ -673,7 +672,7 @@ pub fn Memory.find_to_forget(mut m: Memory, words: str, at: Moment) -> Vec<Spot>
         for h in m.days.search(mut sought, at, .None) {
             let all = true
             for g in 0..n { if nibble(h.own, g) < 2 { all = false } }
-            if all && !days.contains(h.at.day) { days.push(h.at.day) }
+            if all && !days.contains(h.day.to_i64()) { days.push(h.day.to_i64()) }
         }
     }
     days.sort()
@@ -784,7 +783,6 @@ pub fn Memory.learned(mut m: Memory, job: LearnJob, answer: str) -> Learned need
     let lines = [l.clone() for l in job.lines]
     for l in mut lines { if !m.days.entries(l.at.day).any({ e => e.who == .You && e.text == l.text }) { l.text = "" } }
     let out = m.facts.learned(LearnJob { lines, ..job.clone() }, answer, m.days.words) catch { std.sys.IoError { kind, .. } => return Learned { refused: ["the facts can't be written: ${kind.message()}"] } }
-    m.days.add_cues(out.cues) catch { std.sys.IoError { kind, .. } => out.refused.push("the cues can't be written: ${kind.message()}") }
     m.learned_upto(job.upto)
     out
 }
@@ -813,7 +811,7 @@ pub fn memory_command(args: Vec<str>, dir: str, wall: u64) -> u8 needs { std.sys
     match command {
         "search" => {
             let (_, found) = m.find(words, at, true)
-            for f in found { if f.score >= m.limits.tool { out.push("${std.text.fmt_f64_fixed(f.score, 2)}  ${if f.hit is .Some(h) { "${Moment { day: h.at.day, minute: h.at.minute }.text()} ${h.at.who.name()}: ${f.text}" } else { f.text }}\n") } }
+            for f in found { if f.score >= m.limits.tool { out.push("${std.text.fmt_f64_fixed(f.score, 2)}  ${if f.hit is .Some(h) { "${Moment { day: h.day.to_i64(), minute: h.minute.to_u64() }.text()} ${h.who.name()}: ${f.text}" } else { f.text }}\n") } }
             if out.is_empty() { out = "Nothing found.\n"; status = 1 }
         },
         "list" => {

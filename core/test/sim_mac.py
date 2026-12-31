@@ -46,18 +46,26 @@ def engine(name, args):
     born, state = time.time(), {"cache_mib": 0, "pause_ms": 0, "hold": False}
     if ours: state["cache_mib"] = int(value("--cache-now-mib" if "--cache-now-mib" in args else "--cache-mib")); time.sleep(0.3)
 
+    def memory():
+        """As the real one it obeys only at the next token, which comes after 0.2 s here."""
+        done = time.time() - state.get("since", 0) > 0.2
+        if done and "want" in state: state["cache_mib"] = state.pop("want")
+        return {"cache_mib": state["cache_mib"], "pause_ms": state["pause_ms"], "hold": state["hold"], "still": state["hold"] and done, "pending": "want" in state, "filling": False, "footprint_mib": 1750 + state["cache_mib"]}
+
     class H(Quiet):
         def do_GET(self):
             if self.path == "/health" and not ours: return self.answer(*((200, {"status": "ok"}) if time.time() - born > 0.4 else (503, {"error": {"message": "Loading model"}})))
             if self.path == "/v1/models": return self.answer(200, {"data": [{"id": value("--alias")}]})
+            if self.path == "/v1/memory" and ours: return self.answer(200, memory())
             self.answer(404, {})
 
         def do_POST(self):
             d = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if self.path != "/v1/memory" or not ours: return self.answer(404, {})
-            state.update(d)
             note("order " + json.dumps(d, sort_keys=True))
-            self.answer(200, {**state, "still": state["hold"], "footprint_mib": 1750 + state["cache_mib"]})
+            state["pause_ms"], state["hold"], state["since"] = d["pause_ms"], d["hold"], time.time()
+            if "cache_mib" in d: state["want"] = d["cache_mib"]
+            self.answer(200, memory())
 
     def leave(*_):
         note(f"stored {name}")

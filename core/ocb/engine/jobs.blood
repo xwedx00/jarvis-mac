@@ -145,6 +145,22 @@ pub fn Hub.run_command(h: Hub, id: str) needs { Io, Parts } {
     let cmd = shell_command(c.program, c.command, if lock.is_some() { lock_path(data, c.path) } else { "" })
     cmd.cwd = c.cwd.clone()
     cmd.env = .Some(command_env(h.setup.env, if c.call.is_empty() { [] } else { model_env(h.setup.env, c.sid) }))
+    // Ours: a command waits for room in the memory.
+    let word = h.may_begin(c) ?? StartWord { why_not: "stopped before it began" }
+    if !word.why_not.is_empty() {
+        let _ = h.change_command(id) { mut x => x.fault = word.why_not.clone(); x.ended = 1 }
+        remove_quiet(c.path)
+        h.command_news(id)
+        return
+    }
+    if !word.front.is_empty() {
+        let args = word.front.slice(1, word.front.len())
+        args.push(cmd.program.clone())
+        args.append_cloned(cmd.args)
+        cmd.program = word.front[0].clone()
+        cmd.args = args
+    }
+    if cmd.env is .Some(pairs) { let all = [p.clone() for p in pairs if !word.env.any({ e => p.starts_with("${e.0}=") })]; for e in word.env { all.push("${e.0}=${e.1}") }; cmd.env = .Some(all) }
     let into: std.sys.Stream = .File { path: c.path.clone(), append: true }
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: into.clone(), stderr: into, own_group: true, reset_sigpipe: true, detached: false }
     let child = std.sys.spawn_io(cmd, options) catch { std.sys.IoError { kind, .. } => {
@@ -251,7 +267,8 @@ fn Hub.run_shell(h: Hub, r: Run, m: Saved, c: Asked, args: std.json.Value, given
         let command = need_text(args, SHELL, "command")?
         let asked = std.num.max(arg_int(args, "timeout") ?? 0, 0).to_u64()
         let at_once = arg_flag(args, "background")
-        let wait_ms = std.num.min(if asked == 0 { DEFAULT_TIMEOUT_MS } else { asked }, MAX_TIMEOUT_MS)
+        let (usual, most) = h.shell_limits()
+        let wait_ms = std.num.min(if asked == 0 { usual } else { asked }, most)
         let cwd = start_folder(args, r.place, .Some(given.clone()))?
         if h.slots[r.slot].stopped() { return Ended.stopped("Command interrupted by the user before it started.") }
         let program = choose_shell(h.small_for(r.place.root).shell, h.setup.env, false)

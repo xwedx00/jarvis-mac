@@ -89,7 +89,8 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
 
     def do_GET(self):
-        if self.path == "/v1/models": return self.answer(200, {"object": "list", "data": [{"id": "qwen4-fake", "object": "model"}]})
+        if self.path == "/v1/models": return self.answer(200, {"object": "list", "data": [{"id": state["name"], "object": "model"}]})
+        if self.path == "/health": return self.answer(200, {"status": "ok"})
         if self.path == "/v1/memory": return self.answer(200, self.memory())
         self.answer(404, {"error": {"message": "not found"}})
 
@@ -178,8 +179,11 @@ if __name__ == "__main__":
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--dir")
     p.add_argument("--cache-mib", type=int, default=FULL)
-    a = p.parse_args()
-    folder, state["cache"] = a.dir, a.cache_mib
+    p.add_argument("--alias", default="qwen4-fake")
+    p.add_argument("--cache-now-mib", type=int)
+    a, _ = p.parse_known_args()
+    folder, state["cache"] = a.dir, a.cache_now_mib or a.cache_mib
+    state["name"] = a.alias
     signal.signal(signal.SIGTERM, leave)
     signal.signal(signal.SIGINT, leave)
     ThreadingHTTPServer.allow_reuse_address = True

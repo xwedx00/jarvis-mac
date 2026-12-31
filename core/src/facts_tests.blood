@@ -103,8 +103,10 @@ test "core.md holds the user's lines first and never more than 150 tokens" {
         for k in 0..60 { let _ = fs.keep(a_fact("user", "allergic to", "substance$k and more words", "2026-01-05 10:00", ""), false, w)? }
         let _ = fs.keep(a_fact("user", "lives in", "Lisbon", "2026-01-05 10:00", ""), false, w)?
         let _ = fs.keep(a_fact("user", "child", "Ada", "2026-01-05 10:00", ""), false, w)?
+        let _ = fs.keep(a_fact("Ursel", "relation", "Ada's grandmother", "2026-01-05 10:00", ""), false, w)?
+        let _ = fs.keep(a_fact("Ursel", "phone number", "555 1234", "2026-01-05 10:00", ""), false, w)?
         let text = fs.core("Call me Kim.", 20_600)
-        assert text == "Call me Kim.\nlives in: Lisbon\nchild: Ada\n"
+        assert text == "Call me Kim.\nlives in: Lisbon\nchild: Ada\nUrsel, relation: Ada's grandmother\n"
         assert tokens_of(text) <= CORE_TOKENS
         assert own_lines(core_file("Call me Kim.", text)) == "Call me Kim."
         assert own_lines(core_file("", "")) == "# What Jarvis always knows, at most 150 tokens"

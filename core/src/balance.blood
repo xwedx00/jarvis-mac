@@ -1,0 +1,194 @@
+namespace jarvis
+
+// The memory guard at work. `guard.blood` decides; this file shows it what goes on, does what it says, and tells the screen.
+
+/// A command that waits for room.
+pub struct Queue { pub it: engine.Starter, pub needs_mb: u64 }
+
+pub struct Balance {
+    pub sensor: Sensor = Sensor {}
+    pub guard: Guard = Guard {}
+    pub peaks: Peaks = Peaks {}
+    pub now: Readings = Readings {}
+    pub queue: Vec<Queue> = []
+    next: u64 = 0
+    /// Tokens a second of the last turn, and when that was.
+    speed: f64 = 0.0
+    speed_at: u64 = 0
+    told: str = ""
+    level: str = ""
+}
+
+const TICK_MS: u64 = 1000
+const QUICK_MS: u64 = 250
+
+pub fn Core.note_speed(mut c: Core, tokens: u64, ms: u64) needs { World } {
+    if tokens < 4 || ms == 0 { return }
+    c.balance.speed = tokens.to_f64() * 1000.0 / ms.to_f64()
+    c.balance.speed_at = now_ms()
+}
+
+/// How soon the guard wants to look again.
+pub fn Core.guard_rest(c: Core) -> u64 { if c.shells.is_empty() && c.balance.queue.is_empty() { TICK_MS } else { QUICK_MS } }
+
+fn Core.work(c: Core, now: u64) -> Work {
+    let tools: Vec<Tool> = []
+    for x in c.shells {
+        let a = c.agent_at(x.agent)
+        let kind = if x.server { ToolKind.Server } else { kind_of(x.text) }
+        tools.push(Tool {
+            pid: x.pid, name: one_line(x.text, 60), agent: x.agent.clone(), priority: if a is .Some(i) && !c.agents[i].is_main() { 60 - std.num.min(c.agents[i].priority, 50) } else { 100 },
+            kind, idle_ms: if x.server { now.saturating_sub(x.used) } else { 0 }, peak_mb: x.expected,
+        })
+    }
+    let (line, holder) = c.helm.line()
+    let next = if c.balance.queue.is_empty() { 0 } else { c.balance.queue[0].needs_mb }
+    Work {
+        tools, helpers: [Helper { id: a.id.clone(), priority: 60 - std.num.min(a.priority, 50) } for a in c.agents if a.busy && !a.held && !a.is_main() && !a.bare],
+        model: c.keeper.load(), engine: c.keeper.process(), changing: c.keeper.is_changing(), cache: c.keeper.cache, filling: c.keeper.filling,
+        wanted: !line.is_empty() || !holder.is_empty(), user_waits: c.agents.any({ a => a.words && a.busy }),
+        speed: if now.saturating_sub(c.balance.speed_at) < 10_000 { c.balance.speed } else { 0.0 }, next_mb: next,
+    }
+}
+
+fn Core.limits(c: Core, w: Work) -> Limits needs { World } {
+    let l = limits_for(load_models(c.dir), c.set, w.tools.any({ t => t.kind == .Build }))
+    // An engine that the user names in the settings is taken for the large one.
+    l.has_big = (l.has_big || !c.keeper.command.is_empty() || c.keeper.outside) && c.keeper.can(.Big)
+    l.has_small = l.has_small && c.keeper.can(.Small) && !c.keeper.outside && c.keeper.command.is_empty()
+    l
+}
+
+/// Readings that a test makes up lie over the real ones.
+fn made_up(r: Readings) -> Readings needs { World } {
+    let path = std.sys.Env.var("JARVIS_TEST_MEMORY") ?? return r.clone()
+    let raw = read_or_empty(path)
+    let out = r.clone()
+    for f in object_fields(raw) {
+        let n = std.num.parse_i64(f.1) ?? 0
+        match f.0 {
+            "room_mb" => { out.room_mb = n }, "until_swap_mb" => { out.until_swap_mb = n }, "available_mb" => { out.available_mb = n.to_u64() }, "total_mb" => { out.total_mb = n.to_u64() },
+            "swapping" => { out.swapping = n.to_u64() }, "cpu" => { out.cpu = n.to_u64() }, "disk_free_mb" => { out.disk_free_mb = n.to_u64() },
+            "pressure" => { out.pressure = if n >= 4 { .Critical } else if n >= 2 { .Warning } else { .Normal } },
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn Core.tend_guard(mut c: Core) needs { World } {
+    let now = now_ms()
+    for x in c.helm.take_starters() { c.queue_up(x) }
+    if now < c.balance.next || c.quitting { return }
+    c.balance.next = now + c.guard_rest()
+    let pids: Vec<i32> = [c.keeper.process()]
+    for x in c.shells { pids.push(x.pid) }
+    let r = made_up(c.balance.sensor.read(pids, c.dir))
+    for k in 0..c.shells.len() { if r.groups.find_index({ g => g.pid == c.shells[k].pid }) is .Some(i) { c.shells[k].peak = std.num.max(c.shells[k].peak, r.groups[i].mb) } }
+    let w = c.work(now)
+    let l = c.limits(w)
+    c.balance.now = r.clone()
+    let plan = decide(mut c.balance.guard, r, w, l)
+    if !c.mic.still { for a in plan.acts { c.act(a, plan.why, w) } }
+    c.start_waiting(w, l, now)
+    c.tell_memory(w, l)
+}
+
+priv fn Core.act(mut c: Core, a: Act, why: str, w: Work) needs { World } {
+    let building = w.tools.any({ t => t.kind == .Build })
+    let what = match a {
+        .Cache(mib) => { c.keeper.set_cache(mib); "cache" },
+        .Rest(ms) => { c.keeper.set_rest(ms); "rest" },
+        .Use(load) => { c.change_model(load, building, why); match load { .None => "sleep", .Big => "large model", .Small => "small model" } },
+        .Pause(pid) => { let _ = signal_group(pid, STOP); "pause" },
+        .Resume(pid) => { if !c.shells.any({ x => x.pid == pid && x.paused }) { let _ = signal_group(pid, CONT) }; "resume" },
+        .Freeze(id) => { if c.agent_at(id) is .Some(i) { c.hold_agent(i, why) }; "freeze" },
+        .Thaw(id) => { let _ = c.thaw(id); "thaw" },
+        .Stuck(pid) => { c.ask_stuck(pid, why); "stuck" },
+    }
+    c.tell("guard", "\"level\":${q(c.balance.guard.level(w, c.limits(w)))},\"action\":${q(what)},\"why\":${q(why)}")
+}
+
+/// Loads another model, or none.
+priv fn Core.change_model(mut c: Core, load: Load, building: bool, why: str) needs { World } {
+    c.rested = load == .None
+    c.keeper.use_model(load, loops_for(c.set, c.balance.now, false), building, why)
+}
+
+priv fn Core.ask_stuck(mut c: Core, pid: i32, why: str) needs { World } {
+    let k = c.shells.find_index({ x => x.pid == pid }) ?? return
+    let who = c.shells[k].agent.clone()
+    c.open_ask(Ask { n: 0, agent: if who.is_empty() { "main" } else { who }, call: "stuck:$pid", kind: .Allow, title: "This needs more memory than there is", detail: "${c.shells[k].text}\n\n$why", options: [Choice { key: "yes", text: "Let it go on" }, Choice { key: "no", text: "End it" }] })
+}
+
+pub fn Core.answer_stuck(mut c: Core, pid: i32, go_on: bool) needs { World } {
+    if go_on { c.balance.guard.release(pid) } else { let _ = signal_group(pid, TERM) }
+    let _ = signal_group(pid, CONT)
+}
+
+// --- Room before a start ---
+
+priv fn Core.queue_up(mut c: Core, x: engine.Starter) needs { World } {
+    // A new command may be for a server that sleeps.
+    c.use_servers()
+    c.balance.queue.push(Queue { it: x.clone(), needs_mb: 0 })
+    let w = c.work(now_ms())
+    c.start_waiting(w, c.limits(w), now_ms())
+}
+
+/// Servers are in use again: whoever was paused wakes up.
+pub fn Core.use_servers(mut c: Core) needs { World } {
+    for k in 0..c.shells.len() {
+        if !c.shells[k].server { continue }
+        c.shells[k].used = now_ms()
+        if c.balance.guard.wake(c.shells[k].pid) { let _ = signal_group(c.shells[k].pid, CONT) }
+    }
+}
+
+/// Lets waiting commands start, one after the other, when there is room for them.
+priv fn Core.start_waiting(mut c: Core, w: Work, l: Limits, now: u64) needs { World } {
+    while !c.balance.queue.is_empty() && !c.mic.still {
+        let x = c.balance.queue[0].it.clone()
+        let jobs = c.balance.guard.jobs(c.balance.now, w, l)
+        let needs = c.balance.peaks.of(x.cwd, x.command, jobs)
+        c.balance.queue[0].needs_mb = needs
+        let word = engine.StartWord {}
+        // Before the first look at the memory nothing is known, and then nothing waits.
+        if l.on && c.balance.now.at > 0 {
+            match c.balance.guard.may_start(c.balance.now, w, l, needs, wall_ms().saturating_sub(x.since)) {
+                .Ok(go) => { if !go { return } },
+                .Err(why) => { word.why_not = why.clone() },
+            }
+            if kind_of(x.command) == .Build {
+                if c.set.flag("guard.build_priority") { word.front = build_words() }
+                word.env = [("CARGO_BUILD_JOBS", "$jobs"), ("MAKEFLAGS", "-j$jobs"), ("PLAYWRIGHT_WORKERS", "1")]
+            }
+        }
+        c.expected.push((x.id.clone(), needs))
+        c.helm.let_start(x.id, word)
+        let _ = c.balance.queue.remove(0) ?? return
+        // The next one waits until the memory shows what this one takes.
+        if needs >= 300 { return }
+    }
+    let _ = now
+}
+
+// --- The screen ---
+
+/// Tells how the memory is, when that changed enough to be seen.
+priv fn Core.tell_memory(mut c: Core, w: Work, l: Limits) needs { World } {
+    let r = c.balance.now
+    let level = c.balance.guard.level(w, l)
+    let tools = ["{\"name\":${q(t.name)},\"pid\":${t.pid},\"mb\":${(if r.groups.find_index({ g => g.pid == t.pid }) is .Some(i) { r.groups[i].mb } else { 0 }) / 20 * 20},\"paused\":${c.balance.guard.is_paused(t.pid) || c.shells.any({ x => x.pid == t.pid && x.paused })}}" for t in w.tools]
+    let engine_mb = if r.groups.find_index({ g => g.pid == w.engine && g.pid > 0 }) is .Some(i) { r.groups[i].mb } else { 0 }
+    let pressure: u64 = match r.pressure { .Normal => 1, .Warning => 2, .Critical => 4 }
+    let fields = "\"total\":${r.total_mb},\"available\":${r.available_mb / 100 * 100},\"swap\":${r.swap_mb / 50 * 50},\"pressure\":$pressure,\"level\":${q(level)},\"engine\":${engine_mb / 50 * 50},\"cache\":${c.keeper.cache},\"cpu\":${r.cpu / 10 * 10},\"waiting\":${c.balance.queue.len()},\"tools\":[${std.text.join(tools, ",")}]"
+    if fields == c.balance.told { return }
+    c.balance.told = fields.clone()
+    c.memory_told = fields.clone()
+    c.events.tell_now(wall_ms(), "memory", fields)
+    if level == c.balance.level { return }
+    c.balance.level = level.clone()
+    // `main` may plan around it.
+    if c.agent_at("main") is .Some(i) && c.agents[i].busy { c.mac_news = "[Mac] ${match level { "free" => "All of the memory is yours again.", "shared" => "Something large runs beside you, so you answer more slowly for now.", "tight" => "Memory is very short, so you are slow for now. Don't start anything large.", _ => "The model gives way to something larger for a while." }}" }
+}

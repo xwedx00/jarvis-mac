@@ -91,3 +91,28 @@ test "the list survives being written" {
     let back = read_models("{\"models\":[${m.json()},{\"name\":\"\"}]}")?
     assert back.len() == 1 && back[0].json() == m.json()
 }
+
+test "the screen's page of models" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, Kernel } {
+        let t = std.r#test.TempDir.with_prefix("jarvis-models")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let own = "$dir/mine.gguf"
+        std.sys.Fs.write(own, std.bytes.Bytes.into_vec(dory_head()))?
+        let list: Vec<Model> = []
+        assert take_in(dir, own, "", "", mut list).is_ok()
+        let s = Settings {}
+        let k = Keeper { dir: dir.clone(), addr: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 9) }
+        let f = Fetches {}
+        let page = models_page(dir, s, k, f)
+        assert is_object(page) && page.contains("\"name\":\"mine\",\"title\":\"mine\",\"family\":\"dory2\"") && page.contains("\"role\":\"small\"") && page.contains("\"state\":\"asleep\"")
+        assert field_raw(page, "known").is_some() && field_text(page, "prompt").contains("GGUF")
+        assert models_do(dir, mut s, k, mut f, "{\"do\":\"use\",\"name\":\"mine\",\"role\":\"small\"}").is_ok() && s.text("model.small") == "mine"
+        for bad in ["{\"do\":\"use\",\"name\":\"no\",\"role\":\"big\"}", "{\"do\":\"use\",\"name\":\"mine\",\"role\":\"x\"}", "{\"do\":\"add\",\"from\":\"\"}", "{\"do\":\"add\",\"from\":\"x\"}", "{\"do\":\"stop\",\"name\":\"mine\"}", "{\"do\":\"remove\",\"name\":\"no\"}", "{}"] { assert models_do(dir, mut s, k, mut f, bad).is_err() }
+        k.model = "mine"
+        k.part = .Ready
+        assert models_do(dir, mut s, k, mut f, "{\"do\":\"remove\",\"name\":\"mine\"}").is_err()
+        k.part = .Off
+        assert models_do(dir, mut s, k, mut f, "{\"do\":\"remove\",\"name\":\"mine\"}").is_ok() && s.text("model.small") == "" && load_models(dir).is_empty() && std.sys.Fs.exists(own)?
+    }
+}

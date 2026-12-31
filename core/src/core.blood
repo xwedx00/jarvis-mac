@@ -45,6 +45,19 @@ pub struct Core {
     pub next_card: u64 = 0
     pub mic: Mic = Mic {}
     pub awake: Awake = Awake {}
+    pub plugins: Plugins
+    pub balance: Balance = Balance {}
+    pub fetches: Fetches = Fetches {}
+    /// What commands are expected to take, by their numbers, until they have begun.
+    pub expected: Vec<(str, u64)> = []
+    pub memory_told: str = ""
+    /// Something about the Mac that `main` should know with its next message.
+    pub mac_news: str = ""
+    pub next_look: u64 = 0
+    pub base_text: str = ""
+    /// The model that answered last, and whether the guard has put the model to sleep.
+    pub served: Load = .None
+    pub rested: bool = false
     pub engine_told: str = "\"state\":\"off\",\"agent\":\"\",\"cache_mib\":0,\"why\":\"\""
     pub memory: Memory
     pub forgetting: Vec<(str, Vec<Spot>)> = []
@@ -59,7 +72,7 @@ pub struct Core {
 }
 
 /// A command that an agent started.
-pub struct Shell { pub id: str, pub agent: str, pub pid: i32, pub text: str, pub began: u64, pub server: bool = false, pub paused: bool = false }
+pub struct Shell { pub id: str, pub agent: str, pub pid: i32, pub text: str, pub began: u64, pub server: bool = false, pub paused: bool = false, pub used: u64 = 0, pub peak: u64 = 0, pub expected: u64 = 0 }
 
 const FROM_LISTENER: u64 = 1
 const FROM_SIGNAL: u64 = 2
@@ -67,6 +80,7 @@ const FROM_SCREEN: u64 = 3
 const FROM_ENGINE: u64 = 4
 const FROM_PROBE: u64 = 5
 const FROM_CHECK: u64 = 6
+const FROM_PLUGIN: u64 = 8
 
 /// Marks a descriptor in the queue with what it belongs to.
 pub fn mark_of(from: u64, fd: i32) -> u64 { (from << 32) | fd.to_u32().to_u64() }
@@ -102,12 +116,13 @@ pub fn Core.tell_agents(mut c: Core) needs { World } {
 pub fn Core.hello(c: Core) -> str {
     let agents = ["{${a.fields()}}" for a in c.agents if !a.bare]
     let asks = ["{${a.fields()}}" for a in c.asks]
-    "\"version\":\"$VERSION\",\"model\":${q(c.keeper.model)},\"workspace\":${q(c.set.text("workspace"))},\"settings\":${c.set.json()},\"agents\":[${std.text.join(agents, ",")}],\"engine\":{${c.engine_told}},\"memory\":{},\"voice\":{\"speechIn\":${c.speech_in},\"speechOut\":${c.speech_out}},\"mic\":{\"open\":${c.mic.open},\"still\":${c.mic.still}},\"jobs\":[${std.text.join(["{${x.fields()}}" for x in c.journal.jobs], ",")}],\"asks\":[${std.text.join(asks, ",")}]"
+    "\"version\":\"$VERSION\",\"model\":${q(c.keeper.model)},\"workspace\":${q(c.set.text("workspace"))},\"settings\":${c.set.json()},\"agents\":[${std.text.join(agents, ",")}],\"engine\":{${c.engine_told}},\"memory\":{${c.memory_told}},\"voice\":{\"speechIn\":${c.speech_in},\"speechOut\":${c.speech_out}},\"mic\":{\"open\":${c.mic.open},\"still\":${c.mic.still}},\"jobs\":[${std.text.join(["{${x.fields()}}" for x in c.journal.jobs], ",")}],\"cards\":[${std.text.join(["{\"at\":${seconds(k.at)},${k.fields}}" for k in c.cards], ",")}],\"asks\":[${std.text.join(asks, ",")}]"
 }
 
 // --- The voice. Only `main` has one. ---
 
 pub fn Core.say(mut c: Core, text: str) needs { World } {
+    if !c.set.flag("voice") { return }
     c.said = if c.speaking { c.said + 1 } else { 1 }
     c.speaking = true
     c.tell("say", "\"n\":${c.said},\"text\":${q(text)}")

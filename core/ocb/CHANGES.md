@@ -18,5 +18,9 @@ Ours, all behind `Setup.helm` (without one the engine behaves as before):
 - `core_tools.blood`: a call waits while its session is held.
 - `core_settings.blood`, `toolbox.blood`: the tools of `Maker.Host`.
 - `core_allow.blood`: what `jarvis.never_free` names is asked about even when it was allowed for good.
-- `jobs.blood`: what a command leaves behind in its process group ends with it.
+- `files.blood`: `read` gives at most 400 lines or 16 KB instead of 2,000 lines or 50 KB.
+- `model.blood`: a server on this computer may be silent for two hours instead of five minutes, because it reads long prompts slowly.
+- `settings.blood`: with `JARVIS_SETTINGS_ONLY` in the environment only our own settings folder is read, never that of a project.
+- `jobs.blood`: a command waits in `Hub.may_begin` until the program lets it start, and gets words in front of it and more
+  environment from there. What a command leaves behind in its process group ends with it.
 - `session_api.blood`: `POST /api/session/ID/cut`.

@@ -7,7 +7,7 @@ priv fn stem_in(w: Words, s: str) -> u32 { w.hash(s) }
 /// The texts that a search for these words finds.
 priv fn days_found(mut d: Days, words: Vec<str>, now: str) -> Vec<str> needs { std.sys.Fs } {
     let sought: Vec<Sought> = [Sought { exact: [d.words.hash(x)] } for x in words]
-    let out = [d.text_of(h.at) for h in d.search(mut sought, clock_at(now), .None) if h.own != 0]
+    let out = [d.text_of(h) for h in d.search(mut sought, clock_at(now), .None) if h.own != 0]
     out.sort()
     out
 }

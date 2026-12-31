@@ -1,0 +1,359 @@
+namespace jarvis
+
+// `jarvis plugins`, and what the page of plugins does with the same functions. Jarvis notices each change by itself, also
+// while it runs: it looks at the files with each call, and every few seconds.
+
+const PLUGINS_HELP: str = "jarvis plugins [list [--json] | add FROM | on NAME | off NAME | remove NAME | new NAME [KIND] | check [NAME] | use NAME [INPUT]]
+
+  list     all plugins, and what is wrong with some
+  add      FROM is a folder, a git address (with #folder for one in a larger repository) or an npm package. Shows what the plugin
+           may do and asks. --yes allows it at once, --ask-later leaves the question to its first use, --link uses a folder where it is
+  new      a working example to change. KIND is skill, mcp, opencode or program (the usual one)
+  check    starts it and says what it has, how long it takes and how much memory
+  use      calls it as the model does: jarvis plugins use notes.add '{\"title\": \"Milk\"}'
+
+How to write one: docs/PLUGINS.md"
+
+pub fn plugins_command(dir: str, given: Vec<str>) -> u8 needs { World } {
+    std.sys.Process.ignore_sigpipe()
+    let flags = [a.clone() for a in given if a.starts_with("--")]
+    let args = [a.clone() for a in given if !a.starts_with("--")]
+    let home = std.sys.Env.var("HOME") ?? ""
+    make_private_dir(plugins_dir(dir)) catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("jarvis: ${plugins_dir(dir)}: ${kind.message()}"); return 1 } }
+    let ignored: Vec<str> = []
+    let set = load_settings(dir, mut ignored).text("workspace")
+    let w = PluginPlaces { dir: link_free(dir), home: link_free(home), workspace: link_free(if set.is_empty() { "$home/Jarvis" } else { set }) }
+    let verb = if args.is_empty() { "list" } else { args[0].clone() }
+    let name = if args.len() > 1 { args[1].clone() } else { "" }
+    if verb == "list" { list_plugins(w, flags.contains("--json")); return 0 }
+    if verb == "check" { return check_plugins(w, name) }
+    if name.is_empty() || !(verb is "add" | "on" | "off" | "remove" | "new" | "use") { std.sys.Stdio.eprintln(PLUGINS_HELP); return if verb == "help" || flags.contains("--help") { 0 } else { 2 } }
+    if verb == "use" { return use_plugin(w, name, if args.len() > 2 { args[2].clone() } else { "" }) }
+    let all = find_plugins(w, read_notes(read_or_empty(notes_file(dir))))
+    let why = match verb {
+        "add" => add_from(w, name, flags),
+        "new" => new_plugin(w, name, if args.len() > 2 { args[2].clone() } else { "program" }),
+        _ => {
+            let .Some(i) = all.find_index({ p => p.name == name }) else { std.sys.Stdio.eprintln("jarvis: there is no plugin $name"); return 1 }
+            if verb == "remove" { remove_plugin(w, all[i]) } else { switch_plugin(dir, name, verb == "on") }
+        },
+    }
+    if !why.is_empty() { std.sys.Stdio.eprintln("jarvis: $why"); return 1 }
+    if verb is "on" | "off" { out_line("$name is $verb") } else if verb == "remove" { out_line("$name is gone. What it stored stays in ${plugin_data_dir(dir, name)}") }
+    0
+}
+
+pub fn switch_plugin(dir: str, name: str, on: bool) -> str needs { World } {
+    change_notes(dir) { mut n => n.off.retain { x => x != name }; if !on { n.off.push(name.clone()) } }
+}
+
+/// Puts a plugin into the Trash. One that only stands in a settings file is taken out there by the person.
+pub fn remove_plugin(w: PluginPlaces, p: Plugin) -> str needs { World } {
+    if p.dir.is_empty() { return "${p.name} stands in ${p.from}. Take it out there, or switch it off" }
+    let path = "${plugins_dir(w.dir)}/${p.dir[(p.dir.rfind("/") ?? 0) + 1..]}"
+    let trash = if is_folder("${w.home}/.Trash") { "${w.home}/.Trash" } else { "${plugins_dir(w.dir)}/.removed" }
+    try {
+        // A link goes, and what it leads to stays.
+        if std.sys.Fs.lstat(path)?.kind is .Symlink { std.sys.Fs.remove(path)? }
+        else { std.sys.Fs.make_dir_all(trash)?; std.sys.Fs.rename(path, "$trash/${p.name}-${wall_ms()}")? }
+    } catch { std.sys.IoError { kind, .. } => return "$path: ${kind.message()}" }
+    change_notes(w.dir) { mut n =>
+        n.off.retain { x => x != p.name }
+        n.wider.retain { x => x.0 != p.name }
+        let _ = n.yes.remove(p.name)
+        let _ = n.source.remove(p.name)
+    }
+}
+
+priv fn list_plugins(w: PluginPlaces, json: bool) needs { World } {
+    let p = Plugins.open(w, 0, PluginLimits {})
+    if json { out_line(p.json()); return }
+    if p.all.is_empty() { out_line("There are no plugins. `jarvis plugins new NAME` writes one to begin with.") }
+    for x in p.all {
+        out_line("${x.name}  (${x.kind.word()}${if x.off { ", off" } else { "" }})  ${x.about}")
+        if !x.fault.is_empty() { out_line("    BROKEN: ${x.fault}\n    ${x.from}") }
+    }
+    if p.limits.fence == .None { out_line("\nNo fence was found on this system, so plugins can do whatever you can.") }
+}
+
+// --- Adding ---
+
+/// Runs a program to its end and gives what it printed, or why it failed.
+priv fn run_for_plugin(argv: Vec<str>, cwd: str, env: std.sys.EnvMap) -> Result<str, str> needs { World } {
+    let cmd = std.sys.command(argv[0])
+    cmd.args = argv.slice(1, argv.len())
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some([ "${std.text.from_utf8_lossy(e.key.view_of())}=${std.text.from_utf8_lossy(e.value.view_of())}" for e in env.entries_bytes()])
+    cmd.timeout_ns = 280_000_000_000
+    let o = std.sys.run_bytes(cmd, 1_000_000) catch { std.sys.IoError { kind, .. } => return .Err("${argv[0]}: ${kind.message()}") }
+    let (out, err) = (std.text.from_utf8_lossy(o.stdout.view_of()), std.text.from_utf8_lossy(o.stderr.view_of()))
+    if o.status == (std.sys.Exit.Code { code: 0 }) { .Ok(out) } else { .Err(one_line(tail(if err.trim().is_empty() { out } else { err }, 500), 500)) }
+}
+
+priv fn is_git_address(s: str) -> bool { s.contains("://") || s.starts_with("git@") || s.split("#")[0].ends_with(".git") }
+
+priv fn add_from(w: PluginPlaces, given: str, flags: Vec<str>) -> str needs { World } {
+    let from = if given.starts_with("~/") { "${w.home}${given[1..]}" } else { given.clone() }
+    let env = std.sys.Env.snapshot().set("PATH", wide_path(w.home)) ?? std.sys.EnvMap.empty()
+    env = env.set("GIT_TERMINAL_PROMPT", "0") ?? std.sys.EnvMap.empty()
+    let dir = plugins_dir(w.dir)
+    let stage = "$dir/.new-${std.sys.Process.pid()}"
+    std.sys.Fs.remove_tree(stage) ?? ()
+    let made: Result<str, str> = if is_folder(from) { stage_folder(link_free(from), stage, flags.contains("--link"), env) }
+        else if is_git_address(from) { stage_git(from, stage, env) }
+        else if from.starts_with("/") || from.starts_with(".") { .Err("there is no folder $from") }
+        else { stage_package(w, from, stage, env) }
+    let folder = match made { .Ok(f) => f.clone(), .Err(why) => { std.sys.Fs.remove_tree(stage) ?? (); return why } }
+    let why = settle_plugin(w, from, folder, flags)
+    if (try std.sys.Fs.lstat(stage)).is_ok() { if is_folder(stage) && !is_symlink(stage) { std.sys.Fs.remove_tree(stage) ?? () } else { std.sys.Fs.remove(stage) ?? () } }
+    why
+}
+
+priv fn is_symlink(path: str) -> bool needs { std.sys.Fs } { if (try std.sys.Fs.lstat(path)).ok() is .Some(st) { st.kind is .Symlink } else { false } }
+
+priv fn stage_folder(from: str, stage: str, link: bool, env: std.sys.EnvMap) -> Result<str, str> needs { World } {
+    if link { std.sys.Fs.symlink(from, stage) catch { std.sys.IoError { kind, .. } => return .Err("$stage: ${kind.message()}") }; return .Ok(stage.clone()) }
+    match run_for_plugin(["/bin/cp", "-R", from.clone(), stage.clone()], "/", env) { .Ok(_) => .Ok(stage.clone()), .Err(e) => .Err(e.clone()) }
+}
+
+priv fn stage_git(from: str, stage: str, env: std.sys.EnvMap) -> Result<str, str> needs { World } {
+    let cut = from.find("#") ?? from.len()
+    let inner = if cut < from.len() { from[cut + 1..].clone() } else { "" }
+    if inner.starts_with("/") || inner.split("/").contains("..") { return .Err("the folder behind # leads out of the repository") }
+    let git = engine.find_program("git", "/", env) ?? return .Err("git isn't there")
+    // Nothing of the repository runs while it is fetched.
+    match run_for_plugin([git, "-c", "core.hooksPath=/dev/null", "clone", "--quiet", "--depth", "1", "--", from[..cut].clone(), stage.clone()], "/", env) { .Ok(_) => {}, .Err(e) => return .Err(e.clone()) }
+    std.sys.Fs.remove_tree("$stage/.git") ?? ()
+    let folder = if inner.is_empty() { stage.clone() } else { "$stage/$inner" }
+    if is_folder(folder) { .Ok(folder) } else { .Err("there is no folder $inner in it") }
+}
+
+/// A package from npm: an OpenCode plugin, or an MCP server that it has as a program. ocb's host installs it without running
+/// any script of it.
+priv fn stage_package(w: PluginPlaces, target: str, stage: str, env: std.sys.EnvMap) -> Result<str, str> needs { World } {
+    make_private_dir("${w.dir}/ocb") ?? ()
+    make_private_dir("${w.dir}/ocb/plugins") ?? ()
+    let command = match engine.lent_package(w.home, "${w.dir}/ocb", env, target) { .Ok(c) => c.clone(), .Err(e) => return .Err(e.clone()) }
+    let said = match run_for_plugin(command, "${w.dir}/ocb/plugins", env) { .Ok(x) => x.clone(), .Err(e) => return .Err(e.clone()) }
+    let v = std.json.Value.parse(said.trim()) ?? return .Err("npm gave no answer")
+    if !ocb.text_at(v, "error").is_empty() { return .Err("$target: ${one_line(ocb.text_at(v, "error"), 300)}") }
+    let folder = package_folder(w.dir, target)
+    if folder.is_empty() { return .Err("$target was fetched, but its folder isn't there") }
+    let about = std.json.Value.parse(read_or_empty("$folder/package.json")) ?? std.json.Value.Null
+    let name = plugin_name(engine.package_name(target))
+    let head = "{\n  \"name\": ${q(name)},\n  \"version\": ${q(ocb.text_at(about, "version"))},\n  \"about\": ${q(if ocb.text_at(about, "description").is_empty() { target } else { ocb.text_at(about, "description") })},\n  \"may\": {\"net\": true},\n"
+    let program = if about.get_view("bin") is .Some(b) { if b.as_str() is .Some(one) { one } else if engine.fields_of(b).is_empty() { "" } else { ocb.text_at(b, engine.fields_of(b)[0]) } } else { "" }
+    let rest = if ocb.flag_at(v, "server") { "  \"kind\": \"opencode\",\n  \"entry\": ${q(folder)}\n}\n" }
+        else if !program.is_empty() { "  \"kind\": \"mcp\",\n  \"command\": [\"node\", ${q(std.path.normalize("$folder/$program"))}]\n}\n" }
+        else { return .Err("$target is neither an OpenCode plugin nor a program that could be an MCP server") }
+    std.sys.Fs.make_dir_all(stage) ?? ()
+    std.sys.write_text("$stage/plugin.json", "$head$rest") catch { std.sys.IoError { kind, .. } => return .Err("$stage: ${kind.message()}") }
+    .Ok(stage.clone())
+}
+
+/// Looks at what was fetched, puts it in its place and asks the person.
+priv fn settle_plugin(w: PluginPlaces, from: str, folder: str, flags: Vec<str>) -> str needs { World } {
+    if !(std.sys.Fs.exists("$folder/plugin.json") ?? false) && !(std.sys.Fs.exists("$folder/SKILL.md") ?? false) {
+        let inside = [e.name.clone() for e in std.sys.Fs.list(folder) ?? [] if !e.name.starts_with(".") && ((std.sys.Fs.exists("$folder/${e.name}/plugin.json") ?? false) || (std.sys.Fs.exists("$folder/${e.name}/SKILL.md") ?? false))]
+        return if inside.is_empty() { "there is no plugin.json and no SKILL.md in it. docs/PLUGINS.md says what belongs into one" } else { "it holds several plugins (${std.text.join(inside, ", ")}). Add one of them by its own folder, behind a # when it comes from git" }
+    }
+    let told = engine.read_jsonc(read_or_empty("$folder/plugin.json")) ?? std.json.Value.Null
+    let whole = from.split("#")
+    let last = whole[whole.len() - 1].clone()
+    while last.ends_with("/") { last = last[..last.len() - 1].clone() }
+    let parts = last.split("/")
+    let leaf = parts[parts.len() - 1].clone()
+    if leaf.ends_with(".git") { leaf = leaf[..leaf.len() - 4].clone() }
+    let name = plugin_name(if ocb.text_at(told, "name").is_empty() { leaf } else { ocb.text_at(told, "name") })
+    if name.is_empty() { return "it has no name that could be used" }
+    let place = "${plugins_dir(w.dir)}/$name"
+    let notes = read_notes(read_or_empty(notes_file(w.dir)))
+    let there = (try std.sys.Fs.lstat(place)).is_ok()
+    if there && notes.source.lookup(name) != .Some(from.clone()) { return "there is a plugin $name already. Remove it first" }
+    let p = read_plugin(folder, w)
+    if !p.fault.is_empty() { return "$name can't be used: ${p.fault}" }
+    if there { if is_symlink(place) { std.sys.Fs.remove(place) ?? () } else { std.sys.Fs.remove_tree(place) ?? () } }
+    std.sys.Fs.rename(folder, place) catch { std.sys.IoError { kind, .. } => return "$place: ${kind.message()}" }
+    p = read_plugin(place, w)
+    let fault = change_notes(w.dir) { mut n => n.source.insert(name.clone(), from.clone()) }
+    if !fault.is_empty() { return fault }
+    out_line("$name: ${p.about}\n${p.wishes()}")
+    if p.kind == .Skill { out_line("It is ready."); return "" }
+    if flags.contains("--ask-later") { return "" }
+    if !flags.contains("--yes") && !person_says_yes("Allow this?") { out_line("It is there, but may not start yet. Its first use asks again."); return "" }
+    out_line("It is ready.")
+    change_notes(w.dir) { mut n => n.yes.insert(name.clone(), short_hash(p.wishes())) }
+}
+
+priv fn person_says_yes(question: str) -> bool needs { World } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$question [y/N] ")) ?? ()
+    let b = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(b.view_of()).contains("\n") { if (std.sys.Stdio.read_in(mut b) ?? 0) == 0 { break } }
+    std.text.lower(std.text.from_utf8_lossy(b.view_of()).trim()) is "y" | "yes"
+}
+
+// --- Trying ---
+
+/// Has a call done from the command line, and waits for it. Questions go to the person at the terminal, or get a yes with `sure`.
+priv fn call_and_wait(mut p: Plugins, mut poll: std.sys.Poller, args: str, sure: bool) -> (str, bool) needs { World } {
+    p.use_it("terminal", "1", args)
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    while true {
+        for n in p.tend(mut poll) {
+            match n {
+                .Done { text, failed, .. } => return (text.clone(), failed),
+                .Ask { id, title, detail, .. } => {
+                    let yes = sure
+                    if !sure { out_line("$title\n$detail"); yes = person_says_yes("Allow this?") }
+                    let _ = p.answer(id, yes, false)
+                },
+                _ => {},
+            }
+        }
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(std.num.min(p.rest_ms(), 100) * 1_000_000)) ?? 0
+    }
+    ("", true)
+}
+
+priv fn use_plugin(w: PluginPlaces, name: str, input: str) -> u8 needs { World } {
+    if !input.is_empty() && !is_object(input) { std.sys.Stdio.eprintln("jarvis: the input has to be a JSON object, such as '{\"title\": \"Milk\"}'"); return 2 }
+    let poll = std.sys.Poll.open() catch { _ => return 1 }
+    let p = Plugins.open(w, 0, PluginLimits {})
+    let (text, failed) = call_and_wait(mut p, mut poll, "{\"name\":${q(name)}${if input.is_empty() { "" } else { ",\"input\":$input" }}}", false)
+    out_line(text)
+    p.close(mut poll)
+    if failed { 1 } else { 0 }
+}
+
+/// Starts plugins and says how they are.
+priv fn check_plugins(w: PluginPlaces, name: str) -> u8 needs { World } {
+    let poll = std.sys.Poll.open() catch { _ => return 1 }
+    let p = Plugins.open(w, 0, PluginLimits {})
+    let bad: u64 = 0
+    let seen: u64 = 0
+    let names = [x.name.clone() for x in p.all if name.is_empty() || x.name == name]
+    for n in names {
+        seen += 1
+        let i = p.find(n) ?? continue
+        let x = p.all[i].clone()
+        if !x.fault.is_empty() { bad += 1; out_line("BROKEN  $n: ${x.fault}\n        ${x.from}"); continue }
+        if x.off { out_line("off     $n"); continue }
+        if x.kind == .Skill { out_line("ok      $n: a skill of about ${tokens_of(read_or_empty(x.entry))} tokens"); continue }
+        // What is remembered would start nothing.
+        p.all[i].known = p.all[i].kind == .Program
+        let began = now_ms()
+        let (text, failed) = call_and_wait(mut p, mut poll, "{\"name\":${q(n)}}", true)
+        // A program says what it has without being started, so only whether it is there can be told.
+        if x.kind == .Program {
+            let found = engine.find_program(x.command[0], x.cwd, std.sys.EnvMap.from([("PATH", wide_path(w.home))]) ?? std.sys.EnvMap.empty()) ?? ""
+            if found.is_empty() || !(std.sys.Fs.exists(found) ?? false) { failed = true; text = "there is no program ${x.command[0]}" }
+        }
+        if failed { bad += 1; out_line("BROKEN  $n: $text"); continue }
+        let ms = now_ms() - began
+        let r = p.sensor.read(p.pids(), w.dir)
+        let mb: u64 = 0
+        for g in r.groups { mb += g.mb }
+        let k = p.find(n) ?? continue
+        out_line("ok      $n: ${p.all[k].tools.len()} tools, about ${tokens_of(text)} tokens to show them${if x.kind == .Program || !x.url.is_empty() { "" } else { ", ready in $ms ms, $mb MB" }}${if x.may.free { ", WITHOUT a fence" } else { "" }}")
+        for t in p.all[k].tools { out_line("        ${one_line(t.line(), 150)}") }
+        if p.live(n) is .Some(l) { p.end_live(l, "", false) }
+    }
+    p.close(mut poll)
+    if seen == 0 && !name.is_empty() { std.sys.Stdio.eprintln("jarvis: there is no plugin $name"); return 1 }
+    if p.limits.fence == .None { out_line("No fence was found on this system, so plugins can do whatever you can.") }
+    if bad == 0 { 0 } else { 1 }
+}
+
+// --- A new one ---
+
+const NEW_SKILL: str = "---
+name: NAME
+description: Say here in one line when this is needed, for example: How we release our app.
+---
+
+# NAME
+
+1. Write the steps as you would tell a colleague who is new.
+2. Name commands and paths exactly.
+3. Say how to see that it worked.
+"
+
+const NEW_PROGRAM: str = "import json
+import sys
+
+# Jarvis starts this for each call and gives the call as the last argument. What is printed is the answer. To say that
+# something went wrong, end with sys.exit(\"why\").
+call = json.loads(sys.argv[-1])
+given = call[\"input\"]
+
+if call[\"tool\"] == \"count\":
+    print(len(given[\"text\"].split()), \"words\")
+else:
+    sys.exit(\"There is no such tool.\")
+"
+
+const NEW_MCP: str = "import json
+import sys
+
+# A whole MCP server without any package: one JSON message on each line, in and out. Print nothing else to the output;
+# what goes to sys.stderr is kept in ~/.jarvis/logs/plugin-NAME.log.
+TOOLS = [{\"name\": \"count\", \"description\": \"Counts words\", \"inputSchema\": {\"type\": \"object\", \"properties\": {\"text\": {\"type\": \"string\"}}, \"required\": [\"text\"]}}]
+
+
+def answer(method, params):
+    if method == \"initialize\":
+        return {\"protocolVersion\": params[\"protocolVersion\"], \"capabilities\": {\"tools\": {}}, \"serverInfo\": {\"name\": \"NAME\", \"version\": \"0.1.0\"}}
+    if method == \"tools/list\":
+        return {\"tools\": TOOLS}
+    if method == \"tools/call\":
+        text = f\"{len(params['arguments']['text'].split())} words\"
+        return {\"content\": [{\"type\": \"text\", \"text\": text}]}
+    return {}
+
+
+for line in sys.stdin:
+    message = json.loads(line)
+    if \"id\" in message:
+        reply = {\"jsonrpc\": \"2.0\", \"id\": message[\"id\"], \"result\": answer(message[\"method\"], message.get(\"params\", {}))}
+        print(json.dumps(reply), flush=True)
+"
+
+const NEW_OPENCODE: str = "import { Plugin } from \"@opencode/plugin\"
+
+export default Plugin.define({
+  id: \"NAME\",
+  async setup(ctx) {
+    await ctx.tool.transform((tools) => {
+      tools.add({
+        name: \"count\",
+        description: \"Counts words\",
+        input: { type: \"object\", properties: { text: { type: \"string\" } }, required: [\"text\"] },
+        execute: async ({ text }) => `$${text.split(/\\s+/).filter(Boolean).length} words`,
+      })
+    })
+  },
+})
+"
+
+/// Writes a small plugin that works, to be changed.
+pub fn new_plugin(w: PluginPlaces, given: str, kind: str) -> str needs { World } {
+    let name = plugin_name(given)
+    if name.is_empty() || name != given { return "a name has only letters, digits, `_` and `-`" }
+    let folder = "${plugins_dir(w.dir)}/$name"
+    if (try std.sys.Fs.lstat(folder)).is_ok() { return "there is a plugin $name already" }
+    let start = "{\n  \"name\": ${q(name)},\n  \"version\": \"0.1.0\",\n  \"about\": \"Say in one line what it is good for\",\n"
+    let may = "  \"may\": {\"write\": [], \"net\": false}\n}\n"
+    let tools = "  \"tools\": [\n    {\"name\": \"count\", \"about\": \"Counts words\", \"input\": {\"text\": \"text: what to count in\"}}\n  ],\n"
+    let files: Vec<(str, str)> = match kind {
+        "skill" => [("SKILL.md", NEW_SKILL)],
+        "program" => [("plugin.json", "$start  \"kind\": \"program\",\n  \"command\": [\"python3\", \"main.py\"],\n  \"once\": true,\n$tools$may"), ("main.py", NEW_PROGRAM)],
+        "mcp" => [("plugin.json", "$start  \"kind\": \"mcp\",\n  \"command\": [\"python3\", \"server.py\"],\n$may"), ("server.py", NEW_MCP)],
+        "opencode" => [("plugin.json", "$start  \"kind\": \"opencode\",\n$may"), ("index.js", NEW_OPENCODE)],
+        _ => return "a plugin is a skill, mcp, opencode or program",
+    }
+    make_private_dir(plugins_dir(w.dir)) ?? ()
+    make_private_dir(folder) ?? ()
+    for f in files { std.sys.write_text("$folder/${f.0}", f.1.replace("NAME", name)) catch { std.sys.IoError { kind, .. } => return "$folder: ${kind.message()}" } }
+    out_line("$folder is there and works. Change it, then: jarvis plugins check $name")
+    ""
+}

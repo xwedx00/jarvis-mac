@@ -16,3 +16,18 @@ test "readings of this computer" {
         assert born > 0 && birth_of(999_999) == 0
     }
 }
+
+test "the room until macOS warns" {
+    // docs/LOAD.md: 8,192 MB, 1,300 wired, Qwen with 2,800 or 255 MiB of cache, 1,850 in use by macOS and the assistant.
+    for (engine, warns, swaps) in [(4635u64, 1080i64, 1310i64), (2090, 4900, 5380), (0, 8030, 8720)] {
+        let unwired = 8192 - 1300 - engine
+        let used: u64 = 1850
+        // What doesn't fit beside the 460 MB that macOS keeps is compressed to half.
+        let over = (used + 460).saturating_sub(unwired)
+        let (w, s) = (Pages { free: unwired - used + over, active: used - over * 2, compressor: over, packed: over * 2 }).room()
+        assert w > warns - 40 && w < warns + 40 && s > swaps - 120 && s < swaps + 120
+    }
+    // Twice as much compressed as macOS likes: beyond all limits.
+    let (w, s) = (Pages { free: 460, active: 500, compressor: 2000, packed: 4000 }).room()
+    assert w < 0 && s < 0
+}

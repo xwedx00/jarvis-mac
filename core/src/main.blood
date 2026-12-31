@@ -5,6 +5,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         if !args.is_empty() && args[0] == "settings" { return settings_command(home_dir(""), args.slice(1, args.len())) }
         if !args.is_empty() && args[0] == "memory" { return memory_command(args.slice(1, args.len()), "${home_dir("")}/memory", wall_ms()) }
+        if !args.is_empty() && args[0] == "plugins" { return plugins_command(home_dir(""), args.slice(1, args.len())) }
         if !args.is_empty() && args[0] == "models" { return models_command(home_dir(""), args.slice(1, args.len())) }
         let options = match read_options(args) {
             .Ok(o) => o.clone(),
@@ -85,7 +86,8 @@ fn keeper_of(o: Options, p: Prepared) -> Result<Keeper, str> {
     if !p.config.trim().is_empty() && !is_object(p.config) { return .Err("${p.dir}/config.json isn't valid JSON") }
     let own = field_raw(p.config, "engine") ?? "{}"
     let named = if !o.engine_url.is_empty() { o.engine_url.clone() } else { field_text(own, "url") }
-    let url = if named.is_empty() { "http://127.0.0.1:8080".clone() } else { named.clone() }
+    let own_port = field_number(own, "port")
+    let url = if named.is_empty() { "http://127.0.0.1:${if own_port == 0 { 8080 } else { own_port }}" } else { named.clone() }
     let addr = match engine_address(url) { .Ok(a) => a, .Err(e) => { return .Err(e) } }
     let port: u64 = match addr { .V4 { port, .. } => port.to_u64(), .V6 { port, .. } => port.to_u64() }
     let command = if o.engine_url.is_empty() { words_of(own, "command") } else { [] }
@@ -138,7 +140,7 @@ fn run(o: Options, p: Prepared) -> u8 needs { World, std.sys.Signals, std.tasks.
         let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
         defer std.sys.Signals.close(move watcher) ?? ()
         write_private("${p.dir}/port", std.bytes.of_str("${o.port}\n"))?
-        write_private("${p.dir}/config/opencode/opencode.json", std.bytes.of_str(base_settings(keeper.url, p.set.text("model.effort"), p.set.number("engine.context"))))?
+        write_private("${p.dir}/config/opencode/opencode.json", std.bytes.of_str(base_settings(p.dir, keeper.url, p.set.text("model.effort"), p.set.number("engine.context"), p.set.number("small.context"))))?
         let poll = std.sys.Poll.open()?
         std.sys.Poll.register(mut poll, std.os.Fd.borrow(listening).raw_fd(), std.sys.Token { raw: FROM_LISTENER << 32 }, std.sys.Interest.of(.Readable))?
         if std.sys.Signals.poll_fd(watcher) is .Some(fd) { std.sys.Poll.register(mut poll, fd.raw_fd(), std.sys.Token { raw: FROM_SIGNAL << 32 }, std.sys.Interest.of(.Readable))? }
@@ -150,7 +152,8 @@ fn run(o: Options, p: Prepared) -> u8 needs { World, std.sys.Signals, std.tasks.
         defer std.sync.Channel.release(move out)
         let helm = engine.Helm.new()
         defer engine.Helm.close(move helm)
-        let env = std.sys.Env.snapshot()
+        let env = std.sys.Env.snapshot().set("JARVIS_SETTINGS_ONLY", "1") ?? std.sys.EnvMap.empty()
+        for name in ["OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT"] { env = env.unset(name) }
         let setup = engine.Setup {
             place: engine.Place { root: p.set.text("workspace"), home: p.home.clone(), data: "${p.dir}/ocb" },
             env: env.set("XDG_CONFIG_HOME", "${p.dir}/config") ?? std.sys.EnvMap.empty(), auth_file: "${p.dir}/ocb/auth.json", auto: false, only: "jarvis", helm: .Some(helm),
@@ -159,10 +162,14 @@ fn run(o: Options, p: Prepared) -> u8 needs { World, std.sys.Signals, std.tasks.
             let base = fork { engine.run_engine(setup, calls, out, .Some(bell)) }
             let c = Core {
                 dir: p.dir.clone(), home: p.home.clone(), screen: p.screen.clone(), port: o.port, token: p.token.clone(), set: p.set.clone(),
-                events: Events.new(wall_ms()), poll, calls, out, helm, keeper, memory: Memory.open("${p.dir}/memory", wall_ms()),
+                events: Events.new(wall_ms()), poll, calls, out, helm, keeper, plugins: Plugins.open(PluginPlaces { dir: p.dir.clone(), home: p.home.clone(), workspace: p.set.text("workspace") }, mark_of(FROM_PLUGIN, 0), PluginLimits {}),
+                memory: Memory.open("${p.dir}/memory", wall_ms()),
                 quiet_since: now_ms(), learn_after: number_of(std.sys.Env.var("JARVIS_TEST_LEARN_MS") ?? "$IDLE_MS"),
             }
             for pid in end_old_processes(c.dir) { c.log("ended process $pid, which an earlier run left behind") }
+            c.write_base()
+            c.balance.peaks = load_peaks(c.dir)
+            c.balance.guard.cache = c.set.number("engine.cache_mib")
             c.load_journal()
             c.load_agents() ?? ()
             let url = "http://127.0.0.1:${o.port}/${if o.print_url { "?t=${p.token}" } else { "" }}"
@@ -177,6 +184,16 @@ fn run(o: Options, p: Prepared) -> u8 needs { World, std.sys.Signals, std.tasks.
 }
 
 const PING_MS: u64 = 15_000
+
+/// Once a second: settings that somebody changed in the file, and downloads.
+priv fn Core.look_around(mut c: Core) needs { World } {
+    if now_ms() < c.next_look { return }
+    c.next_look = now_ms() + 1000
+    let wrong: Vec<str> = []
+    if c.set.refresh(c.dir, mut wrong) { c.settings_changed() }
+    for w in wrong { c.log("settings.json: $w") }
+    for e in c.fetches.tend(c.dir) { c.tell("model", e) }
+}
 
 /// The loop that everything happens in.
 priv fn Core.serve(mut c: Core, listening: std.os.Fd, watcher: std.sys.SignalWatcher) needs { World, std.sys.Signals } fails { std.sys.IoError } {
@@ -206,6 +223,9 @@ priv fn Core.serve(mut c: Core, listening: std.os.Fd, watcher: std.sys.SignalWat
         c.on_engine()
         c.tend_checks()
         c.tend_jobs()
+        c.tend_plugins()
+        c.tend_guard()
+        c.look_around()
         c.tend_mic()
         c.tend_awake()
         c.tend_memory()
@@ -223,12 +243,17 @@ priv fn Core.serve(mut c: Core, listening: std.os.Fd, watcher: std.sys.SignalWat
 }
 
 /// How long nothing has to be looked at when nothing arrives.
-priv fn Core.rest_ms(c: Core) -> u64 { if !c.checks.is_empty() || c.quitting { 50 } else { c.keeper.rest_ms() } }
+priv fn Core.rest_ms(c: Core) -> u64 { if !c.checks.is_empty() || c.quitting { 50 } else { std.num.min(std.num.min(c.keeper.rest_ms(), c.plugins.rest_ms()), c.guard_rest()) } }
 
 /// Ends everything in good order.
 priv fn Core.quit(mut c: Core) needs { World } {
     c.quitting = true
+    // Who stands still can't end.
+    if c.mic.still { c.set_mic(false) }
+    for x in c.shells { let _ = signal_group(x.pid, CONT) }
     for x in c.checks { if x.pid > 0 { let _ = signal_group(x.pid, KILL) } }
+    c.plugins.close(mut c.poll)
+    c.fetches.stop_all()
     c.keeper.stop("Jarvis ends")
 }
 

@@ -1,0 +1,84 @@
+namespace engine
+
+// What the plugins of Jarvis take from ocb, through names of its own namespace, so that nothing in `ocb/` has to be changed:
+// reading skills, the words of MCP, the program that runs OpenCode plugins, curl's settings, and cutting long results.
+
+/// The skills in a folder.
+pub fn lent_skills(dir: str) -> Vec<SkillDef> needs { std.sys.Fs } {
+    let stamps: Vec<Stamp> = []
+    let out: Vec<SkillDef> = []
+    for path in skill_files(dir, mut stamps) { if read_skill(dir, path) is .Some((d, _)) { out.push(d.clone()) } }
+    out
+}
+
+/// The text of a skill below its head, and some of the files beside it.
+pub fn lent_skill_text(d: SkillDef) -> Option<(str, Vec<str>)> needs { std.sys.Fs } {
+    let (_, body) = read_skill("", d.path)?
+    let files: Vec<str> = []
+    if leaf_of(d.path) == "SKILL.md" {
+        let stamps: Vec<Stamp> = []
+        files = files_below(folder_of(d.path), false, { name, folder => if folder { !is_made(name) } else { name != "SKILL.md" && name != "plugin.json" } }, mut stamps)
+        files.truncate(SAMPLE)
+    }
+    .Some((body, files))
+}
+
+/// The number of the question that a message answers, or nothing when it is no answer.
+pub fn lent_answer_id(line: str) -> Option<u64> { answer_id(line) }
+
+/// The JSON of an answer's `result`, or what the other side says is wrong.
+pub fn lent_answer(line: str) -> Result<str, str> {
+    match read_answer(line) {
+        .Ok(x) => .Ok(x.clone()),
+        .Err(.Refused { code, message }) => .Err(if message.trim().is_empty() { "error $code" } else { message.trim() }),
+        .Err(_) => .Err("no answer"),
+    }
+}
+
+pub fn lent_version() -> str { MCP_VERSIONS[0].clone() }
+pub fn lent_knows_version(v: str) -> bool { is_known_version(v) }
+
+/// What an MCP tool came back with, cut to what fits. The whole of it is in a file then, which the text names.
+pub fn lent_mcp_result(result: str, data: str, lines: u64, bytes: u64) -> (str, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let o = mcp_outcome(std.json.Value.parse(result) ?? std.json.Value.Null, data, Room { lines, bytes })
+    let text = o.text.clone()
+    for f in o.files { text.push("\n[${f.mime} kept at ${blob_path(data, f.hash) ?? "?"}]") }
+    (text, o.failed)
+}
+
+pub fn lent_cut(text: str, data: str, lines: u64, bytes: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } { fit_output(text, data, Room { lines, bytes }) }
+
+/// The command that runs the host of OpenCode plugins, and the folder it keeps things in. It talks on its input and output.
+pub fn lent_host(home: str, data: str, env: std.sys.EnvMap) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let .Some((program, is_bun)) = find_runtime(home, env) else { return .Err("it needs Bun or Node 22.15, and neither was found") }
+    let script = write_host(data) catch { e => return .Err("the program that runs it can't be written: ${io_text(e)}") }
+    let out: Vec<str> = ["/bin/sh", "-c", OWN_CHANNELS, program]
+    let more: Vec<str> = if is_bun { ["--no-install", "--smol", script] } else { ["--no-warnings", "--optimize-for-size", script] }
+    out.append_move(more)
+    .Ok(out)
+}
+
+/// The command that looks at a package from npm, installing it without running anything of it.
+pub fn lent_package(home: str, data: str, env: std.sys.EnvMap, target: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let .Some((program, is_bun)) = find_runtime(home, env) else { return .Err("packages need Bun or Node with npm, and neither was found") }
+    let script = write_host(data) catch { e => return .Err("the program that gets it can't be written: ${io_text(e)}") }
+    .Ok([program, if is_bun { "--no-install" } else { "--no-warnings" }, script, "package", "{\"data\":${ocb.quote(plugin_data(data))},\"target\":${ocb.quote(target)},\"what\":\"add\"}"])
+}
+
+/// A POST of JSON to an MCP server as curl reads it from its input. Nothing of it stands in curl's arguments.
+pub fn lent_post(url: str, headers: Vec<str>, body: str, seconds: u64) -> str {
+    let ask = HttpAsk { url: url.clone(), headers: headers.clone(), idle_ns: seconds * 1_000_000_000 }
+    ask.body.push_str(body)
+    let out = std.bytes.Bytes.new()
+    out.push_str(http_config(ask))
+    out.push_str("json = \"")
+    http_quote(mut out, body)
+    out.push_str("\"\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Reads the head of a reply off the front of `raw`. False while it isn't all there.
+pub fn lent_head(mut raw: std.bytes.Bytes, mut head: HttpHead) -> bool { http_take_head(mut raw, mut head) }
+
+/// Whether a name of the environment is one that keys go by.
+pub fn lent_is_secret(name: str) -> bool { names_secret(name) || key_names().split(" ").any({ k => k == name }) }

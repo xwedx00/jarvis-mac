@@ -1,0 +1,13 @@
+{
+  "name": "web",
+  "version": "0.1.0",
+  "about": "Read a web page as clean text",
+  "kind": "program",
+  "command": ["python3", "main.py"],
+  "once": true,
+  "seconds": 40,
+  "tools": [
+    {"name": "read", "about": "The text of a page, without menus and scripts", "input": {"url": "text", "find?": "text: only the parts around these words", "links?": "yes/no: with the addresses of links"}}
+  ],
+  "may": {"net": true}
+}

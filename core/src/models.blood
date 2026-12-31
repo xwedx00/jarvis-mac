@@ -6,6 +6,8 @@ namespace jarvis
 
 pub struct Model {
     pub name: str
+    /// What the file calls itself.
+    pub title: str = ""
     /// `qwen4moe`, `dory2`, or `gguf` for everything else.
     pub family: str = "gguf"
     pub file: str
@@ -26,7 +28,7 @@ pub struct Model {
 
 pub fn models_file(dir: str) -> str { "$dir/models.json" }
 
-pub fn Model.json(m: Model) -> str { "{\"name\":${q(m.name)},\"family\":${q(m.family)},\"file\":${q(m.file)},\"source\":${q(m.source)},\"sha256\":${q(m.sha256)},\"bytes\":${m.bytes},\"engine\":${q(m.engine)},\"args\":${q_list(m.args)},\"kv_bytes\":${m.kv_bytes},\"kv_more\":${m.kv_more},\"context\":${m.context}}" }
+pub fn Model.json(m: Model) -> str { "{\"name\":${q(m.name)},\"title\":${q(m.title)},\"family\":${q(m.family)},\"file\":${q(m.file)},\"source\":${q(m.source)},\"sha256\":${q(m.sha256)},\"bytes\":${m.bytes},\"engine\":${q(m.engine)},\"args\":${q_list(m.args)},\"kv_bytes\":${m.kv_bytes},\"kv_more\":${m.kv_more},\"context\":${m.context}}" }
 
 pub fn load_models(dir: str) -> Vec<Model> needs { World } { read_models(read_or_empty(models_file(dir))) ?? [] }
 
@@ -36,6 +38,7 @@ priv fn read_models(raw: str) -> Vec<Model> fails { std.json.Bad } {
     let list = std.json.Cursor.new(raw).field("models")?
     while list.next_elem()? is .Some(c) {
         let m = Model { name: c.str_or("name", "")?, file: c.str_or("file", "")? }
+        m.title = c.str_or("title", "")?
         m.family = c.str_or("family", "gguf")?
         m.source = c.str_or("source", "")?
         m.sha256 = c.str_or("sha256", "")?
@@ -77,7 +80,7 @@ priv fn small_context(m: Model, s: Settings, lean: bool) -> u64 {
 ///
 /// The file is only mapped: llama.cpp gives the pages to the graphics chip without a copy (`newBufferWithBytesNoCopy`), so
 /// macOS can drop them without writing them to the swap. But on macOS 15 and later a "residency set" holds them in memory
-/// while the model works and for a while afterwards (ggml-metal-device.m, 180 s unless told otherwise; the keeper says 15).
+/// while the model works and for a while afterwards (ggml-metal-device.m, 180 s unless told otherwise; `small.keep_loaded_s` says 15).
 /// So the file counts in full while Dory is in use, and as available memory when it has had nothing to do for 15 s.
 pub fn Model.needs_mb(m: Model, s: Settings, lean: bool) -> u64 {
     let each = m.kv_bytes + (if s.flag("small.last_loop") { 0 } else { m.kv_more * (std.num.max(1, s.number("small.loops")) - 1) })
@@ -108,6 +111,11 @@ pub struct Manner {
     pub cache: u64 = 0
 }
 
+/// What the engines read from their environment: engine/docs/memory-and-speed.md, and ggml-metal-device.m of llama.cpp.
+pub fn Model.environment(m: Model, s: Settings) -> Vec<str> {
+    if m.engine == "smol" { ["SMOL_READ_AHEAD=${s.number("engine.read_ahead")}", "SMOL_SPIN=${if s.flag("engine.spin") { 1u64 } else { 0u64 }}"] } else { ["GGML_METAL_RESIDENCY_KEEP_ALIVE_S=${s.number("small.keep_loaded_s")}"] }
+}
+
 /// The command that starts the engine with this model.
 pub fn Model.command(m: Model, dir: str, s: Settings, port: u64, how: Manner) -> Vec<str> {
     let out: Vec<str> = []
@@ -115,14 +123,14 @@ pub fn Model.command(m: Model, dir: str, s: Settings, port: u64, how: Manner) ->
         let e = "$dir/bin/engine"
         out = ["$e/bin/smol-server", "-m", m.file.clone(), "--alias", m.name.clone(), "--host", "127.0.0.1", "--port", "$port", "--shader-dir", "$e/shaders",
             "--max-ctx", "${s.number("engine.context")}", "--ubatch", "${s.number("engine.batch")}", "--cache-mib", "${s.number("engine.cache_mib")}", "--io-threads", "${s.number("engine.io_threads")}",
-            "--kv-dir", "$dir/kv/${m.name}", "--kv-pool-mib", "${s.number("engine.kv_pool_mib")}", "--sessions", "${s.number("engine.sessions")}"]
+            "--kv-dir", "$dir/kv/${m.name}", "--kv-pool-mib", "${s.number("engine.kv_pool_mib")}", "--sessions", "${s.number("engine.sessions")}", "--routing", s.text("engine.routing")]
         if how.cache > 0 && how.cache < s.number("engine.cache_mib") { out.push("--cache-now-mib"); out.push("${how.cache}") }
     } else {
         // As in NVIDIA's model card for Apple Silicon, but for one conversation and little memory. The last three keep the
         // server from taking memory that it hasn't been given: no fitting, few snapshots, a small cache of old prompts.
         out = ["$dir/bin/dory/llama-server", "-m", m.file.clone(), "--alias", m.name.clone(), "--host", "127.0.0.1", "--port", "$port", "-ngl", "999", "--parallel", "1",
             "--ctx-size", "${small_context(m, s, how.lean)}", "--batch-size", "${std.num.max(512, s.number("small.batch"))}", "--ubatch-size", "${s.number("small.batch")}",
-            "--flash-attn", "on", "--no-context-shift", "--jinja", "--reasoning", if s.flag("small.reasoning") { "on" } else { "off" }, "--reasoning-format", "deepseek",
+            "--flash-attn", "on", "--no-context-shift", "--jinja", "--reasoning", if s.flag("small.reasoning") { "on" } else { "off" }, "--reasoning-format", "deepseek", "--reasoning-budget", if s.number("small.thinking_tokens") == 0 { "-1" } else { "${s.number("small.thinking_tokens")}" },
             "--temp", "${s.real("small.temperature")}", "--top-p", "${s.real("small.top_p")}", "--top-k", "0", "--min-p", "0", "--repeat-penalty", "1",
             "--fit", "off", "--ctx-checkpoints", "4", "--cache-ram", "${s.number("small.fold_cache_mb")}"]
         if m.family == "dory2" { for a in ["--override-kv", "dory2.num_loops=int:${std.num.clamp(how.loops, 1, 4)},dory2.recurrent_kv_cache_mode=str:${if s.flag("small.last_loop") { "last_loop" } else { "per_loop" }}"] { out.push(a.clone()) } }
@@ -261,7 +269,7 @@ struct Known { name: str, role: str, repo: str, file: str, bytes: u64, sha256: s
 const KNOWN: str = """
     qwen4 | big | bartowski/Qwen4-35B-A3B-GGUF | Qwen4-35B-A3B-IQ1_M.gguf | 21796426016 | a16b8c95fb3d27e26b787297d681d128304bc9b0a99c5e38ea22d2bcae123e28 | Qwen 4 35B-A3B. The usual one, and the only one that was measured on an M1 with 8 GB
     qwen4-iq2 | big | bartowski/Qwen4-35B-A3B-GGUF | Qwen4-35B-A3B-IQ2_M.gguf | 25523409184 | 14d5228fe61509f3d83d7fe9dcd7c472c43aa7aa146abaf5834f98088e89da98 | A little more exact, more reading from the SSD
-    qwen4-iq3 | big | bartowski/Qwen4-35B-A3B-GGUF | Qwen4-35B-A3B-IQ3_M.gguf | 31460774176 | 7f4388460e80d42742f1d91bd41b35e1e4a905ad704153584ae24f1d95417250 | More exact, clearly slower with 8 GB
+    qwen4-iq3 | big | bartowski/Qwen4-35B-A3B-GGUF | Qwen4-35B-A3B-IQ3_M.gguf | 31460774176 | 7f4388460e80d42742f1d91bd41b35e1e4a905ad704153584ae24f1d95417250 | More exact; with 8 GB probably slower, not measured
     qwen4-q4 | big | bartowski/Qwen4-35B-A3B-GGUF | Qwen4-35B-A3B-Q4_K_M.gguf | 37308182816 | e460b427a02773d2efb8f7c267460763333991ef46fb7e6db632894f7a2da3e7 | For Macs with 16 GB and more
     dory | small | JoaoZaokk/NVIDIA-Nemotron-Labs-Dory2.0-4B-LoopSafe-GGUF | Dory2.0-4B-LoopSafeV3-2p0GB.gguf | 2184753088 | abb1b1fce661ab5cd76a7983a2e0c2bcf7e379dfbacd893875aea036a410a720 | NVIDIA Dory 2.0 4B. The usual small one: least memory, fastest
     dory-2.4 | small | JoaoZaokk/NVIDIA-Nemotron-Labs-Dory2.0-4B-LoopSafe-GGUF | Dory2.0-4B-LoopSafeV3-2p4GB.gguf | 2679370688 | 53836b351dc3ec5941ffa9b27df282ddd38ae55645a9c067442bb1314d263aaa | Closer to the original, 470 MB more memory
@@ -377,7 +385,11 @@ priv fn escaped(path: str) -> str {
     std.text.from_utf8_lossy(b)
 }
 
-priv fn curl_words(url: str) -> Vec<str> { ["-fL", "-sS", "--proto", if url.starts_with("http://") { "=http,https" } else { "=https" }, "--connect-timeout", "20", "-A", "jarvis-models"] }
+priv fn curl_words(url: str) -> Vec<str> {
+    // Also after being sent on to another address. http is only possible for this computer itself, see `read_wanted`.
+    let ways = if url.starts_with("http://") { "=http,https" } else { "=https" }
+    ["-fL", "-sS", "--proto", ways.clone(), "--proto-redir", ways, "--connect-timeout", "20", "-A", "jarvis-models"]
+}
 
 /// Runs curl and calls `watch` once a second. The user's token for Hugging Face goes through its input, because everybody
 /// on the Mac can read the command lines of others. The answer is its exit code and what it complained about.
@@ -482,6 +494,7 @@ priv fn name_from(file: str, all: Vec<Model>) -> str {
 priv fn take_in(dir: str, file: str, source: str, sha256: str, mut all: Vec<Model>) -> Result<Model, str> needs { World } {
     let head = match head_of(file) { .Ok(h) => h.clone(), .Err(e) => { return .Err(e) } }
     let m = match describe(head) { .Ok(m) => m.clone(), .Err(e) => { return .Err("$file: $e") } }
+    m.title = head.name.clone()
     m.file = file.clone()
     m.source = source.clone()
     m.sha256 = sha256.clone()
@@ -512,6 +525,8 @@ priv fn select_model(dir: str, m: Model, role: Load) -> Result<(), str> needs { 
 priv fn add_model(dir: str, typed: str) -> Result<Model, str> needs { World } {
     let all = load_models(dir)
     make_private_dir("$dir/models") catch { std.sys.IoError { kind, .. } => return .Err("$dir/models: ${kind.message()}") }
+    // A backup needn't hold what can be fetched again.
+    if std.os.macos() { let cmd = std.sys.command("/usr/bin/tmutil"); std.sys.arg(mut cmd, "addexclusion"); std.sys.arg(mut cmd, "$dir/models"); let _ = (try std.sys.Process.run_status(cmd)).is_ok() }
     let (url, name, source, sha, bytes, hf) = ("", "", "", "", 0u64, false)
     match read_wanted(typed) {
         .Nothing(why) => { return .Err(why) },
@@ -639,11 +654,14 @@ pub fn models_command(home: str, args: Vec<str>) -> u8 needs { World } {
 
 priv fn complain(why: str) -> u8 needs { World } { std.sys.Stdio.eprintln("jarvis: $why"); 1 }
 
+/// Why a model can't have a role, or "".
+priv fn unfit(m: Model, role: Load) -> str { if role == .Small && m.engine == "smol" { "${m.name} is a Qwen 4 and can only be the large model" } else { "" } }
+
 priv fn finish_choice(dir: str, m: Model, role: Load) -> u8 needs { World } {
     let wrong: Vec<str> = []
     let s = load_settings(dir, mut wrong)
     if role == .Big && m.engine != "smol" { std.sys.Stdio.eprintln("jarvis: ${m.name} isn't a Qwen 4; as the large model it has to fit into memory as a whole (${m.needs_mb(s, false)} MB)") }
-    if role == .Small && m.engine == "smol" { return complain("${m.name} is a Qwen 4 and can only be the large model") }
+    if !unfit(m, role).is_empty() { return complain(unfit(m, role)) }
     if role != .None { if select_model(dir, m, role) is .Err(e) { return complain(e) } }
     out_line("${m.name} is ready${match role { .Big => " and is the large model", .Small => " and is the small model", .None => ". To use it: jarvis models use ${m.name}" }}")
     0
@@ -664,24 +682,26 @@ priv fn list_models(dir: str, json: bool) needs { World } {
 
 priv fn list_known() needs { World } { for k in known() { out_line("${k.name}   (${k.role}, ${size_words(k.bytes)})\n    ${k.about}\n    ${k.repo}:${k.file}") } }
 
-priv fn remove_model(dir: str, name: str) -> u8 needs { World } {
+/// Takes a model out of the list, with its file when Jarvis has fetched it. Says what it did.
+priv fn drop_model(dir: str, name: str, mut s: Settings) -> Result<str, str> needs { World } {
     let all = load_models(dir)
-    let .Some(i) = (all.find_index { m => m.name == name }) else { return complain("there is no model $name") }
+    let .Some(i) = (all.find_index { m => m.name == name }) else { return .Err("there is no model $name") }
     let m = all[i].clone()
     let left = [x.clone() for x in all if x.name != name]
-    if store_models(dir, left) is .Err(e) { return complain(e) }
+    if store_models(dir, left) is .Err(e) { return .Err(e) }
+    for key in ["model.big", "model.small"] { if s.text(key) == name { let _ = s.change(dir, "{${q(key)}:null}") } }
+    for a in m.args { if a.starts_with("$dir/models/") && a.ends_with(".jinja") { std.sys.Fs.remove(a) ?? () } }
+    if m.source.is_empty() || !m.file.starts_with("$dir/models/") { return .Ok("$name is out of the list. Its file stays: ${m.file}") }
+    std.sys.Fs.remove(m.file) ?? ()
+    std.sys.Fs.remove(pack_of(m.file)) ?? ()
+    std.sys.Fs.remove_tree("$dir/kv/$name") ?? ()
+    .Ok("$name is deleted, ${size_words(m.bytes)} are free again")
+}
+
+priv fn remove_model(dir: str, name: str) -> u8 needs { World } {
     let wrong: Vec<str> = []
     let s = load_settings(dir, mut wrong)
-    for key in ["model.big", "model.small"] { if s.text(key) == name { let _ = s.change(dir, "{${q(key)}:null}") } }
-    let ours = !m.source.is_empty() && m.file.starts_with("$dir/models/")
-    for a in m.args { if a.starts_with("$dir/models/") && a.ends_with(".jinja") { std.sys.Fs.remove(a) ?? () } }
-    if ours {
-        std.sys.Fs.remove(m.file) ?? ()
-        std.sys.Fs.remove(pack_of(m.file)) ?? ()
-        std.sys.Fs.remove_tree("$dir/kv/$name") ?? ()
-        out_line("$name is deleted, ${size_words(m.bytes)} are free again")
-    } else { out_line("$name is out of the list. Its file stays: ${m.file}") }
-    0
+    match drop_model(dir, name, mut s) { .Ok(said) => { out_line(said); 0 }, .Err(e) => complain(e) }
 }
 
 priv fn check_models(dir: str, deep: bool) -> u8 needs { World } {
@@ -769,4 +789,119 @@ What is there now: `$dir/bin/jarvis models list`. Settings of the engines: `$dir
 priv fn mac_words() -> str needs { World } {
     let s = Sensor {}
     "${(s.read([], "/").total_mb + 512) / 1024} GB"
+}
+
+// --- For the screen ---
+
+/// A download that runs as a program of its own, `jarvis models add`, so that nothing here ever waits for it.
+struct Fetch {
+    pid: i32
+    from: str
+    role: str
+    log: str
+    name: str = ""
+    bytes: u64 = 0
+    progress: u64 = 0
+    /// Why it ended, when it wasn't for a good reason.
+    fault: str = ""
+    told: str = ""
+}
+
+pub struct Fetches { all: Vec<Fetch> = [], count: u64 = 0 }
+
+/// The fields of the event `model`.
+priv fn event_of(name: str, state: str, progress: u64) -> str { "\"name\":${q(name)},\"state\":\"$state\",\"progress\":$progress" }
+
+pub fn Fetches.is_busy(f: Fetches) -> bool { f.all.any({ x => x.pid != 0 }) }
+
+priv fn Fetches.begin(mut f: Fetches, dir: str, from: str, role: str) -> Result<(), str> needs { World } {
+    if from.is_empty() { return .Err("name a model: a repository of Hugging Face, an address, or a file") }
+    if read_wanted(from) is .Nothing(why) { return .Err(why) }
+    if f.all.any({ x => x.pid != 0 && x.from == from }) { return .Err("that is being fetched already") }
+    f.all.retain { x => x.from != from }
+    make_private_dir("$dir/models") ?? ()
+    f.count += 1
+    let log = "$dir/models/.fetch-${f.count}.log"
+    let argv: Vec<str> = [std.sys.Process.self_path() ?? "jarvis", "models", "add", from.clone()]
+    if role is "big" | "small" { argv.push("--as=$role") }
+    let child = start(Start { argv, env: ["JARVIS_HOME=$dir"], log: log.clone() }) catch { std.os.Errno { code } => return .Err("the download can't be started: ${std.sys.io_of(code, "").kind.message()}") }
+    note_process(dir, child.pid)
+    // Until the program has said which file it is, it is called by what was asked for.
+    let name = match read_wanted(from) { .Repo { file, repo, .. } if file.is_empty() => last_part(repo), .Repo { file, .. } => last_part(file), .Address(a) => last_part(a[..a.find("?") ?? a.len()].clone()), .File(p) => last_part(p), .Nothing(_) => from.clone() }
+    f.all.push(Fetch { pid: child.pid, from: from.clone(), role: role.clone(), log, name })
+    .Ok(())
+}
+
+/// Looks how far the downloads are. The answer are the fields of `model` events. Call it once a second.
+pub fn Fetches.tend(mut f: Fetches, dir: str) -> Vec<str> needs { World } {
+    let out: Vec<str> = []
+    let done: Vec<str> = []
+    for x in mut f.all {
+        if x.pid == 0 { continue }
+        let lines = [l.trim() for l in tail(read_or_empty(x.log), 2000).split("\n") if !l.trim().is_empty()]
+        for l in lines {
+            if l.contains(" %)") { let at = l.rfind("(") ?? continue; let words = l[at + 1..].clone().split(" "); x.progress = number_of(words[0]) }
+        }
+        let ended = reap(x.pid)
+        if ended is .Some(how) {
+            forget_process(dir, x.pid)
+            x.pid = 0
+            std.sys.Fs.remove(x.log) ?? ()
+            if how is .Code { code: 0 } { done.push(x.from.clone()) }
+            else if x.fault.is_empty() { x.fault = if lines.is_empty() { "the download failed" } else { lines[lines.len() - 1].replace("jarvis: ", "") } }
+        }
+        let now = event_of(x.name, if x.pid != 0 { "downloading" } else if x.fault.is_empty() { "asleep" } else { "missing" }, if ended is .Some(.Code { code: 0 }) { 100 } else { x.progress })
+        if now != x.told { x.told = now.clone(); out.push(now) }
+    }
+    // What has come is in the list of models now.
+    f.all.retain { x => !done.contains(x.from) }
+    out
+}
+
+/// Ends all downloads. What has come stays, and goes on with the next try.
+pub fn Fetches.stop_all(mut f: Fetches) needs { World } { for x in f.all { if x.pid != 0 { let _ = signal_group(x.pid, TERM) } } }
+
+/// The answer to `GET /models`.
+pub fn models_page(dir: str, s: Settings, k: Keeper, f: Fetches) -> str needs { World } {
+    let all = load_models(dir)
+    let (big, small) = (model_for(all, s, .Big), model_for(all, s, .Small))
+    let out: Vec<str> = []
+    for m in all {
+        let role = if big is .Some(b) && b.name == m.name { "big" } else if small is .Some(b) && b.name == m.name { "small" } else { "" }
+        let has = length_of(m.file)
+        let mine = k.model == m.name && k.part != .Off
+        let state = if has != m.bytes { "missing" } else if mine && k.is_ready() { "ready" } else if mine && k.part == .Starting { "loading" } else { "asleep" }
+        let note = if has != m.bytes { if has == 0 { "The file isn't there any more." } else { "The file isn't complete." } } else if m.engine == "smol" { "Reads its experts from the SSD." } else { "Needs about ${m.needs_mb(s, false)} MB of memory." }
+        out.push("{\"name\":${q(m.name)},\"title\":${q(if m.title.is_empty() { m.name.clone() } else { m.title.clone() })},\"family\":${q(m.family)},\"file\":${q(m.file)},\"bytes\":${m.bytes},\"role\":\"$role\",\"engine\":${q(m.engine)},\"state\":\"$state\",\"progress\":100,\"note\":${q(note)}}")
+    }
+    for x in f.all { out.push("{\"name\":${q(x.name)},\"title\":${q(x.name)},\"family\":\"\",\"file\":\"\",\"bytes\":0,\"role\":${q(x.role)},\"engine\":\"\",\"state\":\"${if x.pid != 0 { "downloading" } else { "missing" }}\",\"progress\":${x.progress},\"note\":${q(if x.fault.is_empty() { "From ${x.from}" } else { x.fault.clone() })}}") }
+    let good = ["{\"title\":${q(z.file.replace(".gguf", ""))},\"address\":${q("${z.repo}:${z.file}")},\"bytes\":${z.bytes},\"why\":${q(z.about)}}" for z in known()]
+    "{\"models\":[${std.text.join(out, ",")}],\"known\":[${std.text.join(good, ",")}],\"prompt\":${q(prompt_text(dir))}}"
+}
+
+/// `POST /models`. An error is a sentence for the user.
+pub fn models_do(dir: str, mut s: Settings, k: Keeper, mut f: Fetches, body: str) -> Result<str, str> needs { World } {
+    let name = field_text(body, "name")
+    let role = field_text(body, "role")
+    match field_text(body, "do") {
+        "add" => match f.begin(dir, field_text(body, "from"), role) { .Ok(_) => .Ok("{\"ok\":true}"), .Err(e) => .Err(e) },
+        "stop" => {
+            for x in mut f.all { if x.name == name && x.pid != 0 { x.fault = "Stopped. It goes on where it was when you add it again."; let _ = signal_group(x.pid, TERM); return .Ok("{\"ok\":true}") } }
+            .Err("$name isn't being fetched")
+        },
+        "use" => {
+            let all = load_models(dir)
+            let .Some(i) = (all.find_index { m => m.name == name }) else { return .Err("there is no model $name") }
+            let .Some(to) = role_of(role) else { return .Err("the role is big or small") }
+            if !unfit(all[i], to).is_empty() { return .Err(unfit(all[i], to)) }
+            match s.change(dir, "{${q(if to == .Big { "model.big" } else { "model.small" })}:${q(name)}}") { .Ok(_) => .Ok("{\"ok\":true}"), .Err(e) => .Err(e) }
+        },
+        "remove" => {
+            // A download that failed is only a line.
+            if f.all.any({ x => x.name == name && x.pid == 0 }) { f.all.retain { x => x.name != name || x.pid != 0 }; return .Ok("{\"ok\":true}") }
+            if k.model == name && k.part != .Off { return .Err("$name is loaded right now. Choose another model or let it sleep first") }
+            match drop_model(dir, name, mut s) { .Ok(_) => .Ok("{\"ok\":true}"), .Err(e) => .Err(e) }
+        },
+        _ => .Err("I don't know what to do with that"),
+    }
 }

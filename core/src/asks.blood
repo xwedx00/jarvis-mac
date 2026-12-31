@@ -45,6 +45,8 @@ pub fn Ask.understand(a: Ask, words: str) -> Option<Decision> {
         if w is "no" | "nope" | "no thanks" | "no, thanks" | "don't" | "don't do it" | "no don't" | "no, don't" | "deny" { return .Some(Decision { key: "no" }) }
         return .None
     }
+    // Who asks back or gives an order means something else.
+    if words.trim().ends_with("?") { return .None }
     let names: Vec<str> = ["one", "two", "three", "four", "five", "six"]
     let order: Vec<str> = ["first", "second", "third", "fourth", "fifth", "sixth"]
     for i in 0..a.options.len() {

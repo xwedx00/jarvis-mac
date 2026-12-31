@@ -5,11 +5,62 @@ namespace jarvis
 pub fn Core.on_news(mut c: Core, news: Vec<News>) needs { World } {
     for n in news {
         match n {
-            .Ready(name) => { c.loaded = ""; c.tell("guard", "\"level\":\"free\",\"action\":\"ready\",\"why\":${q("$name is ready")}") },
+            .Ready(name) => { c.model_changed(name); c.loaded = ""; c.tell("guard", "\"level\":\"free\",\"action\":\"ready\",\"why\":${q("$name is ready")}") },
             .Down(why) => { c.loaded = ""; c.log(why) },
             .Failed(why) => c.engine_failed(why),
             .Gone => { c.loaded = "" },
         }
+    }
+}
+
+/// The user wants this model now, or none. The guard may change it again when the memory asks for it.
+pub fn Core.load_by_hand(mut c: Core, role: str) -> Result<(), str> needs { World } {
+    let load: Load = match role { "big" => .Big, "small" => .Small, "none" => .None, _ => { return .Err("the role is big, small or none") } }
+    if load != .None && model_for(load_models(c.dir), c.set, load).is_none() { return .Err("there is no $role model yet") }
+    c.rested = load == .None
+    c.keeper.use_model(load, loops_for(c.set, c.balance.now, false), false, "you chose it")
+    .Ok(())
+}
+
+const SAID_KEPT: u64 = 8
+
+/// Keeps the last things that were said with an agent.
+pub fn Core.note_said(mut c: Core, i: u64, who: str, text: str) {
+    if text.trim().is_empty() { return }
+    c.agents[i].said.push((who.clone(), head(text.trim(), 3000)))
+    if c.agents[i].said.len() > SAID_KEPT { let _ = c.agents[i].said.remove(0) ?? return }
+}
+
+/// Another model answers now. It can't read what the last one had in its memory, so each conversation that goes on begins
+/// anew with a short hand-over that the program writes.
+priv fn Core.model_changed(mut c: Core, name: str) needs { World } {
+    let now = c.keeper.load()
+    let before = c.served
+    c.served = now
+    if before == .None || before == now { return }
+    for i in 0..c.agents.len() {
+        let a = c.agents[i].clone()
+        if a.bare || a.over || a.ended || a.said.is_empty() { continue }
+        let state: Vec<str> = []
+        if a.is_main() { for x in c.journal.jobs { if !x.is_over() { state.push("${x.id} (${x.state.name()}): ${one_line(x.text, 120)}") } } }
+        if !a.files.is_empty() { state.push("${if before == .Small { "The small model changed these files, look them over: " } else { "Changed: " }}${std.text.join(a.files, ", ")}") }
+        for s in c.shells { if s.agent == a.id { state.push("runs in the background: ${one_line(s.text, 120)}") } }
+        let task = ""
+        for s in a.said { if s.0 == "user" { task = s.1.clone() } }
+        if !a.job.is_empty() { task = a.task.clone() }
+        let open = ["${r.name} ${head(r.args, 200)}" for r in a.runs]
+        let text = Handover { task, state, said: a.said.clone(), open }.text(if a.words { 400 } else { 1500 })
+        if !a.busy { c.agents[i].hand_over = text; c.agents[i].stale = true; continue }
+        // It stood in line for the model. The new conversation goes on in its place.
+        c.log("$name takes over ${a.id}")
+        let old = a.sid.clone()
+        c.call("post", "/api/session/$old/interrupt", "", .Nothing)
+        c.agents[i].sid = new_sid()
+        c.agents[i].runs = []
+        if !a.job.is_empty() { c.agents[i].attempt = c.journal.start(a.job); c.write_journal() }
+        c.open_session(i)
+        c.prompt(i, "$text\nGo on now.")
+        c.agents[i].words = a.words
     }
 }
 
@@ -31,8 +82,11 @@ priv fn Core.engine_failed(mut c: Core, why: str) needs { World } {
     }
 }
 
-pub fn Core.wake_model(mut c: Core, why: str) {
-    c.keeper.set_cache(c.set.number("engine.cache_mib"))
+pub fn Core.wake_model(mut c: Core, why: str) needs { World } {
+    // As much as there is room for now. The guard lets it grow later.
+    let r = made_up(c.balance.sensor.read([], c.dir))
+    let l = c.limits(c.work(now_ms()))
+    c.keeper.set_cache(if l.on { c.balance.guard.first_cache(r, l) } else { c.set.number("engine.cache_mib") })
     c.keeper.use_model(.Big, 0, false, why)
 }
 

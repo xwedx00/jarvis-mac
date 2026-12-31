@@ -477,7 +477,10 @@ priv fn Gathering.note_marks(mut g: Gathering, v: std.json.Value, s: Sources, to
 priv fn read_places(place: Place, env: std.sys.EnvMap) -> Reading needs { std.sys.Fs } {
     let g = Reading { top: repository_of(place.root) }
     let named = false
+    // Ours: only the program's own settings count. Those of a project could switch its questions off.
+    let only = if env.get("JARVIS_SETTINGS_ONLY").is_some() { own_folder(env, place.home) } else { "" }
     for s in shelves(place.root, place.home, env) {
+        if !only.is_empty() && s.path != only { continue }
         for name in ["opencode.json", "opencode.jsonc"] { g.read_file("${s.path}/$name", s.voice) }
         if s.folder { g.read_folder(s) }
         // The file named by hand comes after the person's own and before the project's.

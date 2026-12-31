@@ -4,10 +4,25 @@ namespace jarvis
 // into ours.
 
 /// The settings that the engine reads, in OpenCode's form.
-pub fn base_settings(engine_url: str, effort: str, context: u64) -> str {
-    let free = "{\"*\":\"allow\",\"~/.ssh/**\":\"ask\",\"~/.jarvis/**\":\"ask\",\".git/**\":\"ask\",\"**/.git/**\":\"ask\"}"
-    "{\"model\":\"jarvis/local\",\"snapshot\":false,\"compaction\":{\"auto\":false},\"provider\":{\"jarvis\":{\"name\":\"This Mac\",\"npm\":\"@ai-sdk/openai-compatible\",\"options\":{\"baseURL\":${q("$engine_url/v1")},\"apiKey\":\"local\"},\"models\":{\"local\":{\"name\":\"Local\",\"limit\":{\"context\":$context,\"output\":8192},\"options\":{\"reasoningEffort\":${q(effort)}}}}}},\"permission\":{\"*\":\"allow\",\"bash\":\"ask\",\"external_directory\":\"ask\",\"read\":$free,\"edit\":$free}}"
+pub fn base_settings(dir: str, engine_url: str, effort: str, big: u64, small: u64) -> str {
+    // The last rule that fits counts. Long results of tools are kept in a folder that the model may read.
+    let kept = "$dir/ocb/tool-output"
+    let guarded = "\"*\":\"allow\",\"~/.ssh/**\":\"ask\",\"~/.jarvis/**\":\"ask\",${q("$dir/**")}:\"ask\",\".git/**\":\"ask\",\"**/.git/**\":\"ask\""
+    "{\"model\":\"jarvis/big\",\"tool_output\":{\"max_lines\":400,\"max_bytes\":6144},\"snapshot\":false,\"compaction\":{\"auto\":false},\"provider\":{\"jarvis\":{\"name\":\"This Mac\",\"npm\":\"@ai-sdk/openai-compatible\",\"options\":{\"baseURL\":${q("$engine_url/v1")},\"apiKey\":\"local\"},\"models\":{\"big\":{\"name\":\"Large\",\"limit\":{\"context\":$big,\"output\":8192},\"options\":{\"reasoningEffort\":${q(effort)}}},\"small\":{\"name\":\"Small\",\"limit\":{\"context\":$small,\"output\":4096}}}}},\"permission\":{\"*\":\"allow\",\"bash\":\"ask\",\"external_directory\":{\"*\":\"ask\",${q("$kept/*")}:\"allow\"},\"read\":{$guarded,${q("$kept/*")}:\"allow\"},\"edit\":{$guarded}}}"
 }
+
+/// Writes those settings anew. The engine looks at the file before each piece of work.
+pub fn Core.write_base(mut c: Core) needs { World } {
+    let text = base_settings(c.dir, c.keeper.url, c.set.text("model.effort"), c.set.number("engine.context"), c.set.number("small.context"))
+    c.helm.set_shell_limits(c.set.number("commands.seconds") * 1000, c.set.number("commands.most_seconds") * 1000)
+    c.memory.limits = MemoryLimits { lines: c.number_or("memory.hint_lines", 4), tokens: c.number_or("memory.hint_tokens", 120) }
+    if text == c.base_text { return }
+    c.base_text = text
+    write_private("${c.dir}/config/opencode/opencode.json", std.bytes.of_str(c.base_text)) ?? ()
+}
+
+/// A setting that the table may not have yet.
+pub fn Core.number_or(c: Core, key: str, usual: u64) -> u64 { if c.set.rule(key).is_some() { c.set.number(key) } else { usual } }
 
 pub fn text_in(v: std.json.Value, key: str) -> str { ocb.text_at(v, key) }
 
@@ -77,6 +92,7 @@ priv fn Core.on_event(mut c: Core, kind: str, found: Option<view std.json.Value>
         "session.execution.started" => { c.agents[i].busy = true; c.agents[i].doing = .InLine; c.store_agent(i) },
         "session.step.started" => {
             c.agents[i].speaks_up = false
+            c.agents[i].muted = false
             c.agents[i].doing = .Thinking
             c.agents[i].began = now_ms()
             c.agents[i].first = 0
@@ -88,12 +104,13 @@ priv fn Core.on_event(mut c: Core, kind: str, found: Option<view std.json.Value>
             let delta = text_in(d, "delta")
             let thinks = kind == "session.reasoning.delta"
             if c.agents[i].bare { if !thinks { c.agents[i].text.push(delta) }; return }
+            if c.agents[i].muted { return }
             c.tell("text", "\"id\":${q(id)},\"delta\":${q(delta)}${if thinks { ",\"think\":true" } else { "" }}")
             if thinks { return }
             c.agents[i].text.push(delta)
             if id == "main" { for s in c.agents[i].speech.feed(delta) { c.say(s) } }
         },
-        "session.step.streamed" => { if id == "main" { for s in c.agents[i].speech.finish() { c.say(s) } } },
+        "session.step.streamed" => { if id == "main" && !c.agents[i].muted { for s in c.agents[i].speech.finish() { c.say(s) } } },
         "session.step.cut" => { c.agents[i].doing = .InLine },
         "session.step.ended" => c.on_step_ended(i, d),
         "session.tool.input.started" => { c.agents[i].runs.push(ToolRun { call: text_in(d, "id"), name: tool_said(text_in(d, "name")), began: now_ms() }) },
@@ -137,6 +154,7 @@ priv fn tool_said(name: str) -> str { if name is "shell" | "bash" { "run" } else
 priv fn Core.on_step_ended(mut c: Core, i: u64, d: std.json.Value) needs { World } {
     let now = now_ms()
     c.agents[i].turns += 1
+    c.agents[i].alone += 1
     let first = if c.agents[i].first == 0 { now } else { c.agents[i].first }
     let (read, reused, wrote): (u64, u64, u64) = if d.get_view("tokens") is .Some(t) {
         (ocb.num_at(t, "input"), if t.get_view("cache") is .Some(k) { ocb.num_at(k, "read") } else { 0 }, ocb.num_at(t, "output") + ocb.num_at(t, "reasoning"))
@@ -144,6 +162,12 @@ priv fn Core.on_step_ended(mut c: Core, i: u64, d: std.json.Value) needs { World
     c.agents[i].tokens = read + reused + wrote
     c.agents[i].words = false
     if c.agents[i].bare { return }
+    if c.agents[i].alone >= c.set.number("scheduler.most_turns") {
+        let sid = c.agents[i].sid.clone()
+        c.call("post", "/api/session/$sid/interrupt", "", .Nothing)
+        c.fail_agent(i, "It took ${c.agents[i].alone} turns without coming to an end.")
+    }
+    c.note_speed(wrote, now.saturating_sub(first))
     c.tell("turn", "\"id\":${q(c.agents[i].id)},\"read\":$read,\"reused\":${if reused == 0 { "null" } else { "$reused" }},\"wrote\":$wrote,\"read_ms\":${first.saturating_sub(c.agents[i].began)},\"write_ms\":${now.saturating_sub(first)}")
 }
 
@@ -204,13 +228,19 @@ priv fn Core.on_rest(mut c: Core, i: u64, why: str) needs { World } {
     c.agents[i].last = wall_ms()
     c.store_agent(i)
     if c.agents[i].bare { c.learned(i, why.is_empty()); return }
+    c.note_said(i, if c.agents[i].is_main() { "Jarvis" } else { "you" }, c.agents[i].text.clone())
     if c.agents[i].is_main() { c.note_answer(i); c.end_speech() } else { c.helper_rests(i, why) }
 }
 
 priv fn Core.on_shell(mut c: Core, kind: str, d: std.json.Value) needs { World } {
     if kind != "shell.created" {
         let id = text_in(d, "id")
-        for s in c.shells { if s.id == id { forget_process(c.dir, s.pid) } }
+        for s in c.shells.clone() {
+            if s.id != id { continue }
+            forget_process(c.dir, s.pid)
+            c.drop_ask("stuck:${s.pid}")
+            if s.peak > 0 && c.agent_at(s.agent) is .Some(i) { c.balance.peaks.note(c.dir, c.agents[i].workspace, s.text, s.peak) }
+        }
         c.shells.retain { s => s.id != id }
         return
     }
@@ -220,7 +250,9 @@ priv fn Core.on_shell(mut c: Core, kind: str, d: std.json.Value) needs { World }
     if pid <= 1 { return }
     let server = if info.get_view("metadata") is .Some(m) { ocb.flag_at(m, "background") } else { false }
     if c.mic.still && !server { let _ = signal_group(pid, STOP); c.mic.stopped.push(pid) }
-    c.shells.push(Shell { server, id: text_in(info, "id"), agent: if c.agent_of(sid) is .Some(i) { c.agents[i].id.clone() } else { "" }, pid, text: text_in(info, "command"), began: now_ms() })
+    let known = c.expected.find_index({ e => e.0 == text_in(info, "id") })
+    let expected = if known is .Some(k) { let e = c.expected.remove(k) ?? ("", 0); e.1 } else { 0 }
+    c.shells.push(Shell { server, used: now_ms(), expected, id: text_in(info, "id"), agent: if c.agent_of(sid) is .Some(i) { c.agents[i].id.clone() } else { "" }, pid, text: text_in(info, "command"), began: now_ms() })
     note_process(c.dir, pid)
     // The user spoke just before it began: their words don't wait for it.
     if c.agent_of(sid) is .Some(i) && c.agents[i].speaks_up { c.call("post", "/api/session/$sid/background", "", .Nothing) }
@@ -232,8 +264,9 @@ priv fn Core.on_permission(mut c: Core, d: std.json.Value) needs { World } {
     let (request, sid, action) = (text_in(d, "id"), text_in(d, "sessionID"), text_in(d, "action"))
     let i = c.agent_of(sid) ?? return
     let things = std.text.join(ocb.texts_at(d, "resources"), "\n")
+    let low = std.text.lower(things)
     let command = if d.get_view("metadata") is .Some(m) { text_in(m, "command") } else { "" }
-    let guarded = things.contains("/.ssh") || things.contains("/.jarvis") || is_inside(things, c.dir)
+    let guarded = low.contains("/.ssh") || low.contains("/.jarvis") || low.contains(std.text.lower(c.dir))
     let strict = if action is "shell" | "bash" { never_free(if command.is_empty() { things } else { command }, c.agents[i].workspace, c.home) } else if guarded { "Needs your yes every time: a protected folder" } else { "" }
     if c.set.text("mode") == "auto" && strict.is_empty() { c.call("post", "/api/session/$sid/permission/$request/reply", "{\"decision\":\"once\"}", .Nothing); return }
     let save = ocb.texts_at(d, "save")
@@ -265,6 +298,12 @@ pub fn Core.answer(mut c: Core, n: u64, d: Decision) -> bool needs { World } {
     let k = c.asks.find_index({ a => a.n == n }) ?? return false
     let a = c.asks.remove(k) ?? return false
     c.tell("asked", "\"ask\":$n,\"yes\":${d.yes},\"key\":${q(d.key)},\"text\":${q(d.text)}")
+    if a.call.starts_with("stuck:") { c.answer_stuck(number_of(a.call[6..]).to_i32(), d.yes); return true }
+    if a.call.starts_with("plugin ") {
+        if c.agent_at(a.agent) is .Some(i) && c.agents[i].doing == .Asking { c.agents[i].doing = .Tool }
+        let _ = c.plugins.answer(a.call, d.yes, d.always)
+        return true
+    }
     if a.call.starts_with("forget:") { if c.agent_at(a.agent) is .Some(i) { c.agents[i].doing = .Tool; c.forget_now(i, a.call[7..].clone(), d.yes) }; return true }
     if a.call.starts_with("check:") { let id = a.call[6..].clone(); if d.yes { c.run_check(id) } else { c.end_check(id, false, "", "The user didn't let the check run.") }; return true }
     let i = c.agent_at(a.agent) ?? return true
@@ -289,6 +328,7 @@ pub fn Core.answer(mut c: Core, n: u64, d: Decision) -> bool needs { World } {
 priv fn Core.on_host_call(mut c: Core, x: engine.HelmCall) needs { World } {
     let i = c.agent_of(x.sid) ?? return
     match x.name {
+        "use" => c.plugins.use_it(x.sid, x.call, x.args),
         "recall" => c.recall_tool(i, x),
         "helper" => c.helper_tool(i, x),
         "finish" => c.finish_tool(i, x),
@@ -334,7 +374,7 @@ pub fn Core.think(mut c: Core) needs { World } {
         if ready[k].words && c.agent_of(holder) is .Some(h) && !c.agents[h].words && !c.agents[h].is_main() { c.call("post", "/api/session/$holder/cut", "", .Nothing) }
         return
     }
-    if !c.keeper.is_ready() { if c.keeper.load() == .None && !c.quitting { c.wake_model("somebody wants an answer") }; return }
+    if !c.keeper.is_ready() { if c.keeper.load() == .None && !c.quitting && !c.rested { c.wake_model("somebody wants an answer") }; return }
     let id = c.agents[who[k]].id.clone()
     if c.loaded != id { c.loaded = id; c.in_a_row = 0 }
     c.in_a_row += 1

@@ -23,14 +23,18 @@ priv struct HelmState {
     held: Vec<str> = []
     all_held: bool = false
     calls: Vec<HelmCall> = []
-    /// Why the model can't be asked at all, or "".
-    closed: str = ""
+    starters: Vec<Starter> = []
+    /// How long a command may take unless it asks for more, and the most it may ask for, in milliseconds.
+    shell_ms: u64 = DEFAULT_TIMEOUT_MS
+    shell_most_ms: u64 = MAX_TIMEOUT_MS
 }
 
 pub struct Helm {
     priv state: std.sync.Mutex<HelmState>
     /// One for each slot, rung when something here may have changed for its session.
     priv bells: Vec<std.sync.Semaphore>
+    /// For commands that wait for their start.
+    priv begins: std.sync.Semaphore
 }
 
 pub const CUT: str = "Another conversation needs the model first."
@@ -38,16 +42,23 @@ pub const CUT: str = "Another conversation needs the model first."
 pub fn Helm.new() -> Helm {
     let bells: Vec<std.sync.Semaphore> = []
     for _ in 0..64u64 { bells.push(std.sync.Semaphore.new(0)) }
-    Helm { state: std.sync.Mutex.new(HelmState {}), bells }
+    Helm { state: std.sync.Mutex.new(HelmState {}), bells, begins: std.sync.Semaphore.new(0) }
 }
 
 pub fn Helm.close(move h: Helm) { let Helm { state, .. } = move h; let _ = std.sync.Mutex.into_inner(move state) }
 
-priv fn Helm.ring_all(h: Helm) { for i in 0..h.bells.len() { h.bells[i].release(1) } }
+priv fn Helm.ring_all(h: Helm) { for i in 0..h.bells.len() { h.bells[i].release(1) }; h.begins.release(8) }
 
 // --- For the program ---
 
 pub fn Helm.set_profile(h: Helm, p: Profile) { h.state.with { mut s => s.profiles.retain { x => x.sid != p.sid }; s.profiles.push(p.clone()) } }
+
+pub fn Helm.set_shell_limits(h: Helm, usual_ms: u64, most_ms: u64) { h.state.with { mut s => s.shell_ms = usual_ms; s.shell_most_ms = most_ms } }
+
+fn Hub.shell_limits(h: Hub) -> (u64, u64) { if h.setup.helm is .Some(helm) { helm.state.with({ mut s => (s.shell_ms, s.shell_most_ms) }) } else { (DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS) } }
+
+/// Forgets a session that is over.
+pub fn Helm.drop_session(h: Helm, sid: str) { h.state.with { mut s => s.profiles.retain { x => x.sid != sid }; s.held.retain { x => x != sid } } }
 
 /// The sessions that wait for the model, and who has it.
 pub fn Helm.line(h: Helm) -> (Vec<InLine>, str) { h.state.with { mut s => (s.line.clone(), s.holder.clone()) } }
@@ -143,4 +154,45 @@ fn Hub.run_host_tool(h: Hub, r: Run, c: Asked, args: std.json.Value) -> Ended ne
         let _ = helm.bells[r.slot].acquire_timeout(1, std.time.millis(250))
     }
     Ended.stopped(INTERRUPTED)
+}
+
+// --- Room before a command starts ---
+
+/// A command that wants to start.
+pub struct Starter { pub id: str, pub sid: str, pub command: str, pub cwd: str, pub server: bool, pub since: u64, pub taken: bool = false, pub word: Option<StartWord> = .None }
+
+/// What the program says to it: whether it may, what goes in front of it, and what it finds in its environment.
+pub struct StartWord { pub why_not: str = "", pub front: Vec<str> = [], pub env: Vec<(str, str)> = [] }
+
+pub fn Helm.take_starters(h: Helm) -> Vec<Starter> {
+    h.state.with { mut s =>
+        let out: Vec<Starter> = []
+        for x in mut s.starters { if !x.taken { x.taken = true; out.push(x.clone()) } }
+        out
+    }
+}
+
+pub fn Helm.let_start(h: Helm, id: str, w: StartWord) {
+    h.state.with { mut s => for x in mut s.starters { if x.id == id { x.word = .Some(w.clone()) } } }
+    h.ring_all()
+}
+
+/// Waits for the word about a command. Nothing when it was stopped meanwhile.
+fn Hub.may_begin(h: Hub, c: Command) -> Option<StartWord> needs { std.sys.Clock } {
+    let .Some(helm) = h.setup.helm else { return .Some(StartWord {}) }
+    helm.state.with { mut s => s.starters.push(Starter { id: c.id.clone(), sid: c.sid.clone(), command: c.command.clone(), cwd: c.cwd.clone(), server: c.at_once, since: now_ms() }) }
+    h.wake()
+    while true {
+        let gone = raised(h.quit) || (if h.command_of(c.id) is .Some(x) { x.stopping != .Running } else { true })
+        let word: Option<StartWord> = helm.state.with { mut s =>
+            let i = s.starters.find_index({ x => x.id == c.id }) ?? return Option<StartWord>.None
+            let w = s.starters[i].word.clone()
+            if w.is_some() || gone { let _ = std.Vec.remove(mut s.starters, i) ?? return w }
+            w
+        }
+        if word is .Some(w) { return .Some(w.clone()) }
+        if gone { return .None }
+        let _ = helm.begins.acquire_timeout(1, std.time.millis(100))
+    }
+    .None
 }

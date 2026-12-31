@@ -19,12 +19,16 @@ pub struct Rule {
     pub most: f64 = 1_000_000_000.0
     pub choices: Vec<str> = []
     pub about: str = ""
+    /// Whether it takes effect only when the model is loaded anew.
+    pub restart: bool = false
 }
 
 /// key | kind | usual value | least | most, or the choices | what it is
 const TABLE: str = r#"mode | choice | "ask" | ask auto | Whether commands and changes ask first.
 voice | bool | true | | Answers are spoken.
 workspace | text | "" | | The folder that agents work in.
+system.keep_awake | bool | true | | The Mac stays awake while work runs.
+helpers.direct_messages | bool | false | | Helpers may write to each other. It costs more than it brings.
 max_agents | int | 6 | 1 32 | How many helpers may exist at once.
 resume | bool | true | | Unfinished work goes on after a restart.
 model.effort | choice | "none" | none low medium high | How long Qwen thinks before it answers.
@@ -42,6 +46,9 @@ engine.batch | int | 512 | 32 4096 | Tokens that are read at once.
 engine.io_threads | int | 12 | 1 64 | Threads that read experts from the SSD.
 engine.kv_pool_mib | int | 256 | 64 4096 | Memory for the conversation; the rest of it lies on the SSD.
 engine.sessions | int | 6 | 0 64 | Conversations that are kept on the SSD.
+engine.routing | choice | "auto" | auto exact balanced fast | Which experts Qwen uses: all that it asks for (exact), or only those in memory (fast). Auto decides by itself.
+engine.read_ahead | int | 4 | 0 8 | The most experts of the next layer that are read ahead.
+engine.spin | bool | false | | Wait for the graphics chip without sleeping. May be faster, keeps one core busy.
 engine.ready_s | int | 180 | 10 3600 | How long a model may take to load.
 small.enabled | bool | true | | The small model may take over.
 small.loops | int | 2 | 1 4 | How often Dory runs its shared layers for each token. More is better and slower.
@@ -53,15 +60,21 @@ small.batch | int | 128 | 32 4096 | Tokens that the small model reads at once. M
 small.temperature | real | 1.0 | 0 2 | Chance in the small model's answers. NVIDIA recommends 1.0.
 small.top_p | real | 0.95 | 0.05 1 | Only the likeliest words up to this sum. NVIDIA recommends 0.95.
 small.reasoning | bool | true | | The small model thinks before it answers.
+small.thinking_tokens | int | 0 | 0 8192 | The most tokens that the small model may think before it answers. 0 is no limit.
+small.keep_loaded_s | int | 15 | 1 600 | How long the small model is held in memory after its last token. Afterwards macOS may take the memory.
 small.fold_cache_mb | int | 256 | 0 4096 | Memory in which the small model keeps earlier talks. 0 is off.
 guard.on | bool | true | | Watch over the memory of the Mac. Without it the Mac can freeze.
-guard.target_mb | int | 600 | 300 4096 | Memory that is kept available for the rest of the Mac.
-guard.critical_mb | int | 300 | 250 2048 | Below this something is paused at once.
+guard.target_mb | int | 600 | 0 4096 | Room in MB that is kept until macOS warns of short memory.
+guard.swap_mb_s | int | 50 | 5 2000 | When macOS writes more than this to the swap each second, something is paused.
+guard.unpack_mb_s | int | 800 | 50 20000 | The same when so much is taken out of compressed memory each second, because then programs wait for their own memory.
+guard.fast_cache_mib | int | 1680 | 260 65536 | From this size on Qwen has its fast mode. Between it and the smallest size there is nothing worth having.
+guard.rest_ms | int | 50 | 0 5000 | How long Qwen rests after each token while memory is very short, so that others get the graphics chip and the SSD.
+guard.leak_mb | int | 1500 | 500 65536 | An unknown tool that is larger than this and has grown for 20 s is paused, and you are asked.
 guard.smallest_cache_mib | int | 260 | 260 65536 | Qwen's memory for experts is never made smaller than this.
 guard.while_building | choice | "slow" | slow small stop never | While something is built: Qwen gets less memory, Dory takes over, no model works, or nothing gives way until the Mac would freeze.
 guard.crawl_tokens_s | real | 3.0 | 0 50 | When Qwen writes fewer tokens a second than this for 20 s, Dory takes over, if there is room. 0 is never.
-guard.build_priority | bool | true | | Builds give way to the model when every core is busy.
-guard.workers | int | 2 | 1 16 | Workers of a build while a model is at work.
+guard.build_priority | bool | true | | Builds start in the class utility, so that they give way to the model when every core is busy.
+guard.workers | int | 4 | 1 16 | The most jobs of a build. Fewer when there isn't room for them.
 guard.server_idle_s | int | 300 | 10 86400 | Dev servers that nobody used for so long are paused when memory is short.
 guard.freeze_helpers | bool | true | | Helpers may be frozen when memory is short.
 guard.pause_tools | bool | true | | The largest running tool may be paused when memory is short.
@@ -75,6 +88,7 @@ priv fn built_in() -> Vec<Rule> {
         if p.len() < 4 { continue }
         let words = [w.clone() for w in p[3].split(" ") if !w.is_empty() && w != "|"]
         let r = Rule { key: p[0].clone(), kind: kind_named(p[1]) ?? .Text, usual: p[2].clone(), about: line[(line.rfind(" | ") ?? 0) + 3..].trim() }
+        r.restart = (r.key.starts_with("engine.") || r.key.starts_with("small.")) && r.key != "small.enabled" && r.key != "engine.ready_s"
         if r.kind == .Choice { r.choices = words } else if words.len() == 2 { r.least = real_of(words[0]); r.most = real_of(words[1]) }
         out.push(r)
     }
@@ -119,6 +133,7 @@ priv fn read_schema(raw: str) -> Vec<Rule> fails { std.json.Bad } {
             while each.next_elem()? is .Some(x) { r.choices.push(if x.kind()? is .Str { x.as_str()? } else { x.str_or("value", "")? }) }
             if !r.choices.is_empty() { r.kind = .Choice }
         }
+        r.restart = c.bool_or("restart", false) ?? (c.str_or("restart", "") ?? "") != ""
         if !key.is_empty() { out.push(r) }
     }
     out
@@ -289,6 +304,53 @@ priv fn split_nulls(c: std.json.Cursor, prefix: str, mut kept: Vec<str>, mut bac
         else if f.value.kind()? is .Object { split_nulls(f.value, "$key.", mut kept, mut back)? }
         else { kept.push("${q(key)}:${std.text.from_utf8_lossy(f.value.raw()?)}") }
     }
+}
+
+/// The model that has to be loaded anew when this setting changes, so that a change for Dory leaves Qwen alone.
+pub fn load_of_setting(key: str) -> Load { if key.starts_with("engine.") { .Big } else if key.starts_with("small.") { .Small } else { .None } }
+
+// --- For the screen ---
+
+/// The answer to `GET /settings`: the entries of the schema, all values, and the presets.
+pub fn Settings.page(s: Settings) -> str needs { World } {
+    let schema = schema_text()
+    let presets = field_raw(schema, "presets") ?? "[]"
+    let known = [r.key.clone() for r in read_schema(schema) ?? []]
+    // What only the core's own table has comes after the entries of the file, in the same form.
+    let own = [r.entry() for r in s.rules if !known.contains(r.key)]
+    let list = (field_raw(schema, "settings") ?? "[]").trim()
+    let inner = list[1..list.len() - 1].trim()
+    if !own.is_empty() { inner = if inner.is_empty() { std.text.join(own, ",") } else { "$inner,${std.text.join(own, ",")}" } }
+    "{\"settings\":[$inner],\"values\":${s.json()},\"presets\":$presets}"
+}
+
+priv fn Rule.entry(r: Rule) -> str {
+    let kind = match r.kind { .Bool => "bool", .Int => "int", .Real => "real", .Text => "text", .Choice => "choice" }
+    let span = if r.kind is .Int | .Real { ",\"min\":${r.least},\"max\":${r.most}" } else if r.kind == .Choice { ",\"choices\":${q_list(r.choices)}" } else { "" }
+    "{\"key\":${q(r.key)},\"type\":\"$kind\",\"default\":${r.usual}$span,\"help\":${q(r.about)},\"restart\":${r.restart}}"
+}
+
+/// The answer to `POST /settings`. What is right is stored even when something beside it is wrong.
+pub fn Settings.change_page(mut s: Settings, dir: str, body: str) -> str needs { World } {
+    if !is_object(body) { return "{\"ok\":false,\"restart\":[],\"refused\":{\"\":\"this isn't a JSON object\"}}" }
+    let kept: Vec<str> = []
+    let back: Vec<str> = []
+    split_nulls(std.json.Cursor.new(body), "", mut kept, mut back) ?? ()
+    for k in back { kept.push("${q(k)}:null") }
+    let good: Vec<str> = []
+    let refused: Vec<str> = []
+    let restart: Vec<str> = []
+    for piece in kept {
+        let c = std.json.Cursor.new("{$piece}")
+        let (key, raw) = try { let .Some(f) = c.next_field()? else { continue }; (f.key_str()?, std.text.from_utf8_lossy(f.value.raw()?)) } catch { std.json.Bad { .. } => continue }
+        let .Some(r) = s.rule(key) else { refused.push("${q(key)}:\"there is no such setting\""); continue }
+        let fault = if raw == "null" { "" } else { r.fault(raw) }
+        if !fault.is_empty() { refused.push("${q(key)}:${q(fault)}"); continue }
+        if r.restart && s.raw(key) != (if raw == "null" { r.usual.clone() } else { raw.clone() }) { restart.push(key) }
+        good.push(piece.clone())
+    }
+    if !good.is_empty() { if s.change(dir, "{${std.text.join(good, ",")}}") is .Err(e) { return "{\"ok\":false,\"restart\":[],\"refused\":{\"\":${q(e)}}}" } }
+    "{\"ok\":${refused.is_empty()},\"restart\":${q_list(restart)},\"refused\":{${std.text.join(refused, ",")}}}"
 }
 
 // --- jarvis settings ---

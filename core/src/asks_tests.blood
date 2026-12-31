@@ -13,5 +13,6 @@ test "spoken answers" {
     assert choose.understand("red") == .None
     let tell = Ask { free: true, ..choose }
     assert tell.understand("Red, I think") == .Some(Decision { yes: true, text: "Red, I think" })
+    assert tell.understand("What is the weather like?") == .None
     let _ = allow.fields()
 }

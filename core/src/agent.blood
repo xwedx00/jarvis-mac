@@ -39,6 +39,8 @@ pub struct Agent {
     pub ended: bool = false
     pub why: str = ""
     pub turns: u64 = 0
+    /// Turns since somebody said something to it.
+    pub alone: u64 = 0
     pub tokens: u64 = 0
     pub priority: u64 = 5
     /// Whether it answers words of the user.
@@ -51,6 +53,8 @@ pub struct Agent {
     pub bare: bool = false
     /// Whether the user spoke while its tools were at work.
     pub speaks_up: bool = false
+    /// Whether the rest of its present answer is unwanted. Pieces of it may still be on their way when it is stopped.
+    pub muted: bool = false
     /// When its turn began, and when the first of the answer came.
     pub began: u64 = 0
     pub first: u64 = 0
@@ -59,6 +63,9 @@ pub struct Agent {
     /// The last words of its answer.
     pub text: str = ""
     pub last: u64 = 0
+    /// The last things that were said, for another model that takes over: who, and what.
+    pub said: Vec<(str, str)> = []
+    pub hand_over: str = ""
     pub told: str = ""
 }
 

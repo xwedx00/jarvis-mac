@@ -1,0 +1,9 @@
+{
+  "name": "notes",
+  "version": "0.1.0",
+  "about": "Keep and find the user's notes",
+  "kind": "mcp",
+  "command": ["python3", "server.py"],
+  "mb": 80,
+  "may": {"write": ["~/Jarvis/Notes"]}
+}

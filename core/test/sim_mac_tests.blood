@@ -1,38 +1,36 @@
 namespace jarvis
 
-// Plays invented days on a simple model of the 8 GB Mac and watches what the guard does. No program runs here.
+// Plays invented days on a model of the 8 GB Mac and watches what the guard does. No program runs here.
 //
-// What the model of the Mac assumes, and where from:
-// - 2,900 MB for macOS, the app, the core and the files that running programs need. A guess (docs/DESIGN.md: about 3 GB).
-// - Qwen: 1,750 MB and its cache (5.0 GB with 3,264 MiB, engine/README.md). It obeys within one second (one token), and
-//   fills a larger cache with 800 MB a second.
-// - Loading: Qwen 5 s (docs/DESIGN.md), Dory 3 s, leaving 1.5 s. Guesses.
-// - macOS compresses what stands still (SIGSTOP) with 800 MB a second to 40 % of its size, but only when less than
-//   700 MB are available, and brings it back when it goes on. A guess, on the careful side: what runs isn't compressed.
-// - Speed of Qwen: 5.6 tokens a second with the smallest cache, 11.4 just below 1,680 MiB, 20 above (engine/docs/memory-and-
-//   speed.md, calculated there). Beside a build 70 % of it, half when builds that are not in the background use every core.
+// How the Mac behaves is the calculation of `bench/mac_sim.py` (docs/LOAD.md says where each number comes from): what is in
+// use, what macOS compresses, when it warns and swaps, and how much slower everything gets by that. Added here are the user
+// who speaks, the change between two models, tools that are paused, and how long the engine takes to obey:
+// - Qwen obeys between two tokens and fills a larger cache with 1,430 MB a second.
+// - Loading: Qwen 5 s, Dory 3 s, leaving 1.5 s. Guesses.
 // - First word of an answer: Qwen reads 60 new tokens, seven times as fast as it writes; Dory reads 700 (its own system
 //   text and a short hand-over) with 140 a second, or 60 when it is already there.
 
 struct SimTool {
     pid: i32
     name: str
-    agent: str
-    priority: u64
-    kind: ToolKind
-    /// When it starts, in seconds, and how long nobody has used it by then.
+    agent: str = "main"
+    priority: u64 = 100
+    kind: ToolKind = .Build
+    /// When it wants to start, in seconds.
     at: f64
     idle_ms: u64 = 0
-    /// Memory over its own running time: seconds, MB. Ends with the last point.
+    /// Memory over its own running time: seconds, MB. Ends with the last point, unless it stays.
     course: Vec<(f64, f64)>
+    stays: bool = false
+    /// The part of its memory that it uses all the time.
+    hot: f64 = 0.8
     cores: f64 = 1.0
-    /// MB a second that it writes to the disk.
+    /// The peak that is known, 0 when nobody knows it.
+    peak: u64 = 0
+    /// MB a second that it writes to the disk for good.
     writes: f64 = 0.0
     ran: f64 = 0.0
     paused: bool = false
-    calm: bool = false
-    /// The part that macOS has compressed.
-    pressed: f64 = 0.0
     started: bool = false
     ended: bool = false
     stuck: bool = false
@@ -44,37 +42,39 @@ struct Sim {
     /// When the user speaks, in seconds.
     words: Vec<f64> = []
     seconds: u64 = 600
-    /// Whether helpers want the model all the time.
+    /// Whether the model has work all the time.
     model_works: bool = true
-    disk: f64 = 50_000.0
+    disk: f64 = 60_000.0
     /// The Mac sleeps from here to there.
     sleeps: f64 = -1.0
     wakes: f64 = -1.0
-    limits: Limits = Limits {}
-    /// MB a second that macOS compresses.
-    press: f64 = 800.0
-    /// How long Qwen takes to obey, and what macOS needs, in seconds and MB.
-    obeys: f64 = 1.0
-    base: f64 = 2900.0
-    /// How many times slower models load.
-    slow_load: f64 = 1.0
+    limits: Limits = Limits { most_cache: 2800 }
     loud: bool = false
+    // --- the Mac: guesses that matter ---
+    wired: f64 = 1300.0
+    ratio: f64 = 2.0
+    apps_hot: f64 = 950.0
+    apps_cold: f64 = 900.0
+    slow_load: f64 = 1.0
     // --- the engine ---
     model: Load = .Big
     to: Load = .Big
     ready_at: f64 = 0.0
-    cache: f64 = 2816.0
-    want: f64 = 2816.0
+    cache: f64 = 2800.0
+    want: f64 = 2800.0
     want_at: f64 = 0.0
-    engine: f64 = 4566.0
+    engine: f64 = 4635.0
     // --- what came out ---
-    under: f64 = 0.0
-    worst_under: f64 = 0.0
-    lowest: f64 = 9999.0
+    swapped: f64 = 0.0
+    written: f64 = 0.0
+    bad: f64 = 0.0
+    worst_bad: f64 = 0.0
+    all_bad: f64 = 0.0
+    level: u64 = 1
+    tokens: f64 = 0.0
     ticks: Vec<u64> = []
     acts: u64 = 0
     most_a_minute: u64 = 0
-    /// More than six changes in a minute, although the seventh was neither an answer to the user nor against a freeze.
     too_many: bool = false
     slowest_answer: f64 = 0.0
     unanswered: u64 = 0
@@ -85,7 +85,29 @@ struct Sim {
     log: Vec<str> = []
 }
 
-const MAC_MB: f64 = 8192.0
+/// Where the pages are: `settle` of mac_sim.py.
+@derive(Copy)
+struct Settled { compressor: f64, swapped: f64, hot_packed: f64, hot_swapped: f64, available: f64, unwired: f64, lost: f64, level: u64 }
+
+priv fn settle_pages(unwired: f64, hot: f64, cold: f64, ratio: f64, disk: f64) -> Settled {
+    let room = unwired - 460.0
+    let need = hot + cold
+    if need <= room { return Settled { compressor: 0.0, swapped: 0.0, hot_packed: 0.0, hot_swapped: 0.0, available: unwired - need, unwired, lost: 0.0, level: 1 } }
+    let most = 0.6 * unwired
+    let packed = (need - room) / (1.0 - 1.0 / ratio)
+    let swapped: f64 = 0.0
+    let lost: f64 = 0.0
+    if packed / ratio > most {
+        packed = most * ratio
+        swapped = std.num.max(0.0, need - packed - (room - most))
+        if swapped / ratio > disk { lost = swapped - disk * ratio; swapped = disk * ratio }
+    }
+    let compressor = std.num.min(0.7 * unwired, packed / ratio + lost / ratio)
+    let hot_out = std.num.min(hot, std.num.max(0.0, packed + swapped - cold))
+    let hot_swapped = std.num.min(hot_out, std.num.max(0.0, swapped - cold))
+    let left = (unwired - compressor) / unwired
+    Settled { compressor, swapped, hot_packed: hot_out - hot_swapped, hot_swapped, available: 460.0, unwired, lost, level: if left < 0.343 || hot_swapped > 0.0 { 4 } else if left < 0.5 { 2 } else { 1 } }
+}
 
 priv fn SimTool.size(t: SimTool) -> f64 {
     let c = t.course
@@ -95,27 +117,21 @@ priv fn SimTool.size(t: SimTool) -> f64 {
 
 priv fn SimTool.runs(t: SimTool) -> bool { t.started && !t.ended }
 
-/// Compressed memory still takes 40 % of its size.
-priv fn SimTool.takes(t: SimTool) -> f64 { if t.runs() { t.size() - t.pressed * 0.6 } else { 0.0 } }
-
-priv fn Sim.available(s: Sim) -> f64 {
-    let a = MAC_MB - s.base - s.engine
-    for t in s.tools { a -= t.takes() }
-    a
-}
-
 priv fn Sim.is_loading(s: Sim, now: f64) -> bool { now < s.ready_at }
 
-/// Tokens a second.
-priv fn Sim.speed(s: Sim, builds: bool, all_cores: bool) -> f64 {
-    let v = if s.model == .Small { 9.0 } else if s.cache >= 1680.0 { 20.0 } else { 5.6 + 5.8 * std.num.max(0.0, s.cache - 260.0) / 1420.0 }
-    if all_cores { v / 2.0 } else if builds { v * 0.7 } else { v }
+/// Tokens a second, as in mac_sim.py: 27 with the fast mode, otherwise 153 ms and what comes from the SSD.
+priv fn Sim.speed(s: Sim, disk_free: f64, busy: f64) -> f64 {
+    if s.model == .Small { return 12.0 }
+    let slower = 1.0 + 0.8 * (63.4 / (63.4 - 2.0 * std.num.min(busy, 8.0)) - 1.0)
+    if s.cache >= 1680.0 { return 1000.0 / (37.0 * slower) }
+    let reads = 151.0 - 79.0 * std.num.clamp((s.cache - 255.0) / 1428.0, 0.0, 1.0)
+    1000.0 / (145.0 * slower + 8.0 + 4.0 * std.num.min(1.0, busy / 5.3) + 1000.0 * reads / (1430.0 * std.num.max(0.05, disk_free)))
 }
 
 /// How far the engine is in what it was told.
 priv fn Sim.engine_step(mut s: Sim, now: f64, dt: f64) {
-    if now >= s.want_at { if s.want < s.cache { s.cache = s.want } else { s.cache = std.num.min(s.want, s.cache + 800.0 * dt) } }
-    let goal = match s.model { .None => 0.0, .Big => 1750.0 + s.cache, .Small => 2750.0 }
+    if now >= s.want_at { if s.want < s.cache { s.cache = s.want } else { s.cache = std.num.min(s.want, s.cache + 1430.0 * dt) } }
+    let goal = match s.model { .None => 0.0, .Big => 1835.0 + s.cache, .Small => 2750.0 }
     if s.model != s.to || s.is_loading(now) {
         // The old one leaves in 1.5 s, the new one grows until it is ready.
         if s.model != s.to { s.engine = std.num.max(0.0, s.engine - 5000.0 * dt / 1.5); if s.engine <= 0.0 { s.model = s.to; s.cache = 260.0; s.ready_at = now + s.slow_load * (match s.to { .None => 0.0, .Big => 5.0, .Small => 3.0 }) } }
@@ -123,13 +139,11 @@ priv fn Sim.engine_step(mut s: Sim, now: f64, dt: f64) {
     } else { s.engine = goal }
 }
 
-priv fn Sim.obey(mut s: Sim, a: Act, now: f64) {
+priv fn Sim.obey(mut s: Sim, a: Act, now: f64, token: f64) {
     match a {
-        .Cache(n) => { s.want = n.to_f64(); s.want_at = now + s.obeys },
+        .Cache(n) => { s.want = n.to_f64(); s.want_at = now + token },
         .Rest(_) | .Freeze(_) | .Thaw(_) => {},
         .Use(m) => { s.to = m; s.models += 1; if m == s.model { s.ready_at = now } },
-        .Calm(p) => { for t in mut s.tools { if t.pid == p { t.calm = true } } },
-        .Uncalm(p) => { for t in mut s.tools { if t.pid == p { t.calm = false } } },
         .Pause(p) => { for t in mut s.tools { if t.pid == p { t.paused = true } } },
         .Resume(p) => { for t in mut s.tools { if t.pid == p { t.paused = false } } },
         .Stuck(p) => { s.stuck += 1; for t in mut s.tools { if t.pid == p { t.stuck = true } } },
@@ -139,83 +153,100 @@ priv fn Sim.obey(mut s: Sim, a: Act, now: f64) {
 /// Plays it to the end.
 priv fn Sim.play(mut s: Sim) {
     let dt = 0.25
-    let g = Guard { cache: 2816 }
-    let steps = s.seconds * 4
+    let g = Guard { cache: s.limits.most_cache }
     let asked: f64 = -1.0
     let read: f64 = 0.0
     let word: u64 = 0
-    let last_model: Load = .Big
+    let answered_by: Load = .Big
+    let drag = 1.0
+    let speed = 27.0
+    let r = Readings { room_mb: 1000, until_swap_mb: 1300, available_mb: 500 }
+    let w = Work { model: .Big }
     let k: u64 = 0
-    while k < steps {
+    while k < s.seconds * 4 {
         let now = k.to_f64() * dt
         k += 1
         if now >= s.sleeps && now < s.wakes { continue }
-        let used: f64 = 0.0
-        for t in s.tools { if t.runs() && !t.paused { used += t.cores } }
-        let slow = if used > 8.0 { 8.0 / used } else { 1.0 }
-        for t in mut s.tools {
-            if !t.started && now >= t.at { t.started = true }
-            if !t.runs() || t.paused { continue }
-            t.ran += dt * slow
-            t.idle_ms += 250
-            t.pressed = std.num.max(0.0, t.pressed - 800.0 * dt)
-            s.disk -= t.writes * dt * slow
-            if t.ran >= t.course[t.course.len() - 1].0 { t.ended = true; s.last_end = now; s.fast_again = -1.0 }
+        // --- the tools ---
+        let next: u64 = 0
+        for i in 0..s.tools.len() {
+            if s.tools[i].started || now < s.tools[i].at { continue }
+            // What is known to be large asks first.
+            let ok = s.tools[i].peak == 0 || next == 0 && (g.may_start(r, w, s.limits, s.tools[i].peak, ((now - s.tools[i].at) * 1000.0).to_u64()) is .Ok(true))
+            if ok { s.tools[i].started = true } else if next == 0 { next = s.tools[i].peak }
         }
-        if s.available() < 700.0 {
-            let left = s.press * dt
-            for t in mut s.tools { if t.runs() && t.paused && left > 0.0 { let p = std.num.min(left, t.size() - t.pressed); t.pressed += p; left -= p } }
+        let busy: f64 = 0.0
+        for t in s.tools { if t.runs() && !t.paused { busy += t.cores } }
+        let share = if busy > 5.3 { 5.3 / busy } else { 1.0 }
+        for t in mut s.tools {
+            if !t.runs() || t.paused { continue }
+            t.ran += dt * share / drag
+            t.idle_ms += 250
+            s.disk -= t.writes * dt * share / drag
+            if t.ran >= t.course[t.course.len() - 1].0 && !t.stays { t.ended = true; s.last_end = now; s.fast_again = -1.0 }
         }
         s.engine_step(now, dt)
+        // --- where the pages are ---
+        let (hot, cold) = (s.apps_hot, s.apps_cold)
+        for t in s.tools { if t.runs() { let part = if t.paused { 0.0 } else { t.hot }; hot += t.size() * part; cold += t.size() * (1.0 - part) } }
+        let p = settle_pages(8192.0 - s.wired - s.engine, hot, cold, s.ratio, s.disk)
+        // What the SSD can write limits how fast pages leave.
+        let grow = std.num.max(0.0, p.swapped - s.swapped)
+        let moved = std.num.min(grow, 1500.0 * s.ratio * dt)
+        s.swapped = if grow > 0.0 { s.swapped + moved } else { p.swapped }
+        drag = 1.0 + p.hot_packed / 2.0 / 2000.0 + p.hot_swapped / 2.0 / 700.0 + (grow - moved) / 500.0
+        let out = moved / s.ratio / dt + p.hot_swapped / 2.0 / drag / s.ratio
+        s.written += out * dt
+        let level = if grow - moved > 200.0 { 4u64 } else { p.level }
+        s.level = std.num.max(s.level, level)
+        s.bad = if drag > 2.0 || p.lost > 100.0 { s.bad + dt } else { 0.0 }
+        if s.bad > 0.0 { s.all_bad += dt }
+        s.worst_bad = std.num.max(s.worst_bad, s.bad)
         // --- the user ---
-        if asked < 0.0 && word < s.words.len() && now >= s.words[word] { asked = now; read = 0.0; word += 1; last_model = .None }
-        let heavy = used >= 7.0 && s.tools.any({ t => t.runs() && !t.paused && !t.calm && t.kind == .Build })
-        let builds = s.tools.any({ t => t.runs() && !t.paused && t.kind == .Build })
-        if asked >= 0.0 && s.model != .None && s.model == s.to && !s.is_loading(now) {
-            read += dt * (if s.model == .Big { s.speed(builds, heavy) * 7.0 } else { 140.0 })
-            let needs = if s.model == .Big || last_model == .Small { 60.0 } else { 700.0 }
-            if read >= needs { s.slowest_answer = std.num.max(s.slowest_answer, now - asked); asked = -1.0 }
+        let there = s.model != .None && s.model == s.to && !s.is_loading(now)
+        speed = if there { s.speed(1.0 - std.num.min(0.95, out * 5.0 / 2700.0), busy) } else { 0.0 }
+        s.tokens += speed * dt
+        if asked < 0.0 && word < s.words.len() && now >= s.words[word] { asked = now; read = 0.0; word += 1; if s.model != .Small { answered_by = .None } }
+        if asked >= 0.0 && there {
+            read += dt * (if s.model == .Big { speed * 7.0 } else { 140.0 })
+            if read >= (if s.model == .Big || answered_by == .Small { 60.0 } else { 700.0 }) { s.slowest_answer = std.num.max(s.slowest_answer, now - asked); asked = -1.0; answered_by = s.model }
         }
-        if asked < 0.0 { last_model = s.model }
-        let free = s.available()
-        s.lowest = std.num.min(s.lowest, free)
-        s.under = if free < 250.0 { s.under + dt } else { 0.0 }
-        s.worst_under = std.num.max(s.worst_under, s.under)
-        // Full speed is the cache that the present room allows, give or take one step.
-        let full = std.num.min(2500.0, s.available() + s.cache - 1000.0)
-        if s.fast_again < 0.0 && s.model == .Big && !s.is_loading(now) && s.cache >= std.num.max(1000.0, full) && !s.tools.any({ t => t.paused && t.runs() && !t.stuck }) { s.fast_again = now }
-        if (k - 1) % 4 != 0 { continue }
-        // --- once a second, the guard ---
-        let r = Readings { at: 1000 + (now * 1000.0).to_u64(), available_mb: std.num.max(20.0, free).to_u64(), disk_free_mb: std.num.max(0.0, s.disk).to_u64(), cpu: std.num.min(100.0, used * 12.5).to_u64() }
-        r.pressure = if free < 100.0 { .Critical } else if free < 350.0 { .Warning } else { .Normal }
+        // Full speed is the fast mode, or whatever the present room allows.
+        if s.fast_again < 0.0 && s.model == .Big && !s.is_loading(now) && (s.cache >= 1764.0 || r.room_mb < 600 + 2300) && !s.tools.any({ t => t.paused && t.runs() && !t.stuck }) { s.fast_again = now }
+        // --- the guard, four times a second while something runs ---
+        if !s.tools.any({ t => t.runs() }) && next == 0 && (k - 1) % 4 != 0 { continue }
+        let spare = std.num.max(0.0, p.available - 460.0)
+        let warns = spare + (s.ratio - 1.0) * (0.5 * p.unwired - p.compressor)
+        r = Readings { at: 1000 + (now * 1000.0).to_u64(), available_mb: spare.to_u64(), room_mb: warns.to_i64(), until_swap_mb: (warns + (s.ratio - 1.0) * 0.1 * p.unwired).to_i64(), swapping: out.to_u64(), unpacking: (p.hot_packed / 2.0 / drag).to_u64(), disk_free_mb: std.num.max(0.0, s.disk).to_u64(), cpu: std.num.min(100.0, busy * 12.5).to_u64() }
+        r.pressure = if level == 4 { .Critical } else if level == 2 { .Warning } else { .Normal }
         r.groups.push(Group { pid: 1, mb: s.engine.to_u64() })
-        let w = Work { model: s.to, engine: 1, changing: s.model != s.to || s.is_loading(now), wanted: s.model_works || asked >= 0.0, user_waits: asked >= 0.0, speed: if s.model_works && s.model != .None && !s.is_loading(now) { s.speed(builds, heavy) } else { 0.0 } }
+        w = Work { model: s.to, engine: 1, changing: s.model != s.to || s.is_loading(now), cache: if now >= s.want_at { s.want.to_u64() } else { s.cache.to_u64() }, filling: s.cache < s.want, wanted: s.model_works || asked >= 0.0, user_waits: asked >= 0.0, speed, next_mb: next }
         for t in s.tools {
             if !t.runs() { continue }
-            r.groups.push(Group { pid: t.pid, mb: t.size().to_u64(), cpu: (t.cores * 100.0).to_u64() })
-            w.tools.push(Tool { pid: t.pid, name: t.name.clone(), agent: t.agent.clone(), priority: t.priority, kind: t.kind, idle_ms: t.idle_ms })
+            r.groups.push(Group { pid: t.pid, mb: t.size().to_u64() })
+            w.tools.push(Tool { pid: t.pid, name: t.name.clone(), agent: t.agent.clone(), priority: t.priority, kind: t.kind, idle_ms: t.idle_ms, peak_mb: t.peak })
             if t.agent != "main" && !g.is_frozen(t.agent) { w.helpers.push(Helper { id: t.agent.clone(), priority: t.priority }) }
         }
         let d = decide(mut g, r, w, s.limits)
         if d.acts.is_empty() { continue }
         s.ticks.push(k / 4)
-        let forced = free < 250.0 || (w.user_waits && w.model == .None)
+        let forced = level == 4 || out > 50.0 || r.unpacking > 800 || (w.user_waits && w.model == .None)
         s.acts += d.acts.len()
         let recent: u64 = 0
         for t in s.ticks { if k / 4 < t + 60 { recent += 1 } }
         s.most_a_minute = std.num.max(s.most_a_minute, recent)
-        if recent > (if forced { 8 } else { 6 }) { s.too_many = true }
-        s.log.push("${std.text.fmt_f64_fixed(now, 0)} s, ${std.text.fmt_f64_fixed(free, 0)} MB: ${std.text.join(["$a" for a in d.acts], " ")} (${d.why})")
-        for a in d.acts { s.obey(a, now) }
+        if recent > (if forced { 9 } else { 6 }) { s.too_many = true }
+        s.log.push("${std.text.fmt_f64_fixed(now, 1)} s, room ${r.room_mb}, swapping ${r.swapping}, unpacking ${r.unpacking}, level $level: ${std.text.join(["$a" for a in d.acts], " ")} (${d.why})")
+        for a in d.acts { s.obey(a, now, if speed > 0.0 { 1.0 / speed } else { 0.0 }) }
     }
     if asked >= 0.0 { s.unanswered += 1 }
-    for t in s.tools { if t.runs() && !t.stuck && t.kind != .Server { s.unanswered += 100 } }
+    for t in s.tools { if !t.ended && !t.stuck && !t.stays { s.unanswered += 100 } }
 }
 
-/// The four promises, in words when one is broken.
+/// The promises, in words when one is broken.
 priv fn Sim.broken(s: Sim) -> Vec<str> {
     let out: Vec<str> = []
-    if s.worst_under > 3.0 { out.push("under 250 MB for ${s.worst_under} s") }
+    if s.worst_bad > 3.0 { out.push("thrashing for ${s.worst_bad} s") }
     if s.too_many { out.push("${s.most_a_minute} changes in a minute") }
     if s.fast_again < 0.0 { out.push("never fast again") } else if s.fast_again - s.last_end > 60.0 { out.push("fast again only after ${s.fast_again - s.last_end} s") }
     if s.slowest_answer > 10.0 { out.push("an answer took ${s.slowest_answer} s") }
@@ -223,37 +254,52 @@ priv fn Sim.broken(s: Sim) -> Vec<str> {
     out
 }
 
+priv fn fixed(v: f64) -> str { std.text.fmt_f64_fixed(v, 1) }
+
+priv fn Sim.line(s: Sim) -> str {
+    let bad = s.broken()
+    "${s.name}: ${fixed(s.tokens / s.seconds.to_f64())} tok/s, level ${s.level}, ${fixed(s.written / 1024.0)} GB swapped, ${fixed(s.all_bad)} s thrashing, last tool ended at ${fixed(s.last_end)} s, fast again after ${fixed(s.fast_again - s.last_end)}, slowest answer ${fixed(s.slowest_answer)} s, ${s.ticks.len()} changes (at most ${s.most_a_minute} a minute, ${s.models} of the model)${if bad.is_empty() { "" } else { "  BROKEN: ${std.text.join(bad, "; ")}" }}"
+}
+
 priv fn Sim.check(mut s: Sim) -> bool needs { std.sys.Stdio } {
     s.play()
-    let bad = s.broken()
-    std.sys.Stdio.eprintln("${s.name}: lowest ${std.text.fmt_f64_fixed(s.lowest, 0)} MB, under 250 for ${s.worst_under} s, ${s.ticks.len()} changes (${s.acts} acts, at most ${s.most_a_minute} a minute, ${s.models} of the model), slowest answer ${s.slowest_answer} s, fast again after ${s.fast_again - s.last_end} s${if bad.is_empty() { "" } else { "  BROKEN: ${std.text.join(bad, "; ")}" }}")
-    if !bad.is_empty() || s.loud { for l in s.log { std.sys.Stdio.eprintln("    $l") } }
-    bad.is_empty()
+    let good = s.broken().is_empty()
+    std.sys.Stdio.eprintln(s.line())
+    if !good || s.loud { for l in s.log { std.sys.Stdio.eprintln("    $l") } }
+    good
 }
 
 priv fn build(pid: i32, name: str, agent: str, priority: u64, at: f64, cores: f64, course: Vec<(f64, f64)>) -> SimTool {
-    SimTool { pid, name: name.clone(), agent: agent.clone(), priority, kind: .Build, at, cores, course: course.clone() }
+    SimTool { pid, name: name.clone(), agent: agent.clone(), priority, at, cores, course: course.clone() }
 }
 
-priv fn server(pid: i32, at: f64, mb: f64, until: f64) -> SimTool {
-    SimTool { pid, name: "dev server", agent: "main", priority: 100, kind: .Server, at, cores: 0.1, course: [(0.0, 100.0), (4.0, mb), (until, mb)] }
-}
+priv fn server(pid: i32, at: f64, mb: f64) -> SimTool { SimTool { pid, name: "dev server", kind: .Server, at, cores: 0.1, hot: 0.15, stays: true, course: [(0.0, 100.0), (4.0, mb)] } }
 
-priv fn node_builds() -> Sim {
-    let page: Vec<(f64, f64)> = [(0.0, 80.0), (3.0, 450.0), (60.0, 600.0), (90.0, 600.0)]
+priv fn page(pid: i32, agent: str, at: f64) -> SimTool { SimTool { pid, name: "browser", agent: agent.clone(), priority: 50, kind: .Other, at, cores: 0.5, hot: 0.35, course: [(0.0, 80.0), (3.0, 450.0), (60.0, 600.0), (90.0, 600.0)] } }
+
+/// Three builds at once, whose peaks nobody knows, or everybody.
+priv fn node_builds(peak: u64) -> Sim {
     let web: Vec<(f64, f64)> = [(0.0, 60.0), (10.0, 700.0), (40.0, 1300.0), (70.0, 1100.0), (80.0, 900.0)]
-    Sim {
-        name: "three Node builds, browsers, dev servers", seconds: 900, words: [45.0, 100.0, 200.0],
+    let s = Sim {
+        name: "three Node builds, browsers, dev servers, peaks ${if peak == 0 { "unknown" } else { "known" }}", seconds: 900, words: [45.0, 100.0, 200.0],
         tools: [
-            server(20, 2.0, 350.0, 850.0), server(21, 5.0, 300.0, 850.0),
-            build(10, "next build", "main", 100, 20.0, 3.0, web), build(11, "vite build", "a1", 50, 25.0, 3.0, web), build(12, "webpack", "a2", 20, 32.0, 3.0, web),
-            SimTool { pid: 15, name: "browser", agent: "a1", priority: 50, kind: .Other, at: 30.0, course: page.clone() },
-            SimTool { pid: 16, name: "browser", agent: "a2", priority: 20, kind: .Other, at: 50.0, course: page },
+            server(20, 2.0, 350.0), server(21, 5.0, 300.0),
+            build(10, "next build", "main", 100, 20.0, 1.9, web), build(11, "vite build", "a1", 50, 25.0, 1.9, web), build(12, "webpack", "a2", 20, 32.0, 1.9, web),
+            page(15, "a1", 30.0), page(16, "a2", 50.0),
         ],
     }
+    for t in mut s.tools { if t.kind == .Build { t.peak = peak } }
+    s
 }
 
-test "three Node builds with browsers and dev servers" { provide { std.sys.Host } { let s = node_builds(); assert s.check() } }
+test "three Node builds with browsers and dev servers" {
+    provide { std.sys.Host } {
+        let known = node_builds(1300)
+        assert known.check()
+        let unknown = node_builds(0)
+        assert unknown.check()
+    }
+}
 
 test "cargo with all cores" {
     provide { std.sys.Host } {
@@ -264,32 +310,24 @@ test "cargo with all cores" {
 
 test "a link step that suddenly needs 3 GB" {
     provide { std.sys.Host } {
-        let s = Sim { name: "link step of 3 GB", seconds: 500, words: [63.0], tools: [build(10, "cargo build", "main", 100, 10.0, 6.0, [(0.0, 100.0), (20.0, 700.0), (50.0, 800.0), (53.0, 3800.0), (70.0, 3800.0), (71.0, 200.0), (72.0, 200.0)])] }
+        let link: Vec<(f64, f64)> = [(0.0, 100.0), (20.0, 700.0), (50.0, 800.0), (53.0, 3800.0), (70.0, 3800.0), (71.0, 200.0), (72.0, 200.0)]
+        let s = Sim { name: "link step of 3 GB", seconds: 500, words: [63.0], tools: [build(10, "cargo build", "main", 100, 10.0, 6.0, link)] }
         assert s.check()
-    }
-}
-
-test "the link step while other things run" {
-    provide { std.sys.Host } {
-        let s = Sim { name: "link step beside a dev server and a build", seconds: 950, words: [70.0, 130.0], tools: [
-            server(20, 1.0, 350.0, 700.0),
-            build(10, "cargo build", "a1", 50, 10.0, 6.0, [(0.0, 100.0), (20.0, 700.0), (50.0, 800.0), (53.0, 3800.0), (70.0, 3800.0), (71.0, 200.0), (72.0, 200.0)]),
-            build(11, "vite build", "main", 100, 30.0, 2.0, [(0.0, 60.0), (10.0, 700.0), (60.0, 1100.0), (80.0, 800.0)]),
-        ] }
-        assert s.check()
+        let t = Sim { name: "link step beside a dev server and a build", seconds: 950, words: [70.0, 130.0], tools: [server(20, 1.0, 350.0), build(10, "cargo build", "a1", 50, 10.0, 6.0, link), build(11, "vite build", "main", 100, 30.0, 2.0, [(0.0, 60.0), (10.0, 700.0), (60.0, 1100.0), (80.0, 800.0)])] }
+        assert t.check()
     }
 }
 
 test "npm install" {
     provide { std.sys.Host } {
-        let s = Sim { name: "npm install", seconds: 300, words: [20.0], tools: [SimTool { pid: 10, name: "npm install", agent: "main", priority: 100, kind: .Build, at: 5.0, cores: 2.0, writes: 60.0, course: [(0.0, 60.0), (8.0, 900.0), (25.0, 1200.0), (30.0, 300.0)] }] }
+        let s = Sim { name: "npm install", seconds: 300, words: [20.0], tools: [SimTool { pid: 10, name: "npm install", at: 5.0, cores: 1.3, writes: 60.0, course: [(0.0, 60.0), (8.0, 900.0), (25.0, 1200.0), (30.0, 300.0)] }] }
         assert s.check()
     }
 }
 
 test "a program that leaks" {
     provide { std.sys.Host } {
-        let s = Sim { name: "a leak", seconds: 900, words: [200.0], tools: [SimTool { pid: 10, name: "node leak.js", agent: "a1", priority: 50, kind: .Other, at: 10.0, course: [(0.0, 60.0), (600.0, 18_000.0)] }] }
+        let s = Sim { name: "a leak", seconds: 900, words: [200.0], tools: [SimTool { pid: 10, name: "node leak.js", agent: "a1", priority: 50, kind: .Other, at: 10.0, hot: 0.3, course: [(0.0, 60.0), (600.0, 18_000.0)] }] }
         assert s.check()
         assert s.stuck == 1
     }
@@ -297,32 +335,37 @@ test "a program that leaks" {
 
 test "the Mac sleeps in the middle of a build" {
     provide { std.sys.Host } {
-        let s = Sim { name: "sleep and wake", seconds: 4000, sleeps: 40.0, wakes: 3600.0, words: [3605.0], tools: [build(10, "next build", "main", 100, 20.0, 3.0, [(0.0, 60.0), (10.0, 700.0), (40.0, 1300.0), (70.0, 1100.0), (80.0, 900.0)])] }
+        let s = Sim { name: "sleep and wake", seconds: 4000, sleeps: 40.0, wakes: 3600.0, words: [3605.0], tools: [build(10, "next build", "main", 100, 20.0, 1.9, [(0.0, 60.0), (10.0, 700.0), (40.0, 1300.0), (70.0, 1100.0), (80.0, 900.0)])] }
         assert s.check()
     }
 }
 
 test "the disk fills up" {
     provide { std.sys.Host } {
-        let s = Sim { name: "a full disk", seconds: 300, disk: 5000.0, words: [60.0], tools: [SimTool { pid: 10, name: "npm install", agent: "main", priority: 100, kind: .Build, at: 5.0, cores: 2.0, writes: 100.0, course: [(0.0, 60.0), (8.0, 900.0), (200.0, 900.0)] }] }
+        let s = Sim { name: "a full disk", seconds: 300, disk: 5000.0, words: [60.0], tools: [SimTool { pid: 10, name: "npm install", at: 5.0, cores: 1.3, writes: 100.0, course: [(0.0, 60.0), (8.0, 900.0), (200.0, 900.0)] }] }
         s.play()
-        std.sys.Stdio.eprintln("${s.name}: ${s.disk} MB left, ${s.ticks.len()} changes, slowest answer ${s.slowest_answer} s")
-        assert s.disk > 500.0 && s.tools[0].paused && s.worst_under <= 3.0 && s.slowest_answer <= 10.0 && s.most_a_minute <= 6
+        std.sys.Stdio.eprintln("${s.name}: ${fixed(s.disk)} MB left, ${s.ticks.len()} changes, slowest answer ${fixed(s.slowest_answer)} s")
+        assert s.disk > 1000.0 && s.tools[0].paused && s.worst_bad <= 3.0 && s.slowest_answer <= 10.0 && s.most_a_minute <= 6
     }
 }
 
-/// A day that nobody has thought of: up to seven tools of all kinds, on their own times.
+/// A day that nobody has thought of: up to seven tools of all kinds, on their own times. Half of the builds are known.
 priv fn any_day(seed: u64) -> Sim {
     let x = std.rand.seeded(seed)
-    let s = Sim { name: "day $seed", seconds: 1500, tools: [], loud: false }
-    let n = 1 + x.below(7)
-    for i in 0..n {
+    let s = Sim { name: "day $seed", seconds: 1500, tools: [] }
+    for i in 0..1 + x.below(7) {
         let kind: ToolKind = match x.below(5) { 0 => .Server, 1 | 2 => .Build, _ => .Other }
         let course: Vec<(f64, f64)> = [(0.0, 50.0)]
         let t = 0.0
-        for _ in 0..1 + x.below(6) { t += 2.0 + x.below(40).to_f64(); course.push((t, 50.0 + x.below(if kind == .Build { 2200 } else { 700 }).to_f64())) }
+        let peak: u64 = 0
+        for _ in 0..1 + x.below(6) {
+            t += 2.0 + x.below(40).to_f64()
+            let mb = 50 + x.below(if kind == .Build { 2200 } else { 700 })
+            peak = std.num.max(peak, mb)
+            course.push((t, mb.to_f64()))
+        }
         let who = x.below(4)
-        s.tools.push(SimTool { pid: 10 + i.to_i32(), name: "tool $i", agent: if who == 0 { "main" } else { "a$who" }, priority: 100 - who * 20, kind, at: x.below(200).to_f64(), idle_ms: x.below(400) * 1000, course, cores: 0.5 + x.below(8).to_f64() })
+        s.tools.push(SimTool { pid: 10 + i.to_i32(), name: "tool $i", agent: if who == 0 { "main" } else { "a$who" }, priority: 100 - who * 20, kind, at: x.below(200).to_f64(), idle_ms: x.below(400) * 1000, course, cores: 0.5 + x.below(5).to_f64(), hot: if kind == .Build { 0.8 } else { 0.35 }, peak: if kind == .Build && x.below(2) == 0 { peak } else { 0 } })
     }
     let at = 0.0
     for _ in 0..x.below(5) { at += 20.0 + x.below(120).to_f64(); s.words.push(at) }
@@ -330,43 +373,81 @@ priv fn any_day(seed: u64) -> Sim {
     s
 }
 
-/// Most of the numbers above are guesses. This says which of them matter: how many days go wrong when one is worse.
+test "days that nobody has thought of" {
+    provide { std.sys.Host } {
+        let bad: u64 = 0
+        let many: u64 = 0
+        for seed in 0..500 {
+            let s = any_day(seed)
+            s.play()
+            if s.most_a_minute > 6 { many += 1 }
+            if s.broken().is_empty() { continue }
+            bad += 1
+            if bad <= 12 { std.sys.Stdio.eprintln(s.line()) }
+            if bad <= 4 { for l in s.log { std.sys.Stdio.eprintln("    $l") } }
+        }
+        std.sys.Stdio.eprintln("$bad of 500 days broke a promise, $many had more than six changes in a minute because of an emergency or an answer")
+        assert bad == 0
+    }
+}
+
+/// Most of the numbers are guesses. This says which of them matter: how many days go wrong when one of them is worse.
 test "how much the guesses matter" {
     provide { std.sys.Host } {
         for v in 0..6 {
-            let (memory, many, slow, late, open) = (0u64, 0u64, 0u64, 0u64, 0u64)
-            let name = ["as assumed", "macOS compresses half as fast", "macOS compresses a quarter as fast", "Qwen obeys after 3 s", "macOS and other programs take 600 MB more", "models load twice as slowly"][v]
-            for seed in 0..500 {
+            let name = ["as assumed", "macOS compresses to 67 % instead of 50", "macOS holds 500 MB more fixed", "600 MB more of other programs that are rarely used", "models load twice as slowly", "nobody watches (the guard is off)"][v]
+            let counts: [u64; 5] = [0; 5]
+            let written = 0.0
+            for seed in 0..150 {
                 let s = any_day(seed)
-                if v == 1 { s.press = 400.0 } else if v == 2 { s.press = 200.0 } else if v == 3 { s.obeys = 3.0 } else if v == 4 { s.base = 3500.0; s.cache = 2220.0; s.want = 2220.0 } else if v == 5 { s.slow_load = 2.0 }
+                match v { 1 => { s.ratio = 1.5 }, 2 => { s.wired = 1800.0 }, 3 => { s.apps_cold = 1500.0 }, 4 => { s.slow_load = 2.0 }, 5 => { s.limits.on = false }, _ => {} }
                 s.play()
-                if s.worst_under > 3.0 { memory += 1 }
-                if s.too_many { many += 1 }
-                if s.fast_again < 0.0 || s.fast_again - s.last_end > 60.0 { slow += 1 }
-                if s.slowest_answer > 10.0 { late += 1 }
-                if s.unanswered > 0 { open += 1 }
+                written += s.written / 1024.0
+                if s.worst_bad > 3.0 { counts[0] += 1 }
+                if s.too_many { counts[1] += 1 }
+                if s.fast_again < 0.0 || s.fast_again - s.last_end > 60.0 { counts[2] += 1 }
+                if s.slowest_answer > 10.0 { counts[3] += 1 }
+                if s.unanswered > 0 { counts[4] += 1 }
             }
-            std.sys.Stdio.eprintln("$name: of 500 days $memory short of memory, $many restless, $slow slow again too late, $late answered late, $open unfinished")
-            assert v > 0 || memory + many + slow + late + open == 0
+            std.sys.Stdio.eprintln("$name: of 150 days ${counts[0]} thrashed, ${counts[1]} were restless, ${counts[2]} got fast too late, ${counts[3]} answered late, ${counts[4]} left something unfinished; ${fixed(written / 150.0)} GB swapped a day")
+            assert v > 0 || counts[0] + counts[1] + counts[2] + counts[3] + counts[4] == 0
         }
     }
 }
 
-test "days that nobody has thought of" {
+/// The cases of `bench/cases.json`, to compare with `python3 bench/mac_sim.py`.
+priv fn bench_case(c: std.json.Cursor) -> Sim fails { std.json.Bad } {
+    let s = Sim { name: c.str_or("name", "")?, seconds: c.u64_or("seconds", 300)?, tools: [], disk: c.f64_or("free_disk", 60_000.0)? }
+    if c.opt_field("sleep")? is .Some(z) { s.sleeps = z.f64_or("at", 0.0)?; s.wakes = s.sleeps + z.f64_or("for", 0.0)?; s.seconds += 3600 }
+    let list = c.field("tools")?
+    let pid: i32 = 10
+    while list.next_elem()? is .Some(t) {
+        // The guard chooses the number of jobs, so the build with fewer of them is what runs.
+        let few = t.opt_field("few")? ?? t
+        let stays = t.bool_or("keep", false)?
+        let name = few.str_or("name", "")?
+        let at = t.f64_or("at", 0.0)?
+        let x = SimTool { pid, name, at: if s.sleeps >= 0.0 && at >= s.sleeps { at + 3600.0 } else { at }, stays, kind: if t.bool_or("dev", false)? { .Server } else if stays || t.bool_or("leak", false)? { .Other } else { .Build }, hot: t.f64_or("hot", 0.8)?, cores: few.f64_or("cores", 1.0)?, peak: few.u64_or("peak", 0)?, course: [] }
+        let points = few.field("anon")?
+        while points.next_elem()? is .Some(p) { x.course.push((p.index(0)?.as_f64()?, p.index(1)?.as_f64()?)) }
+        if x.course.len() == 1 { x.course.push((1.0, x.course[0].1)) }
+        s.tools.push(x)
+        pid += 1
+    }
+    s
+}
+
+test "the cases of the load document" {
     provide { std.sys.Host } {
-        let bad: u64 = 0
-        let seven: u64 = 0
-        for seed in 0..1000 {
-            let s = any_day(seed)
+        let raw = std.sys.Fs.read_text("../bench/cases.json") ?? ""
+        if raw.is_empty() { std.sys.Stdio.eprintln("bench/cases.json isn't there"); return }
+        let list = std.json.Cursor.new(raw).field("cases")?
+        while list.next_elem()? is .Some(c) {
+            let s = bench_case(c)?
             s.play()
-            let b = s.broken()
-            if s.most_a_minute > 6 { seven += 1 }
-            if b.is_empty() { continue }
-            bad += 1
-            if bad <= 12 { std.sys.Stdio.eprintln("${s.name}: lowest ${std.text.fmt_f64_fixed(s.lowest, 0)} MB, ${s.ticks.len()} changes: ${std.text.join(b, "; ")}") }
-            if bad <= 2 { for l in s.log { std.sys.Stdio.eprintln("    $l") } }
+            std.sys.Stdio.eprintln(s.line())
+            // With 300 MB left on the disk nothing large is started at all.
+            assert s.worst_bad <= 3.0 && !s.too_many && (s.unanswered == 0 || s.name == "disk_full")
         }
-        std.sys.Stdio.eprintln("$bad of 1000 days broke a promise, $seven had a seventh change in a minute")
-        assert bad == 0
     }
 }

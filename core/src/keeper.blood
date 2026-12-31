@@ -45,6 +45,8 @@ pub struct Keeper {
     pub model: str = ""
     /// The memory of our engine as it said last, in MB.
     pub cache: u64 = 0
+    /// Whether it is still filling a larger cache.
+    pub filling: bool = false
     /// Whether it stands still, as it said last.
     pub still: bool = false
     want: Target = Target {}
@@ -62,6 +64,9 @@ pub struct Keeper {
     link: Option<Link> = .None
     body: std.bytes.Bytes = std.bytes.Bytes.new()
     asks: bool = false
+    /// Whether it was only asked how it is, and whether it still has something to do.
+    looks: bool = false
+    pending: bool = false
     asked: u64 = 0
     next_ask: u64 = 0
     /// When it died, to notice that starting it again doesn't help.
@@ -159,6 +164,8 @@ pub fn Keeper.tend(mut k: Keeper, mut poll: std.sys.Poller, s: Settings) -> Vec<
     if k.part == .Ready && k.is_ours() && k.link.is_none() && now >= k.next_ask {
         let settled = if k.done is .Some(d) { d == k.wish } else { k.wish == Orders {} }
         if !settled { k.send_orders(mut poll) }
+        // It does what it was told between two tokens, so it is asked until that has happened.
+        else if k.pending || k.filling || (k.wish.hold && !k.still) { k.next_ask = now + PROBE_MS; k.ask(mut poll, "GET", "/v1/memory", "", true); k.looks = true }
         // Nobody else may have told it anything, but a hold ends by itself after ten minutes.
         else if k.wish.hold && now.saturating_sub(k.asked) >= 60_000 { k.send_orders(mut poll) }
     }
@@ -176,9 +183,11 @@ pub fn Keeper.on_event(mut k: Keeper, mut poll: std.sys.Poller) -> Vec<News> nee
     if k.asks {
         // Without `/v1/memory` it is another server, and there is nothing to order.
         if good || (state is .Ended && l.reply.status == 404) {
-            k.done = .Some(k.sent)
+            if !k.looks { k.done = .Some(k.sent) }
             k.cache = field_number(k.body, "cache_mib")
-            k.still = field_flag(k.body, "still") ?? false
+            k.still = field_flag(k.body, "still") ?? !good
+            k.pending = field_flag(k.body, "pending") ?? false
+            k.filling = field_flag(k.body, "filling") ?? false
         } else { k.next_ask = now_ms() + PROBE_MS }
     } else if good && k.part == .Starting {
         let name = first_model(k.body)
@@ -197,17 +206,20 @@ pub fn Keeper.on_event(mut k: Keeper, mut poll: std.sys.Poller) -> Vec<News> nee
 /// Starts the wished model.
 priv fn Keeper.begin(mut k: Keeper, s: Settings, now: u64, mut news: Vec<News>) needs { World } {
     let argv = k.command.clone()
+    let env: Vec<str> = []
     if argv.is_empty() {
         let .Some(m) = model_for(load_models(k.dir), s, k.want.load) else {
             k.give_up(if k.want.load == .Big { "there is no large model; get one with: jarvis models add qwen4 --as big" } else { "there is no small model; get one with: jarvis models add dory --as small" }, mut news)
             return
         }
         if !(std.sys.Fs.exists(m.file) ?? false) { k.give_up("the file of ${m.name} is missing: ${m.file}", mut news); return }
+        k.ready_timeout_ms = std.num.max(10, s.number("engine.ready_s")) * 1000
         argv = m.command(k.dir, s, k.port, Manner { loops: k.want.loops, lean: k.want.lean, cache: k.wish.cache })
+        env = m.environment(s)
         k.model = m.name.clone()
         if m.engine == "smol" { std.sys.Fs.make_dir_all("${k.dir}/kv/${m.name}") ?? () }
     }
-    let child = start(Start { argv: argv.clone(), env: ["GGML_METAL_RESIDENCY_KEEP_ALIVE_S=15"], log: "${k.dir}/engine.log" }) catch { std.os.Errno { code } => { k.give_up("${argv[0]} can't be started: ${std.sys.io_of(code, "").kind.message()}", mut news); return } }
+    let child = start(Start { argv: argv.clone(), env, log: "${k.dir}/engine.log" }) catch { std.os.Errno { code } => { k.give_up("${argv[0]} can't be started: ${std.sys.io_of(code, "").kind.message()}", mut news); return } }
     k.pid = child.pid
     k.have = k.want
     k.part = .Starting
@@ -253,6 +265,8 @@ priv fn Keeper.on_exit(mut k: Keeper, mut poll: std.sys.Poller, how: std.sys.Exi
     k.anew = false
     k.cache = 0
     k.still = false
+    k.pending = false
+    k.filling = false
     if part == .Stopping { if k.want.load == .None { news.push(.Gone) }; return }
     let last = last_line(read_or_empty("${k.dir}/engine.log"))
     let end = match how { .Signal { number } => "was ended by signal $number", .Code { code } => "ended with code $code", _ => "ended" }
@@ -280,6 +294,7 @@ priv fn last_line(log: str) -> str {
 priv fn Keeper.ask(mut k: Keeper, mut poll: std.sys.Poller, method: str, path: str, body: str, orders: bool) needs { World } {
     k.body.clear()
     k.asks = orders
+    k.looks = false
     k.asked = now_ms()
     let addr = k.addr
     k.link = (try send_request(mut poll, FROM_PROBE << 32, addr, method, path, std.bytes.of_str(body))).ok()
@@ -312,7 +327,7 @@ pub fn Keeper.kill(k: Keeper) needs { World } { let _ = signal_group(k.pid, KILL
 /// How soon `tend` has something to do, in milliseconds.
 pub fn Keeper.rest_ms(k: Keeper) -> u64 {
     if k.part is .Starting | .Stopping { return 50 }
-    if k.is_changing() || (k.part == .Ready && k.is_ours() && k.done != .Some(k.wish) && k.wish != Orders {}) { 50 } else { 1000 }
+    if k.is_changing() || (k.part == .Ready && k.is_ours() && (k.pending || k.filling || (k.done != .Some(k.wish) && k.wish != Orders {}))) { 50 } else { 1000 }
 }
 
 // --- What a crash leaves behind ---
