@@ -361,35 +361,15 @@ public:
             const int old = gr.n_slots;
             gr.gu_bank = nil; gr.up_bank = nil; gr.dn_bank = nil;
             if (next < old) {
-                for (const auto & [from, to] : plan_shrink(gr.key_of, gr.lfu_score, next)) {
-                    if (gr.key_of[to] >= 0) { gr.slot_of.erase(gr.key_of[to]); if (smp) smp[gr.key_of[to]] = -1; }
-                    memcpy((uint8_t *) gr.gu_base + (size_t) to * gr.gu_bytes, (uint8_t *) gr.gu_base + (size_t) from * gr.gu_bytes, gr.gu_bytes);
-                    if (gr.split_gu) memcpy((uint8_t *) gr.up_base + (size_t) to * gr.up_bytes, (uint8_t *) gr.up_base + (size_t) from * gr.up_bytes, gr.up_bytes);
-                    memcpy((uint8_t *) gr.dn_base + (size_t) to * gr.dn_bytes, (uint8_t *) gr.dn_base + (size_t) from * gr.dn_bytes, gr.dn_bytes);
-                    gr.key_of[to] = gr.key_of[from]; gr.lfu_score[to] = gr.lfu_score[from]; gr.key_of[from] = -1;
-                    gr.slot_of[gr.key_of[to]] = to; if (smp) smp[gr.key_of[to]] = to;
-                }
-                for (int s = next; s < old; ++s) if (gr.key_of[s] >= 0) { gr.slot_of.erase(gr.key_of[s]); if (smp) smp[gr.key_of[s]] = -1; }
+                shrink_group(gr, next, smp);
                 bool ok = MetalRuntime::drop_tail(gr.gu_base, (size_t) next * gr.gu_bytes, (size_t) gr.max_slots * gr.gu_bytes) &&
                           MetalRuntime::drop_tail(gr.dn_base, (size_t) next * gr.dn_bytes, (size_t) gr.max_slots * gr.dn_bytes);
                 if (gr.split_gu) ok = MetalRuntime::drop_tail(gr.up_base, (size_t) next * gr.up_bytes, (size_t) gr.max_slots * gr.up_bytes) && ok;
                 if (!ok) err = "the system did not take the memory back";
             }
-            gr.n_slots = next;
-            gr.key_of.resize((size_t) next, -1);
-            gr.lfu_score.resize((size_t) next, 0.0f);
+            relist_group(gr, next);
             gr.pending.reset(new std::atomic<int>[next]);
             for (int s = 0; s < next; ++s) gr.pending[s] = 0;
-            // Free slots first, then the least used ones: the front of the list is replaced first.
-            std::vector<int> order((size_t) next);
-            for (int s = 0; s < next; ++s) order[(size_t) s] = s;
-            std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-                const float x = gr.key_of[a] < 0 ? -1.0f : gr.lfu_score[a], y = gr.key_of[b] < 0 ? -1.0f : gr.lfu_score[b];
-                return x < y;
-            });
-            gr.lru.clear();
-            gr.pos.resize((size_t) next);
-            for (int s : order) gr.pos[(size_t) s] = gr.lru.insert(gr.lru.end(), s);
             bind_banks(rt, gr);
             if (!gr.gu_bank || !gr.dn_bank || (gr.split_gu && !gr.up_bank)) { err = "failed to bind the expert cache after resizing"; return false; }
         }

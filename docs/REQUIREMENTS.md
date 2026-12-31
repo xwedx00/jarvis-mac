@@ -18,3 +18,13 @@ The machine is fixed: a 13-inch MacBook Pro with M1 and 8 GB. The language model
    It looks like the interfaces in films and is still quick to use.
 7. **Measured, attacked, measured again.** After it works: find the slow parts, find the bugs, try to break it.
 8. **Any AI agent can set it up** from a clone, and it is ready to be shown to others.
+
+## Added on 31 December, 10:15
+
+9. **Nothing is taken for granted.** Issues as on GitHub were an example. The way agents work together is chosen after comparing real
+   alternatives; if nothing fits, we build our own in Blood.
+10. **Compilers too.** What happens when agents build Rust and every core is at 100 %? Thrashing has to be calculated from the real specifications of
+    this Mac (SSD, memory, processor), not estimated, and then provoked and handled.
+11. **Levers for the owners.** A settings page where they can trade speed against quality and tokens, set the thresholds, decide whether the model
+    slows down or stops while builds run, and optionally let a small model of about 4B answer small tasks.
+12. **The screen has to be redone.** The first version looks generic. Study good designs first.

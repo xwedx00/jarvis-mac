@@ -5,7 +5,7 @@
 //
 // Endpoints:
 //   GET  /health                -> 200 {"status":"ok"}
-//   GET, POST /v1/memory        -> {"cache_mib":N}: give memory back or take it again while running
+//   GET, POST /v1/memory        -> {"cache_mib":N, "pause_ms":N}: give memory back or take it again, rest after each token
 //   GET  /v1/models             -> 200 OpenAI models list
 //   POST /v1/chat/completions   -> OpenAI chat completions (SSE streaming & non-streaming)
 //   OPTIONS *                   -> 204 CORS preflight
@@ -28,6 +28,8 @@
 #include <algorithm>
 #include <atomic>
 #include <mach/mach.h>
+#include <pthread.h>
+#include <pthread/qos.h>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -777,6 +779,7 @@ struct ServerState {
     std::mutex infer_mu;
     std::atomic<long> want_cache_mib{-1}; // POST /v1/memory; applied between two tokens
     std::atomic<long> cache_mib_now{0};
+    std::atomic<long> pause_ms{0};        // rest after every token, so that other programs get the graphics chip
 
     // Only while infer_mu is held and nothing runs on the GPU.
     void apply_memory() {
@@ -1794,6 +1797,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
         bool engine_failed = false;
         while (keep_going && client_alive) {
             st.apply_memory();
+            if (const long rest = st.pause_ms.load(); rest > 0) usleep((useconds_t) rest * 1000);
             const int kv_rem   = st.cfg.max_ctx - st.eng.pos();
             const int rem_toks = max_new - completion_tokens;
             if (kv_rem < 1 || rem_toks < 1) {
@@ -2022,6 +2026,8 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
 }
 
 static void handle_client(int client_fd, ServerState * st) {
+    // One short CPU step per token: it must not queue behind a compiler that fills all cores.
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     // Low-latency SSE flushing
     int one = 1;
     setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -2070,14 +2076,17 @@ static void handle_client(int client_fd, ServerState * st) {
             std::string perr;
             const bool parsed = p.parse(root, perr) && root.is_object();
             const JsonValue * v = parsed ? root.get("cache_mib") : nullptr;
-            if (!v || !v->is_number() || v->num < 0) { send_error_json(client_fd, 400, "Bad Request", "cache_mib is missing"); close(client_fd); return; }
-            st->want_cache_mib = (long) v->num;
+            const JsonValue * w = parsed ? root.get("pause_ms") : nullptr;
+            const bool has_v = v && v->is_number() && v->num >= 0, has_w = w && w->is_number() && w->num >= 0;
+            if (!has_v && !has_w) { send_error_json(client_fd, 400, "Bad Request", "send cache_mib or pause_ms"); close(client_fd); return; }
+            if (has_w) st->pause_ms = std::min(5000L, (long) w->num);
+            if (has_v) st->want_cache_mib = (long) v->num;
             std::unique_lock<std::mutex> lk(st->infer_mu, std::try_to_lock);
             if (lk.owns_lock()) { @autoreleasepool { st->apply_memory(); } }
         }
         task_vm_info_data_t i; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
         const long foot = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t) &i, &n) == KERN_SUCCESS ? (long) (i.phys_footprint >> 20) : -1;
-        send_json_response(client_fd, 200, "OK", "{\"cache_mib\":" + std::to_string(st->cache_mib_now.load()) + ",\"pending\":" + (st->want_cache_mib.load() >= 0 ? "true" : "false") +
+        send_json_response(client_fd, 200, "OK", "{\"cache_mib\":" + std::to_string(st->cache_mib_now.load()) + ",\"pause_ms\":" + std::to_string(st->pause_ms.load()) + ",\"pending\":" + (st->want_cache_mib.load() >= 0 ? "true" : "false") +
                                               ",\"footprint_mib\":" + std::to_string(foot) + "}");
         close(client_fd);
         return;

@@ -1,10 +1,62 @@
 #include "src/core/expert_resize.h"
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
+#include <list>
 #include <set>
+#include <unordered_map>
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAILED %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
+struct Group {
+    size_t gu_bytes = 48, up_bytes = 16, dn_bytes = 32; bool split_gu = true; int n_slots = 0;
+    void * gu_base, * up_base, * dn_base;
+    std::unordered_map<int64_t, int> slot_of; std::vector<int64_t> key_of; std::vector<float> lfu_score;
+    std::list<int> lru; std::vector<std::list<int>::iterator> pos;
+};
+// A cache that shrinks, grows and replaces at random must always hold, in every slot, the bytes of the expert it names.
+static void walk() {
+    std::mt19937 g(7);
+    const int most = 80, keys = 300;
+    std::vector<uint8_t> gu(most * 48), up(most * 16), dn(most * 32);
+    std::vector<int32_t> map(keys, -1);
+    Group gr; gr.gu_base = gu.data(); gr.up_base = up.data(); gr.dn_base = dn.data();
+    smol::relist_group(gr, most);
+    auto fill = [&](int s, int64_t k) {
+        memset(&gu[s * 48], (int) (k % 251), 48); memset(&up[s * 16], (int) (k % 241), 16); memset(&dn[s * 32], (int) (k % 239), 32);
+    };
+    for (int step = 0; step < 200000; ++step) {
+        if (g() % 50 == 0) {
+            const int next = 5 + (int) (g() % (most - 4)), old = gr.n_slots;
+            if (next < old) {
+                smol::shrink_group(gr, next, map.data());
+                memset(&gu[next * 48], 255, (size_t) (most - next) * 48); // the system took these pages
+                memset(&up[next * 16], 255, (size_t) (most - next) * 16);
+                memset(&dn[next * 32], 255, (size_t) (most - next) * 32);
+            }
+            smol::relist_group(gr, next);
+            CHECK((int) gr.lru.size() == next);
+            bool full = false;
+            for (int s : gr.lru) { if (gr.key_of[s] >= 0) full = true; else CHECK(!full); }
+        }
+        const int64_t k = g() % keys;
+        const auto it = gr.slot_of.find(k);
+        if (it != gr.slot_of.end()) {
+            const int s = it->second;
+            CHECK(s < gr.n_slots && gr.key_of[s] == k && map[k] == s);
+            CHECK(gu[s * 48 + 47] == k % 251 && up[s * 16] == k % 241 && dn[s * 32 + 31] == k % 239);
+            gr.lfu_score[s] += 1.0f; gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[s]);
+        } else {
+            CHECK(map[k] == -1);
+            const int s = gr.lru.front();
+            if (gr.key_of[s] >= 0) { gr.slot_of.erase(gr.key_of[s]); map[gr.key_of[s]] = -1; }
+            gr.key_of[s] = k; gr.slot_of[k] = s; map[k] = s; gr.lfu_score[s] = 1.0f; fill(s, k);
+            gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[s]);
+        }
+    }
+    printf("expert cache: 200000 steps with resizing passed\n");
+}
 int main() {
+    walk();
     std::mt19937 g(1);
     for (int round = 0; round < 3000; ++round) {
         const int n = 1 + (int) (g() % 60), slots = (int) (g() % (unsigned) (n + 1));

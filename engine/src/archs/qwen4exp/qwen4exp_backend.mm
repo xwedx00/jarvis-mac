@@ -323,6 +323,7 @@ public:
     void start_prefetcher() {
         if (pf_thread.joinable()) return;
         pf_thread = std::thread([this]() {
+            pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0); // guesses ahead; may wait
             while (true) {
                 std::vector<std::pair<int, int>> batch;
                 {

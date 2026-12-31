@@ -2,6 +2,7 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -21,6 +22,40 @@ inline std::vector<std::pair<int, int>> plan_shrink(const std::vector<int64_t> &
     int to = 0;
     for (int from : movers) { while (stays[(size_t) to]) ++to; out.push_back({from, to}); stays[(size_t) to] = 1; }
     return out;
+}
+
+// Move the best experts of a group into its first `next` slots and forget the others. `map` is the table the GPU reads.
+template <class Group>
+void shrink_group(Group & gr, int next, int32_t * map) {
+    auto forget = [&](int64_t key) { if (key < 0) return; gr.slot_of.erase(key); if (map) map[key] = -1; };
+    auto move = [](void * base, size_t bytes, int from, int to) {
+        memcpy((uint8_t *) base + (size_t) to * bytes, (uint8_t *) base + (size_t) from * bytes, bytes);
+    };
+    for (const auto & [from, to] : plan_shrink(gr.key_of, gr.lfu_score, next)) {
+        forget(gr.key_of[to]);
+        move(gr.gu_base, gr.gu_bytes, from, to);
+        if (gr.split_gu) move(gr.up_base, gr.up_bytes, from, to);
+        move(gr.dn_base, gr.dn_bytes, from, to);
+        const int64_t key = gr.key_of[from];
+        gr.key_of[to] = key; gr.lfu_score[to] = gr.lfu_score[from]; gr.key_of[from] = -1;
+        gr.slot_of[key] = to; if (map) map[key] = to;
+    }
+    for (int s = next; s < (int) gr.key_of.size(); ++s) { forget(gr.key_of[s]); gr.key_of[s] = -1; }
+}
+
+// New size of the lists. Free slots come first in the order of replacement, then the least used experts.
+template <class Group>
+void relist_group(Group & gr, int next) {
+    gr.n_slots = next;
+    gr.key_of.resize((size_t) next, -1);
+    gr.lfu_score.resize((size_t) next, 0.0f);
+    std::vector<int> order((size_t) next);
+    for (int s = 0; s < next; ++s) order[(size_t) s] = s;
+    auto rank = [&](int s) { return gr.key_of[(size_t) s] < 0 ? -1.0f : gr.lfu_score[(size_t) s]; };
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return rank(a) < rank(b); });
+    gr.lru.clear();
+    gr.pos.resize((size_t) next);
+    for (int s : order) gr.pos[(size_t) s] = gr.lru.insert(gr.lru.end(), s);
 }
 
 } // namespace smol
