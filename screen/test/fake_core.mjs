@@ -3,6 +3,8 @@ import { createServer } from 'node:http'; import { readFile } from 'node:fs/prom
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/json', '.md': 'text/plain; charset=utf-8' };
 export function fakeCore(root, { token = 'secret', port = 0 } = {}) {
   const c = { token, seen: [], kept: [], seq: 100, open: new Set(), values: {}, on: null, refuse: {}, hello: { version: 'test', model: 'qwen4', workspace: '/tmp/ws', settings: {}, agents: [{ id: 'main', parent: '', name: 'Jarvis', task: '', state: 'done', why: '' }], engine: { state: 'ready' }, memory: {}, asks: [] } };
+  // the question that is read out now, as the core tells it: an event, and a field of `hello` for a window that opens later
+  c.put = ask => { c.hello.put = ask; c.tell('put', { ask }); };
   const line = e => `id: ${e.seq}\ndata: ${JSON.stringify(e)}\n\n`;
   c.tell = (type, o = {}) => { const e = { seq: ++c.seq, at: Date.now() / 1000, type, ...o }; c.kept.push(e); for (const r of c.open) r.write(line(e)); return e; };
   c.server = createServer(async (q, r) => {
