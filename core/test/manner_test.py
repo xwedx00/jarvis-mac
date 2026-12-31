@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Asks a running model everyday things with the character of core/src/manner.blood, and shows what it made of them.
 
-    python3 core/test/manner_test.py http://127.0.0.1:19520 [--humour 2] [--model NAME] [--think] [--out answers.json]
+    python3 core/test/manner_test.py http://127.0.0.1:19520 [--small | --humour 2] [--think] [--pick 1,2,3] [--out answers.json]
 
-Counts what can be counted: length, repeated sentences, forbidden openers, words copied from the system text. Whether an answer is funny, and right, and
+Counts what can be counted: length, repeated sentences, forbidden openers, marks of the program. Whether an answer is funny, and right, and
 whether a joke stands in the wrong place, somebody has to read. It is one talk, as in life, so that repetition shows.
 """
 import argparse, json, re, sys, time, urllib.request
@@ -34,17 +34,19 @@ def text_of(name, source):
     return found[1].encode().decode("unicode_escape")
 
 
-def character(humour):
+def character(humour, small):
     """As `manner_text` puts it together."""
     c = lambda name: text_of("MAN_" + name, "manner.blood")
+    if small: return c("SMALL")
     if humour == 0: return "Your manner: calm, warm, loyal, no jokes. " + c("WAY")
-    return c("TONE") + c(("DRY", "WITTY", "BOLD")[humour - 1]) + c("LIMITS") + " " + c("WAY") + c("SHOWN")
+    return c("TONE") + c(("DRY", "WITTY", "BOLD")[humour - 1]) + c("LIMITS") + " " + c("WAY")
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("url")
     p.add_argument("--humour", type=int, default=2, choices=range(4))
+    p.add_argument("--small", action="store_true", help="the text for the small model")
     p.add_argument("--model", default="")
     p.add_argument("--out", default="")
     p.add_argument("--think", action="store_true")
@@ -54,7 +56,7 @@ def main():
     p.add_argument("--only", type=int, default=len(ASKS))
     a = p.parse_args()
     base = text_of("MAIN_TEXT", "prompt.blood") if a.whole else SHORT
-    talk = [{"role": "system", "content": base + "\n" + (Path(a.text).read_text().strip() if a.text else character(a.humour))}]
+    talk = [{"role": "system", "content": base + "\n" + (Path(a.text).read_text().strip() if a.text else character(a.humour, a.small))}]
     out, seen = [], set()
     chosen = [ASKS[int(n) - 1] for n in a.pick.split(",")] if a.pick else ASKS[: a.only]
     for kind, ask in chosen:
@@ -70,7 +72,7 @@ def main():
         if len(text.split()) > 70 and kind != "file": faults.append("long")
         if got.get("finish_reason") == "length": faults.append("cut off")
         if not text: faults.append("empty")
-        if re.search(r"a gross|clear your afternoon|\[(Mac|jobs|From memory)\]", text): faults.append("copied from the system text")
+        if re.search(r"\[(Mac|jobs|From memory)\]", text): faults.append("a mark of the program")
         if OPENERS.match(text): faults.append("opener")
         for s in re.split(r"(?<=[.!?])\s+", text):
             k = re.sub(r"\W+", " ", s.lower()).strip()

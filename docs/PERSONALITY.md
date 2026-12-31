@@ -47,7 +47,7 @@ The program's lines exist because the large model may need many seconds for its 
 ### Measured with Dory
 
 On 31 December 2026: Dory 2.0 4B (2.0 GB file, 2 loops, thinking off) in llama.cpp on a Linux laptop, everyday requests from `core/test/manner_test.py` in one talk, one run for each text, read by an agent.
-The core lets Dory think by default, which was not compared. **Qwen 4 has not been tried at all**; its text is the second one below, chosen because it did no harm on the weaker model.
+The core lets Dory think by default. That could not be compared: with thinking on, "Can you make me a coffee?" had no answer after more than 900 tokens and four minutes, and was stopped. **Qwen 4 has not been tried at all**; its text is the second one below, chosen because it did no harm on the weaker model.
 
 | Text | What came out |
 |---|---|

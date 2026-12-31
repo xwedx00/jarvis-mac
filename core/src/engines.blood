@@ -38,6 +38,10 @@ priv fn Core.model_changed(mut c: Core, name: str) needs { World } {
     let now = c.keeper.load()
     let before = c.served
     c.served = now
+    // Each model has its own text about the character. `main` may have been made for the other one.
+    if now != .None && c.agent_at("main") is .Some(m) && !c.agents[m].system.contains(c.manner_words()) {
+        if c.agents[m].busy { let workspace = c.agents[m].workspace.clone(); c.agents[m].system = c.system_for(false, workspace) } else { c.agents[m].stale = true }
+    }
     if before == .None || before == now { return }
     for i in 0..c.agents.len() {
         let a = c.agents[i].clone()

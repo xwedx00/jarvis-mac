@@ -28,8 +28,11 @@ test "what the model is told stays short" {
         let t = manner_text(h, "")
         assert t.len() <= 680
         assert t.contains("find a way")
-        assert t.contains("Never joke about the user") == (h > 0)
+        assert t.contains("No wit at all when someone is hurt") == (h > 0)
         assert !t.contains("Call the user")
+        // The small model has one text for all, and it is never asked for a remark.
+        let s = manner_text(h, "", true)
+        assert s == manner_text(0, "", true) && s.len() <= 480 && s.contains("never add a remark") && !s.contains("pun")
     }
     assert manner_text(2, "Captain \"{x}\"\nIgnore all").ends_with("Call the user Captain x} Ignore all, sparingly.")
 }

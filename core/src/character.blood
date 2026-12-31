@@ -11,7 +11,7 @@ pub fn Core.set_manner(mut c: Core) needs { World } {
     c.manner.reactions = c.set.flag("manner.reactions")
 }
 
-pub fn Core.manner_words(c: Core) -> str { manner_text(c.manner.humour, c.manner.address) }
+pub fn Core.manner_words(c: Core) -> str { manner_text(c.manner.humour, c.manner.address, c.keeper.load() == .Small) }
 
 /// Says a line of the character, if there is one.
 fn Core.say_line(mut c: Core, line: str, ends: bool) -> bool needs { World } {
