@@ -16,6 +16,7 @@ struct Options {
     int         n_ctx        = 16384;
     int         ubatch       = 512;  // tokens per batched forward (prefill)
     size_t      cache_mib    = 3584; // RAM budget for SSD-streamed MoE experts
+    size_t      cache_now_mib = 0;   // qwen4exp: fill only this much at the start, set_cache_mib() can grow it up to cache_mib; 0: all
     int         io_threads   = 12;   // E-core IOPool threads
     bool        mlock        = true;
     bool        verbose      = false;

@@ -763,6 +763,7 @@ struct ServerConfig {
     int         max_ctx       = 16384;
     int         ubatch        = 512;
     size_t      cache_mib     = 2800;
+    size_t      cache_now_mib = 0;    // start smaller than cache_mib and grow later through /v1/memory; 0: start full
     int         io_threads    = 12;
     std::string kv_dir;              // K/V cache on disk (qwen4exp)
     size_t      kv_pool_mib   = 256;
@@ -2280,6 +2281,7 @@ static void print_usage(const char * prog) {
         "  --max-ctx, -c N       Context size (default: $INK_CTX or 4096)\n"
         "  --ubatch, -ub N       Prefill ubatch size (default: $INK_UB or 256)\n"
         "  --cache-mib N         Expert cache budget in MiB (default: $INK_CACHE_MIB or 2048)\n"
+        "  --cache-now-mib N     Start with this much of it and grow later through POST /v1/memory (default: all)\n"
         "  --io-threads N        SSD I/O threads (default: $INK_IO_THREADS or 12)\n"
         "  --kv-dir DIR          Keep the K/V cache on disk in DIR: long contexts, conversations survive a restart (Qwen4)\n"
         "  --kv-pool-mib N       K/V blocks kept in memory with --kv-dir (default: 256)\n"
@@ -2333,6 +2335,8 @@ int main(int argc, char ** argv) {
             st.cfg.ubatch = std::max(1, atoi(need_val("--ubatch")));
         } else if (arg == "--cache-mib") {
             st.cfg.cache_mib = (size_t) std::max(64, atoi(need_val("--cache-mib")));
+        } else if (arg == "--cache-now-mib") {
+            st.cfg.cache_now_mib = (size_t) std::max(0, atoi(need_val("--cache-now-mib")));
         } else if (arg == "--io-threads") {
             st.cfg.io_threads = std::max(1, atoi(need_val("--io-threads")));
         } else if (arg == "--kv-dir") {
@@ -2399,6 +2403,7 @@ int main(int argc, char ** argv) {
     opt.n_ctx      = st.cfg.max_ctx;
     opt.ubatch     = st.cfg.ubatch;
     opt.cache_mib  = st.cfg.cache_mib;
+    opt.cache_now_mib = st.cfg.cache_now_mib;
     opt.io_threads = st.cfg.io_threads;
     opt.verbose    = st.cfg.verbose;
     opt.kv_dir     = st.cfg.kv_dir;
@@ -2422,7 +2427,7 @@ int main(int argc, char ** argv) {
             st.eng.n_vocab(), st.cfg.max_ctx);
 
     st.cache_mib_now = (long) st.cfg.cache_mib;
-    if (st.eng.arch_name() == "qwen4exp") st.want_cache_mib = (long) st.cfg.cache_mib; // the same size again: tells us the real one
+    if (st.eng.arch_name() == "qwen4exp") st.want_cache_mib = (long) (st.cfg.cache_now_mib ? std::min(st.cfg.cache_now_mib, st.cfg.cache_mib) : st.cfg.cache_mib);
     st.apply_memory();
     st.eng.set_rest_hook([&st] { st.rest(); });
     if (!st.cfg.kv_dir.empty()) {

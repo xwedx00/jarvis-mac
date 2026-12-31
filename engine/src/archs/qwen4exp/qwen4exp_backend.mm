@@ -959,6 +959,8 @@ public:
 
         // 4. Initialize generalized RAM+SSD ExpertCache (+ auto-detected .q4pack sequential pre-warm or calib pre-warm!)
         if (!ecache.init(rt, io, gguf.fd_nocache, hp.n_layer, hp.n_expert, exp_descs, opt.cache_mib, opt.verbose, err)) return false;
+        // Nothing is in it yet, so this only decides how much of the reserved room gets used.
+        if (opt.cache_now_mib > 0 && opt.cache_now_mib < opt.cache_mib && !ecache.resize(rt, opt.cache_now_mib << 20, err)) return false;
         if (const char * v = getenv("SMOL_READ_AHEAD")) ecache.ahead.most = std::clamp(atoi(v), 0, 8);
         if (const char * v = getenv("SMOL_EVICT_HALF_LIFE")) ecache.half_life = std::max(0.0, atof(v));
         bool cache_prewarmed = false;
