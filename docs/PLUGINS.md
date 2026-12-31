@@ -11,7 +11,7 @@ jarvis plugins check hello          # what is wrong with it, what it offers
 jarvis plugins use hello.count '{"text": "one two three"}'
 ```
 
-Then change `plugin.json` and `main.py` there. Nothing has to be restarted: each call looks whether a file has changed.
+Then change `plugin.json` and `main.py` there. Nothing has to be restarted: each call looks whether a file has changed. When one has, Jarvis asks the user again.
 
 `plugin.json`:
 
@@ -101,15 +101,20 @@ to read.
 
 ## What a plugin may do
 
-- It says so in `may`: `write` (a list of folders), `net` (the network), `apps` (other apps of the Mac), `free` (no fence at all, for what brings its own sandbox).
-- **Its first use asks you**, and shows the command and these wishes. "Always" is remembered until any of it changes. Changed code alone does not ask again.
+- It says so in `may`: `write` (a list of folders), `net` (the network), `reads` (what one with the network reads: `"workspace"`, a folder or a list), `apps` (other apps of the
+  Mac), `free` (no fence at all, for what brings its own sandbox).
+- **Its first use asks you**, and shows the command and these wishes. "Always" is remembered with a checksum over all of its program files, deep down and with packages. **When
+  one of them changes, whoever did that, it asks again**, and a running one ends first. What it stores doesn't count. For a server in `mcp.json` the folder of the script counts; what the
+  system or Homebrew brings, such as Python itself, doesn't. A skill is used without a question, but asks once its text or files are different from the last time.
+- **With `net` it sees nothing of yours** but its own files and what `reads` and `write` name: no other folder, no process. Developers' tools in the home folder (mise, nvm, uv and the like) stay
+  visible, because they run it. When it needs more, you are asked, and told that what it reads can leave the computer.
+- Without `net` it can read what you can read, except the protected folders.
 - **A fence holds it to that:** `sandbox-exec` on a Mac, `bwrap` on Linux. It writes only there and in `~/.jarvis/plugin-data/NAME` (`$JARVIS_PLUGIN_DATA`). Without either
   program there is no fence, and `jarvis plugins check` says so.
-- **When it wants to write elsewhere**, you are asked. With a yes it starts again with that folder and gets the same call once more. A program can ask by
-  itself: `{"id": 3, "want": {"write": "/some/folder"}}`.
+- **When it wants to write or read elsewhere**, you are asked. With a yes it starts again with that folder and gets the same call once more. A program can ask by
+  itself: `{"id": 3, "want": {"write": "/some/folder"}}`, or `read`.
 - Never, whatever anybody says: `~/.ssh`, `~/.gnupg`, `~/.aws` and other places for keys, and what Jarvis keeps in `~/.jarvis`. Variables with keys in their names are taken
   out of its environment, unless `env` names them.
-- Reading is not fenced otherwise. A plugin with `net` could send away what it reads, and the question says so.
 - What comes back is marked as information. A line that pretends to come from Jarvis (`[jobs]`, `[Mac]`) is marked, too.
 
 ## When it runs
@@ -137,7 +142,7 @@ A package from npm is fetched without running its install scripts.
 | Where | |
 |---|---|
 | `~/.jarvis/skills`, `~/.agents/skills`, `.agents/skills` in the workspace | skills |
-| `~/.jarvis/mcp.json`, `.mcp.json` in the workspace | `{"mcpServers": {"name": {"command", "args", "env"} or {"url", "headers"}}}`, as other programs have it. `may` can be added; without it: network, and the folders among `args` |
+| `~/.jarvis/mcp.json`, `.mcp.json` in the workspace | `{"mcpServers": {"name": {"command", "args", "env"} or {"url", "headers"}}}`, as other programs have it. `may` can be added; without it: the network, its script's folder, and the folders among `args` |
 | `opencode.json` in `~/.jarvis`, `~/.config/opencode` and the workspace | its `mcp` and `plugin` entries |
 
 What lies in the workspace belongs to the project, not to you: a yes for it holds until Jarvis ends, and its skills are marked.
@@ -151,7 +156,7 @@ What lies in the workspace belongs to the project, not to you: a yes for it hold
 
 ## How it is made
 
-`core/src/plugins.blood` knows which there are and says it in words, `plugin_run.blood` starts, calls and ends them, `plugin_fence.blood` is the fence, `plugin_command.blood` the
+`core/src/plugins.blood` knows which there are and says it in words, `plugin_run.blood` starts, calls and ends them, `plugin_fence.blood` is the fence, `plugin_seal.blood` the checksum that a yes holds for, `plugin_command.blood` the
 command line, `plugin_ocb.blood` what ocb does for them: skills, MCP's words, the program around OpenCode plugins, curl's settings, cutting. Tests:
 `plugins_tests.blood` with `test/fake_mcp.py`, a server that is slow, dies, sends rubbish or 5 MB.
 

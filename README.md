@@ -5,6 +5,10 @@ your builds, your dev servers and your browser. No cloud, no account, no key.
 
 ![Jarvis thinks](docs/pictures/thinking.jpg)
 
+| It asks | It is done |
+|---|---|
+| ![A question with three answers](docs/pictures/question.jpg) | ![The finished page with what works and what does not yet](docs/pictures/result.jpg) |
+
 > **State on 31 December 2026: not yet run on a Mac.** Every part is written and tested as far as that works without one: with stand-ins for
 > the model, for macOS and for the graphics chip. [docs/STATUS.md](docs/STATUS.md) says for each part what was tested and what was not. The first installation on a real Mac
 > is a test. Please report what breaks.
@@ -51,5 +55,7 @@ The calculations and their sources: [memory and load](docs/LOAD.md), [engine](en
 - It listens on this Mac only (127.0.0.1) and every request needs a key that lies in `~/.jarvis/token`.
 - `jarvis --help` in the terminal can do everything the app can. `scripts/doctor.sh` finds what is wrong. `./uninstall.sh` moves everything to the Trash.
 - `python3 bench/stress.py` shows on your own Mac what happens with three builds at once.
+
+Do you want to change it? [docs/MAP.md](docs/MAP.md) says where everything is and why.
 
 MIT licence. What others made: [NOTICES.md](NOTICES.md).

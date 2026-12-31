@@ -6,6 +6,8 @@
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) | ggml authors | MIT | fetched while building, for the vocabulary and chat template |
 | [Qwen4-35B-A3B](https://huggingface.co/Qwen) as [GGUF by bartowski](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF) | Alibaba Qwen team | Apache-2.0 | downloaded by `scripts/setup.sh` |
 | [HorizonKV](https://github.com/ashhart/HKV) | ashhart | MIT | the idea of keeping the K/V cache on the SSD; no code taken |
+| [ocb](https://github.com/DanielOu1208/ocb) at `e74da80` | Daniel Ou | MIT, see `core/ocb/LICENSE` | `core/ocb/` is a changed copy of its engine, itself a port of [OpenCode](https://github.com/anomalyco/opencode) (MIT) |
+| Dory 2.0 4B, [GGUF by JoaoZaokk](https://huggingface.co/JoaoZaokk/NVIDIA-Nemotron-Labs-Dory2.0-4B-LoopSafe-GGUF) | NVIDIA | OpenMDW-1.1 | the small model, downloaded by the installer |
 | [Blood](https://github.com/anomalyco/blood) | anomalyco | MIT | compiler for `core/` |
 | [Phonon](https://github.com/gradium-ai/xn-ptts) | Gradium | Apache-2.0 | speech out |
 | [FluidAudio](https://github.com/FluidInference/FluidAudio) | FluidInference | Apache-2.0 | speech in, detection of speech |

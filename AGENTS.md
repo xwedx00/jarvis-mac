@@ -19,7 +19,8 @@ You are looking at a talking assistant that runs completely on one Mac with Appl
 
 ## Work on it
 
-- `docs/REQUIREMENTS.md` is what it must do, `docs/DESIGN.md` how, `docs/STATUS.md` how far it is. Read these three first. Reasons: `docs/ORCHESTRATION.md`,
+- `docs/REQUIREMENTS.md` is what it must do, `docs/DESIGN.md` how, `docs/STATUS.md` how far it is. Read these three first, then
+  **`docs/MAP.md`: which file for which change.** Reasons: `docs/ORCHESTRATION.md`,
   `docs/LOAD.md`, `docs/MEMORY.md`, `docs/VOICE.md`, `docs/MODELS.md`, `docs/SETTINGS.md`.
 - `engine/` C++ and Metal: the language model. `core/` Blood: agents, tools, memory, the guard. `screen/` HTML without dependencies. `app/` Swift: window,
   microphone, voice.
