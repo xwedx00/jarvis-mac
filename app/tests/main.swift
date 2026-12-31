@@ -341,6 +341,34 @@ do {
     ]
     same(VoiceRanking.sorted(all, for: "en_US").map(\.name), ["Ava", "Serena", "Zoe", "Samantha", "Eddy"], "best first")
     same(VoiceRanking.sorted(all, for: "en-GB").first?.name, "Serena", "own region")
+
+    let house = HouseVoices.list(["Zoey", "default", "Hugh", "Azgorath", "Easton", "Spencer", "Grub the Ogre", "Reuben", "Edwin", "Alfie"])
+    same(house.map(\.name), ["Spencer", "Reuben", "Edwin", "Hugh", "Alfie", "Easton", "Zoey"], "the chosen ones first, no ogres")
+    same(house.map(\.language), ["en-GB", "en-GB", "en-GB", "en-GB", "en-GB", "en-US", "en-US"], "accents")
+    same(HouseVoices.list(["Zoey", "Easton"]).first?.name, "Easton", "another set of voices")
+    same(HouseVoices.tape("Easton"), 1, "the others stay as they are")
+}
+
+// MARK: Pauses
+
+do {
+    func quiet(_ seconds: Double) -> [Float] { [Float](repeating: 0.001, count: Int(seconds * 24000)) }
+    func tone(_ seconds: Double) -> [Float] { (0..<Int(seconds * 24000)).map { 0.2 * sin(Float($0) * 0.05) } }
+    let sentence = quiet(0.15) + tone(1) + quiet(0.8) + tone(0.5) + quiet(0.65)
+    // In pieces of 80 ms, as they come, and in odd ones.
+    for size in [1920, 777, 100_000] {
+        var breath = Breath(rate: 24000), out: [Float] = [], at = 0
+        while at < sentence.count {
+            out += breath.add(Array(sentence[at..<min(at + size, sentence.count)]))
+            at += size
+        }
+        out += breath.end()
+        let seconds = Double(out.count) / 24000
+        check(abs(seconds - (0.04 + 1 + 0.8 + 0.5 + 0.5)) < 0.021, "the pause inside stays, the ends get shorter: \(seconds)")
+        same(out.filter { abs($0) > 0.05 }.count, sentence.filter { abs($0) > 0.05 }.count, "no sound is lost")
+    }
+    var silent = Breath(rate: 24000)
+    same(silent.add(quiet(1)).count + silent.end().count, 0, "only silence")
 }
 
 print(failures == 0 ? "ok" : "\(failures) failed")

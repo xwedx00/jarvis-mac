@@ -43,3 +43,30 @@ enum VoiceRanking {
             }
     }
 }
+
+/// The voices that come with Phonon. Why these, with the measurements: docs/VOICE.md.
+enum HouseVoices {
+    /// Calm British men, for the character in docs/PERSONALITY.md. The first one speaks when nothing was chosen.
+    static let chosen = ["Spencer", "Reuben", "Edwin", "Hugh"]
+    private static let british: Set = [
+        "Alfie", "Bryony", "Edwin", "Elodie-Rose", "Freya", "Hugh", "Imogen", "Lottie", "Maeve", "Pippa", "Reuben", "Spencer", "Teddy", "Tilly", "Toby",
+    ]
+    /// The people, the chosen ones first. Twelve more play a part, like the ogre and the snow queen.
+    static func list(_ names: [String]) -> [VoiceInfo] {
+        let people = names.filter { !$0.contains(" ") && $0 != "Azgorath" && $0 != "default" }
+        let first = chosen.filter(people.contains)
+        return (first + people.filter { !first.contains($0) }.sorted()).map {
+            VoiceInfo(id: "phonon." + $0, name: $0, language: british.contains($0) ? "en-GB" : "en-US", quality: .premium)
+        }
+    }
+
+    /// How fast the sound is played, 1 being as it was made. A little less makes a voice deeper and calmer at once, and costs
+    /// nothing: 0.96 is 0.7 of a semitone and 4 % slower. Far below that it sounds like a tape running down.
+    static func tape(_ name: String?) -> Double {
+        switch name {
+        case "Spencer", "Edwin", "Hugh": return 0.96
+        case "Reuben": return 0.98
+        default: return 1
+        }
+    }
+}

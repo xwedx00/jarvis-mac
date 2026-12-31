@@ -40,8 +40,8 @@ The app calls `window.jarvisNative(event)`. Define it before the `load` event; r
   muted: false,
   standby: false,
   speaking: false,         // sentences are playing or about to
-  voice: "phonon.Easton",  // the id in use, also when it was chosen by itself. "" when there is none
-  voiceName: "Easton",
+  voice: "phonon.Spencer",  // the id in use, also when it was chosen by itself. "" when there is none
+  voiceName: "Spencer",
   quality: "premium",      // "premium" | "enhanced" | "default"
   rate: 1,
   canChangeRate: false,    // our own voices have one speed, those of the Mac can change it

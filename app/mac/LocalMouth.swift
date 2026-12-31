@@ -48,7 +48,7 @@ final class LocalMouth: SpeechOut {
             settings.set(true, forKey: Self.processorKey)
             return phonon
         }
-        voices = Self.info(UserDefaults.standard.stringArray(forKey: Self.voicesKey) ?? [])
+        voices = HouseVoices.list(UserDefaults.standard.stringArray(forKey: Self.voicesKey) ?? [])
         idle.onIdle = { [weak self] in self?.unload() }
     }
 
@@ -90,20 +90,11 @@ final class LocalMouth: SpeechOut {
         try PhononModels.install(bundled: source, to: folder)
     }
 
-    /// The people. Twelve more play a part, like the ogre and the snow queen.
-    private static func info(_ names: [String]) -> [VoiceInfo] {
-        let first = names.contains("Easton") ? "Easton" : names.first ?? ""
-        let people = names.filter { !$0.contains(" ") && $0 != "Azgorath" && $0 != "default" && $0 != first }.sorted()
-        return ([first] + people).filter { !$0.isEmpty }.map {
-            VoiceInfo(id: "phonon." + $0, name: $0, language: "en", quality: .premium)
-        }
-    }
-
     func load(_ progress: @escaping @Sendable (Double) -> Void) async throws {
         let names = try await model.get(progress).voices
         DispatchQueue.main.async { [weak self] in
             UserDefaults.standard.set(names, forKey: Self.voicesKey)
-            self?.voices = Self.info(names)
+            self?.voices = HouseVoices.list(names)
             self?.isLoaded = true
             self?.idle.used()
         }
@@ -122,11 +113,16 @@ final class LocalMouth: SpeechOut {
                 // Changing the voice takes half a second, so only when it is another one.
                 if let voice, voice != phonon.voice { try await phonon.setVoice(voice) }
                 try Task.checkCancellation()
-                try await phonon.speak(text) { [weak self] samples in
+                let rate = (Phonon.sampleRate * HouseVoices.tape(voice)).rounded()
+                let trim = Trim()
+                let play: @Sendable ([Float]?) -> Void = { [weak self] samples in
                     DispatchQueue.main.async { [weak self] in
-                        if let self, self.round == round { sounds.call(Sound(samples: samples, rate: Phonon.sampleRate)) }
+                        let sound = samples.map { trim.breath.add($0) } ?? trim.breath.end()
+                        if let self, self.round == round, !sound.isEmpty { sounds.call(Sound(samples: sound, rate: rate)) }
                     }
                 }
+                try await phonon.speak(text) { play($0) }
+                play(nil)
                 ok = true
             } catch is CancellationError {
             } catch {
@@ -175,4 +171,9 @@ final class LocalMouth: SpeechOut {
         let model = self.model
         Task { await model.drop() }
     }
+}
+
+/// The pauses of one sentence. Used on the main thread only.
+private final class Trim: @unchecked Sendable {
+    var breath = Breath(rate: Phonon.sampleRate)
 }
