@@ -60,6 +60,10 @@ bool Engine::init(const Options & opt, std::string & err) {
 void Engine::reset() { if (p->backend) p->backend->reset(); }
 void Engine::save_state(StateSnapshot & out) const { if (p->backend) p->backend->save_state(out); }
 void Engine::restore_state(const StateSnapshot & in) { if (p->backend) p->backend->restore_state(in); }
+size_t Engine::set_cache_mib(size_t mib, std::string & err) {
+    if (!p->backend) { err = "engine not initialized"; return 0; }
+    return p->backend->set_cache_mib(mib, err);
+}
 bool Engine::save_session(const std::string & base, std::string & err) {
     if (!p->backend) { err = "engine not initialized"; return false; }
     return p->backend->save_session(base, err);

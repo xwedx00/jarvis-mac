@@ -224,6 +224,25 @@ struct MetalRuntime {
         return [dev newBufferWithBytesNoCopy:p length:sz options:MTLResourceStorageModeShared deallocator:nil];
     }
 
+    // Address space for `max_bytes`, of which a buffer covers the front. Pages cost memory only when they are used.
+    void * reserve(size_t max_bytes) {
+        const size_t ps = (size_t) getpagesize(), sz = (max_bytes + ps - 1) & ~(ps - 1);
+        void * p = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) return nullptr;
+        vm_allocs.push_back({p, sz});
+        return p;
+    }
+    id<MTLBuffer> front(void * base, size_t bytes) {
+        const size_t ps = (size_t) getpagesize(), sz = (std::max<size_t>(bytes, ps) + ps - 1) & ~(ps - 1);
+        return [dev newBufferWithBytesNoCopy:base length:sz options:MTLResourceStorageModeShared deallocator:nil];
+    }
+    // Give the pages behind the first `keep` bytes back to the system at once. No buffer may cover them any more.
+    static bool drop_tail(void * base, size_t keep, size_t max_bytes) {
+        const size_t ps = (size_t) getpagesize(), a = (std::max<size_t>(keep, ps) + ps - 1) & ~(ps - 1), b = (max_bytes + ps - 1) & ~(ps - 1);
+        if (a >= b) return true;
+        return mmap((uint8_t *) base + a, b - a, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != MAP_FAILED;
+    }
+
     id<MTLComputePipelineState> pipe(const std::string & name) {
         auto it = pso.find(name);
         if (it != pso.end()) return it->second;

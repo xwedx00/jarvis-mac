@@ -4,6 +4,7 @@
 
 #include "core/metal_runtime.h"
 #include "core/gguf_utils.h"
+#include "core/expert_resize.h"
 #include "smol/engine.h"
 #include "smol/q4pack.h"
 
@@ -36,6 +37,8 @@ struct ExpertGroup {
     bool      split_gu = false;       // true when gate & up are separate tensors
     size_t    gu_bytes = 0, up_bytes = 0, dn_bytes = 0, stride = 0;
     int       n_slots = 0;
+    int       max_slots = 0;          // the size at the start; resize() never goes above it
+    void *    gu_base = nullptr, * up_base = nullptr, * dn_base = nullptr;
 
     id<MTLBuffer> gu_bank = nil;      // [n_slots * gu_bytes]
     id<MTLBuffer> up_bank = nil;      // [n_slots * up_bytes] if split_gu
@@ -170,6 +173,8 @@ public:
             for (int r = 0; r < cnt; ++r) {
                 const int ex = pack_r2e[(size_t) il * n_experts + r];
                 const int64_t key = (int64_t) il * n_experts + ex;
+                const auto have = gr.slot_of.find(key);
+                if (have != gr.slot_of.end()) { wj.slots[r] = -1; continue; } // after resize(): it is here already
                 const int vic = gr.lru.front();
                 if (gr.key_of[vic] >= 0) {
                     gr.slot_of.erase(gr.key_of[vic]);
@@ -205,6 +210,7 @@ public:
                     if (pread(fd, stage.data(), nbytes, foff) != (ssize_t) nbytes) continue;
                     for (int j = 0; j < n; ++j) {
                         const int sl = wj.slots[r0 + j];
+                        if (sl < 0) continue;
                         const uint8_t * p = stage.data() + (size_t) j * stride;
                         memcpy((uint8_t *) gr.gu_bank.contents + (size_t) sl * gr.gu_bytes, p, gr.gu_bytes);
                         p += gr.gu_bytes;
@@ -299,11 +305,13 @@ public:
             gr.n_slots = std::max(std::min(n_experts, 32), (int) (g_budget / std::max<size_t>(1, gr.stride)));
             gr.n_slots = std::min(gr.n_slots, layer_counts[g] * n_experts);
 
-            // Only mlock expert cache when small (<=2048 MiB); on 8 GB Macs wiring >3.5 GB triggers swap throttling!
-            const bool pin_exp = (cache_mib <= 2048);
-            gr.gu_bank = rt.buf_vm((size_t) gr.n_slots * gr.gu_bytes, pin_exp);
-            if (gr.split_gu) gr.up_bank = rt.buf_vm((size_t) gr.n_slots * gr.up_bytes, pin_exp);
-            gr.dn_bank = rt.buf_vm((size_t) gr.n_slots * gr.dn_bytes, pin_exp);
+            // Not locked in memory: resize() gives pages back while the engine runs.
+            gr.max_slots = gr.n_slots;
+            gr.gu_base = rt.reserve((size_t) gr.n_slots * gr.gu_bytes);
+            if (gr.split_gu) gr.up_base = rt.reserve((size_t) gr.n_slots * gr.up_bytes);
+            gr.dn_base = rt.reserve((size_t) gr.n_slots * gr.dn_bytes);
+            if (!gr.gu_base || !gr.dn_base || (gr.split_gu && !gr.up_base)) { err = "failed to reserve the expert cache"; return false; }
+            bind_banks(rt, gr);
             if (!gr.gu_bank || !gr.dn_bank || (gr.split_gu && !gr.up_bank)) {
                 err = "failed to allocate Metal expert cache banks";
                 return false;
@@ -328,6 +336,64 @@ public:
                     used / 1048576.0, total_model_exp / 1048576.0);
         }
         return true;
+    }
+
+    static void bind_banks(MetalRuntime & rt, ExpertGroup & gr) {
+        gr.gu_bank = rt.front(gr.gu_base, (size_t) gr.n_slots * gr.gu_bytes);
+        if (gr.split_gu) gr.up_bank = rt.front(gr.up_base, (size_t) gr.n_slots * gr.up_bytes);
+        gr.dn_bank = rt.front(gr.dn_base, (size_t) gr.n_slots * gr.dn_bytes);
+    }
+
+    size_t bytes() const { size_t b = 0; for (const auto & g : groups) b += (size_t) g.n_slots * g.stride; return b; }
+    size_t max_bytes() const { size_t b = 0; for (const auto & g : groups) b += (size_t) g.max_slots * g.stride; return b; }
+
+    // Change the size while the engine lives. Shrinking keeps the most used experts, moves them together and gives
+    // the rest of the memory back at once; nothing is written, everything is on the SSD already. Growing only makes
+    // room. No command buffer and no read may be running.
+    bool resize(MetalRuntime & rt, size_t want_bytes, std::string & err) {
+        const double share = std::min(1.0, (double) want_bytes / (double) std::max<size_t>(1, max_bytes()));
+        int32_t * smp = slot_map_ptr();
+        for (auto & gr : groups) {
+            // One batch of a long prompt can need every expert of a layer at once.
+            const int least = std::min(gr.max_slots, n_experts + 32);
+            const int next = std::clamp((int) (share * gr.max_slots), least, gr.max_slots);
+            if (next == gr.n_slots) continue;
+            const int old = gr.n_slots;
+            gr.gu_bank = nil; gr.up_bank = nil; gr.dn_bank = nil;
+            if (next < old) {
+                for (const auto & [from, to] : plan_shrink(gr.key_of, gr.lfu_score, next)) {
+                    if (gr.key_of[to] >= 0) { gr.slot_of.erase(gr.key_of[to]); if (smp) smp[gr.key_of[to]] = -1; }
+                    memcpy((uint8_t *) gr.gu_base + (size_t) to * gr.gu_bytes, (uint8_t *) gr.gu_base + (size_t) from * gr.gu_bytes, gr.gu_bytes);
+                    if (gr.split_gu) memcpy((uint8_t *) gr.up_base + (size_t) to * gr.up_bytes, (uint8_t *) gr.up_base + (size_t) from * gr.up_bytes, gr.up_bytes);
+                    memcpy((uint8_t *) gr.dn_base + (size_t) to * gr.dn_bytes, (uint8_t *) gr.dn_base + (size_t) from * gr.dn_bytes, gr.dn_bytes);
+                    gr.key_of[to] = gr.key_of[from]; gr.lfu_score[to] = gr.lfu_score[from]; gr.key_of[from] = -1;
+                    gr.slot_of[gr.key_of[to]] = to; if (smp) smp[gr.key_of[to]] = to;
+                }
+                for (int s = next; s < old; ++s) if (gr.key_of[s] >= 0) { gr.slot_of.erase(gr.key_of[s]); if (smp) smp[gr.key_of[s]] = -1; }
+                bool ok = MetalRuntime::drop_tail(gr.gu_base, (size_t) next * gr.gu_bytes, (size_t) gr.max_slots * gr.gu_bytes) &&
+                          MetalRuntime::drop_tail(gr.dn_base, (size_t) next * gr.dn_bytes, (size_t) gr.max_slots * gr.dn_bytes);
+                if (gr.split_gu) ok = MetalRuntime::drop_tail(gr.up_base, (size_t) next * gr.up_bytes, (size_t) gr.max_slots * gr.up_bytes) && ok;
+                if (!ok) err = "the system did not take the memory back";
+            }
+            gr.n_slots = next;
+            gr.key_of.resize((size_t) next, -1);
+            gr.lfu_score.resize((size_t) next, 0.0f);
+            gr.pending.reset(new std::atomic<int>[next]);
+            for (int s = 0; s < next; ++s) gr.pending[s] = 0;
+            // Free slots first, then the least used ones: the front of the list is replaced first.
+            std::vector<int> order((size_t) next);
+            for (int s = 0; s < next; ++s) order[(size_t) s] = s;
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+                const float x = gr.key_of[a] < 0 ? -1.0f : gr.lfu_score[a], y = gr.key_of[b] < 0 ? -1.0f : gr.lfu_score[b];
+                return x < y;
+            });
+            gr.lru.clear();
+            gr.pos.resize((size_t) next);
+            for (int s : order) gr.pos[(size_t) s] = gr.lru.insert(gr.lru.end(), s);
+            bind_banks(rt, gr);
+            if (!gr.gu_bank || !gr.dn_bank || (gr.split_gu && !gr.up_bank)) { err = "failed to bind the expert cache after resizing"; return false; }
+        }
+        return err.empty();
     }
 
     // Fetch experts ex[0..n) for layer il into RAM banks; supports zero-CPU MTLIOCommandQueue -> MTLSharedEvent!

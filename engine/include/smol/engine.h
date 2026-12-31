@@ -56,6 +56,10 @@ public:
     void restore_state(const StateSnapshot & in);
 
     // Conversations on disk (qwen4exp with Options::kv_dir): BASE.kv and BASE.state.
+    // Give memory back, or take it again, while the engine runs (qwen4exp). Below about half of the starting size the
+    // engine stops skipping experts, so that answers stay right and only become slower. Returns the MiB in use now.
+    size_t set_cache_mib(size_t mib, std::string & err);
+
     bool save_session(const std::string & base, std::string & err);
     bool load_session(const std::string & base, std::string & err);
     const std::vector<int32_t> & history() const; // the tokens the engine holds now

@@ -382,6 +382,31 @@ public:
         }
     }
 
+    // The routing chosen at the start, for the full cache.
+    struct Routing { int mode; int pf_cap, pf_top1; float cache_prior, pf_cache_prior; } full_routing{};
+
+    size_t set_cache_mib(size_t mib, std::string & err) override {
+        drain_prefetched();
+        {   // forget what the prefetcher still wants; what it is reading now is staged and harmless
+            std::lock_guard<std::mutex> lk(pf_mu);
+            pf_req.clear();
+        }
+        const size_t before = ecache.bytes();
+        if (!ecache.resize(rt, mib << 20, err)) return ecache.bytes() >> 20;
+        const double part = (double) ecache.bytes() / (double) std::max<size_t>(1, ecache.max_bytes());
+        if (ecache.bytes() > before) ecache.warm_from_pack(warm_pct, opt.verbose);
+        // The fast mode answers from the experts that are in memory. With few of them that would be wrong answers,
+        // so a small cache routes exactly: every expert the model asks for is read.
+        if (part >= 0.6) {
+            gpu_route_mode = full_routing.mode; pf_cap = full_routing.pf_cap; pf_top1_always = full_routing.pf_top1;
+            cache_prior = full_routing.cache_prior; pf_cache_prior = full_routing.pf_cache_prior;
+        } else {
+            gpu_route_mode = 0; pf_cap = 0; pf_top1_always = 1; cache_prior = 0.0f; pf_cache_prior = 0.0f;
+        }
+        if (opt.verbose) fprintf(stderr, "smol: expert cache %.0f -> %.0f MiB, %s\n", before / 1048576.0, ecache.bytes() / 1048576.0, part >= 0.6 ? "fast routing" : "exact routing");
+        return ecache.bytes() >> 20;
+    }
+
     std::string arch_name() const override { return "qwen4exp"; }
     int  n_vocab()     const override { return hp.n_vocab; }
     int  n_vocab_pad() const override { return hp.n_vocab_pad; }
@@ -840,6 +865,8 @@ public:
             if (!getenv("SMOL_PF_TOP1"))        pf_top1_always = 0;
             if (!getenv("SMOL_PF_CACHE_PRIOR")) pf_cache_prior = 0.40f;
         }
+
+        full_routing = {gpu_route_mode, pf_cap, pf_top1_always, cache_prior, pf_cache_prior};
 
         // 5. Allocate DeltaNet recurrent states & Q8_0 KV caches
         const int conv_ch = 2 * hp.ssm_n_group * hp.ssm_d_state + hp.ssm_dt_rank * hp.ssm_d_state;

@@ -21,48 +21,91 @@ engine/  smol-metal with --kv-dir: Qwen 4, experts and context on the SSD, conve
 4. **Append only.** A conversation is only ever extended, byte for byte, so the engine reuses what it has read.
 5. **Never freeze the Mac.** When memory gets short the model gives way, not the computer.
 
-## Agents and freezing
+## The conversation
 
-- An agent is a transcript file, `~/.jarvis/agents/<id>.jsonl`, and a state. Nothing else. A frozen agent costs no memory:
-  its transcript is on disk, and the engine's `--kv-dir` holds what the model has read (`--sessions`).
-- `main` is the orchestrator and the voice. It can start helpers with the tool `agent`. While helpers work, `main` is
-  frozen in time. Their short reports (at most 200 words) come back as the tool result, and `main` goes on.
-- States: `ready` waits for the model, `thinking` the engine reads or thinks, `writing`, `tool` runs a tool, `waiting` for the
-  user's yes, `frozen` (by the user, the guard, or because it waits for helpers), `done`, `failed`.
-- **Scheduler:** the user's own words come first: a running helper's generation is cancelled and repeated later. Otherwise
-  stay with the agent that is loaded, because switching costs a second or more; after 6 turns in a row the longest waiting
-  one gets a turn. Tools of several agents may run at the same time as one agent thinks.
-- After a crash or a restart every unfinished agent comes back as `frozen` and goes on when the user says so (or by itself
-  if `resume` is on).
+The user has one conversation, with `main` (Jarvis). It has no sessions to choose from. What Jarvis knows about the user and
+the work comes from the memory layer, so the conversation file can start anew at any time (a new one begins after 12,000 tokens or
+a night) and nobody notices.
 
-## The memory guard
+## The board: how agents share work
 
-Reads every 2 s: total, available, swap in use, macOS pressure level (`kern.memorystatus_vm_pressure_level`: 1, 2 or 4) and the
-footprint of the engine and of the tools' process groups.
+Agents don't talk in a chat. They work on **issues**, kept in `~/.jarvis/board.db` or an equivalent file with atomic writes.
 
-| Level | When | What happens |
-|---|---|---|
-| green | pressure 1 and at least 700 MB available | everything runs, up to 6 agents |
-| yellow | pressure 2, or under 700 MB available, or swap grew by 200 MB in a minute | no new agents, heavy tools one at a time, and the engine is restarted with the small cache (`--cache-mib 1400` instead of 3264) at the next turn end if yellow lasts 20 s |
-| red | pressure 4, or under 300 MB available, or a heavy tool is waiting for room | the engine is **parked**: it ends its turn, stores its conversation, and its process exits. About 5 GB are free. The heavy tool runs. Then the engine comes back (about 5 s) and goes on where it was |
+- `main` writes issues: a title, what "done" means, what it depends on, a priority. The program, not a model, hands them out.
+- **Claim:** taking an issue is one atomic step and gives a lease with a number that only goes up. Whoever comes with an old number
+  is refused, so a frozen and revived agent can't write over a newer one. A lease of a dead agent ends; a frozen agent keeps its own.
+- **Comments** carry progress, questions and results. A question to another agent or to the user puts the issue into `blocked` until it
+  is answered. An agent reads only comments that are new for it, cut to their first 60 words; the rest on request.
+- **Done needs proof.** An agent proposes a result with evidence (a test that ran, a file, a page that opens). Checks that a program
+  can make are made by the program. Then `main` accepts it or sends it back with a comment, at most twice; after that the user decides.
+- Every operation carries a key and may be repeated without harm.
+- States: `open`, `claimed`, `blocked`, `review`, `done`, `failed`.
 
-- Parking beats swapping: the experts are on the SSD anyway, so nothing has to be written, and nothing wears out.
-- **Heavy tools:** commands that start browsers, `npm`/`pnpm`/`yarn`/`bun install|build|test|dev`, `cargo`, `swift build`,
-  `xcodebuild`, `docker`, `playwright`, or anything whose process group passes 600 MB while it runs.
-- A tool whose group passes 4 GB, or that grows while the level is red and the engine is already parked, is paused
-  (`SIGSTOP`) and the user is asked.
-- Going back up needs 30 s of calm, so that nothing flaps.
-- The guard's decisions are pure functions of the readings (testable), and each one is an event on the screen with its reason.
+## Freezing
+
+- An agent is a transcript file, `~/.jarvis/agents/<id>.jsonl`, its issue and a state. Nothing else. A frozen agent costs no memory:
+  the engine's `--kv-dir` holds what the model has read.
+- **Priority:** the user's own words, then `main`, then issues by priority, then age. The guard freezes from the bottom and wakes from the top.
+- **Scheduler:** when the user speaks, a helper's generation is cancelled and repeated later. Otherwise stay with the agent that is
+  loaded, because switching costs a second or more; after 6 turns in a row the longest waiting one gets a turn. Tools of several
+  agents run while another agent thinks.
+- After a crash or a restart every unfinished agent comes back as `frozen` and goes on by itself when `resume` is on (the default).
+
+## Memory of the Mac: everything runs, the model gives way
+
+The engine can give its memory back while it lives (`POST /v1/memory {"cache_mib": N}` on the engine, applied between two tokens). With
+less it answers more slowly, never wrongly. So nothing has to stop when builds and browsers need room.
+
+The guard reads every second: total, available, compressed, swap in use and its growth, macOS pressure (`kern.memorystatus_vm_pressure_level`), the
+engine's footprint and that of every tool's process group, and the processor load.
+
+1. **Continuous give and take.** Target: 600 MB available. `next = cache + (available - 600)`, in steps of 128 MB or more, between 260 MB
+   (about 2 tokens a second) and the full size. Down at once, up after 5 s of calm and at most 512 MB at a time.
+2. **Room before a start.** Before a tool that is known or remembered to be large (its own peak of last time is stored by command), the
+   cache shrinks first and the tool starts when the room is there.
+3. **Soft limits for tools.** Builds and tests run with a lower priority (`taskpolicy -c utility`, `nice`), with worker counts for this Mac
+   (`-j2`, one Playwright worker, `NODE_OPTIONS=--max-old-space-size` from the room there is). Dev servers that nobody used for 5 minutes are
+   paused (`SIGSTOP`) and wake up with the next request of a tool or the user.
+4. **Hard limits.** When the cache is at its smallest and pressure is still critical: freeze helpers from the lowest priority, then pause
+   the largest tool group of the lowest priority, one at a time, each with a reason on the screen. They come back in reverse order.
+5. **Last resort: parking.** Only when 1 to 4 are used up, or the user asks: the engine stores its conversation and leaves the memory
+   entirely (about 5 s to come back).
+
+- Levels for the screen: `free` (the full cache), `shared` (smaller), `tight` (the smallest), `parked`.
+- Every decision is a pure function of readings and history, tested with recorded and invented courses: no flapping, no starving, always
+  back to full when the room returns.
+- `main` is told in one line when the state changes while it works ("a build runs, you are slow for now"), because it may plan around it.
+
+## Memory of the assistant
+
+Our own, because the hardware is small. Three layers, all plain files the user can read and edit under `~/.jarvis/memory/`:
+
+- `facts.jsonl`: subject, relation, value, since, until, source. A changed fact ends the old one. `core.md`: at most 150 tokens of what always
+  matters, in every system text.
+- `days/*.md`: what was said and done, word for word, with a full text index.
+- Finding costs no model call: words, names, dates and freshness are scored by the program, and at most 4 lines (120 tokens) are put in
+  front of a message. The model can ask for more with `recall`.
+- Learning happens when the model is idle: it reads the day's talk once and proposes facts; the program refuses doubles and contradictions
+  without a date.
+
+## Skills and MCP
+
+Nothing is built in, everything can be connected. A skill is a folder with `SKILL.md` in `~/.jarvis/skills` or `.agents/skills`. MCP servers stand in
+`~/.jarvis/mcp.json` in the usual form; they start with the first use and stop after 5 idle minutes. The model sees one line for each and
+opens what it needs with the tool `use {name, input?}`: without `input` it gets the instructions or the list of tools with their fields, with `input`
+the call is made. So a hundred connected tools cost about as many tokens as their names.
 
 ## Tools of an agent
 
-`read`, `write`, `edit`, `run`, `agent` (only `main`), `remember`. Six, short descriptions. Everything else is a command line
-program or a skill (a folder with `SKILL.md`; only names and one line each go into the prompt).
+`read`, `write`, `edit`, `run`, `use`, `recall`, `board`, and for helpers `finish`. Short descriptions, under 900 tokens with the system
+text. Everything else is a command line program, a skill or an MCP server.
 
 - `read {path, from?, lines?}` at most 400 lines or 16 KB. `write {path, text}`. `edit {path, old, new}`: `old` must occur once.
 - `run {command, seconds?}`: `/bin/sh -c`, own process group, output cut to the last 6 KB, 120 s unless asked for more.
-- `agent {name, task}`: several calls in one answer start several helpers.
-- `remember {text}`: one line into `~/.jarvis/memory.md`; the last 40 lines are part of the system text of new conversations.
+- `run` with `keep: true` starts something that stays (a dev server); it gets a name, its output goes to a file, and it ends with Jarvis.
+- `board {do: "add"|"list"|"comment"|"accept"|"return", ...}`. A helper has only `comment` (progress, or a question to `main` or the user) and
+  `finish {result, evidence, trouble?}`.
+- `recall {words}`, and `recall {learn: {subject, relation, value}}` for something the user wants kept.
 - **Permission:** reading inside the workspace is free. Writing outside the workspace and every `run` ask first, unless the user
   chose "always" for that program in that workspace, or the mode is `auto`. Never free, not even in `auto`: `sudo`, `rm` outside the
   workspace, `git push`, anything that writes under `~/.ssh` or `~/.jarvis`.
@@ -81,7 +124,8 @@ Listens on 127.0.0.1:4747 only. Every request needs the token from `~/.jarvis/to
 | `POST /say` | `{text, to?}` the user speaks or types (to `main` unless told otherwise) |
 | `POST /stop` | `{id?}` stop generating and speaking; with `id` end that agent |
 | `POST /freeze`, `/thaw` | `{id}` |
-| `POST /answer` | `{ask, yes, always?}` |
+| `POST /answer` | `{ask, yes?, key?, text?, always?}` |
+| `GET /board`, `GET /open?ref=` | the issues with their comments; the content of a card's file, diff or log |
 | `POST /settings` | any of `{mode: "ask"|"auto", voice: bool, workspace, max_agents, resume}` |
 | `POST /heard` | `{text, final}` live transcript from the microphone, echoed as event `heard` |
 | `POST /level` | `{who: "user"|"jarvis", v: 0..1}` loudness for the orb, not stored, echoed as event `level` |
@@ -97,7 +141,9 @@ Listens on 127.0.0.1:4747 only. Every request needs the token from `~/.jarvis/to
 | `text` | `id, delta` words of the answer; `think: true` for reasoning |
 | `tool` | `id, call, name, args, phase: "start"\|"out"\|"end"`, with `out` (a piece of output), `ok, ms, note` at the end |
 | `diff` | `id, call, path, add, del, lines: [[" "\|"+"\|"-", text], ...]` at most 200 lines |
-| `ask` | `ask, id, title, detail, always` (what "always" would allow) |
+| `ask` | `ask, id, kind: "allow"\|"choose"\|"tell", title, detail, options: [{key, text, why?}], always, free: bool`. The answer can be clicked, typed or spoken |
+| `card` | `id, issue, kind: "result"\|"good"\|"bad"\|"need"\|"info", title, text, open?: {what: "url"\|"file"\|"diff"\|"log", ref}, replaces?`: what the user should see: the finished thing, what went well, what went wrong |
+| `issue` | `issue, title, state, by, depends, priority, last` when an issue changes |
 | `asked` | `ask, yes` |
 | `say` | `n, text, end?` one sentence to speak, in order. `end: true` closes the answer |
 | `hush` | stop speaking now |
@@ -105,14 +151,14 @@ Listens on 127.0.0.1:4747 only. Every request needs the token from `~/.jarvis/to
 | `level` | `who, v` |
 | `turn` | `id, read, reused, wrote, read_ms, write_ms` |
 | `engine` | `state: "off"\|"starting"\|"ready"\|"reading"\|"writing"\|"parked", agent, cache_mib, why` |
-| `memory` | `total, available, swap, pressure, level, engine, tools` in MB |
+| `memory` | `total, available, swap, pressure, level: "free"\|"shared"\|"tight"\|"parked", engine, cache, tools: [{name, mb, paused}]` in MB, only when something changed |
 | `guard` | `level, action, why` |
 | `error` | `text, id?` |
 
 ## Voice
 
-- **In:** the Mac's own speech recognition, on the device. Hold a key, or the hands-free mode with the orb. Speaking while Jarvis
-  speaks stops it (barge-in).
-- **Out:** the best installed voice of the Mac (Premium, then Enhanced, then the default), sentence by sentence while the model
-  still writes. Its loudness moves the orb. It needs no memory of ours.
-- Answers for speech are short: `main`'s system text says so. Code, paths and tables go to the screen, never into the voice.
+- Our own local models, English only, that leave the graphics chip to Qwen. The choice and its measurements are in `docs/VOICE.md`.
+- Hold a key, or hands-free. Speaking while Jarvis speaks stops it. Jarvis never hears itself.
+- Sentence by sentence while the model still writes. Loudness moves the orb. When the model is slow, Jarvis says early and shortly what it is
+  doing instead of leaving silence.
+- Answers for speech are short. Code, paths and tables go to the screen, never into the voice.

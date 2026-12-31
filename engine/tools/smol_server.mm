@@ -5,6 +5,7 @@
 //
 // Endpoints:
 //   GET  /health                -> 200 {"status":"ok"}
+//   GET, POST /v1/memory        -> {"cache_mib":N}: give memory back or take it again while running
 //   GET  /v1/models             -> 200 OpenAI models list
 //   POST /v1/chat/completions   -> OpenAI chat completions (SSE streaming & non-streaming)
 //   OPTIONS *                   -> 204 CORS preflight
@@ -26,6 +27,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mach/mach.h>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -773,6 +775,20 @@ struct ServerState {
     const char * raw_chat_tmpl = nullptr;
 
     std::mutex infer_mu;
+    std::atomic<long> want_cache_mib{-1}; // POST /v1/memory; applied between two tokens
+    std::atomic<long> cache_mib_now{0};
+
+    // Only while infer_mu is held and nothing runs on the GPU.
+    void apply_memory() {
+        const long want = want_cache_mib.exchange(-1);
+        if (want < 0) return;
+        std::string err;
+        const double t0 = wall_now();
+        const size_t now = eng.set_cache_mib((size_t) want, err);
+        if (now > 0) cache_mib_now = (long) now;
+        if (!err.empty()) fprintf(stderr, "[smol-server] memory: %s\n", err.c_str());
+        else fprintf(stderr, "[smol-server] expert cache is %zu MiB now (%.2fs)\n", now, wall_now() - t0);
+    }
     std::vector<int32_t> cached_tokens; // exact tokens currently resident in eng's KV/conv cache
     smol::StateSnapshot  sys_kv;        // bit-exact KV+recurrent checkpoint of system+tools prefix for instant new-chat TTFT
     std::vector<int32_t> sys_tokens;
@@ -1236,6 +1252,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                 }
                 return;
             }
+            st.apply_memory();
             size_t chunk = std::min(pf_step, n_prefill - pf_done);
             bool save_here = false;
             if (sys_save_split > 0 && reused == 0 && pf_done < sys_save_split && pf_done + chunk >= sys_save_split) {
@@ -1776,6 +1793,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
 
         bool engine_failed = false;
         while (keep_going && client_alive) {
+            st.apply_memory();
             const int kv_rem   = st.cfg.max_ctx - st.eng.pos();
             const int rem_toks = max_new - completion_tokens;
             if (kv_rem < 1 || rem_toks < 1) {
@@ -2043,6 +2061,27 @@ static void handle_client(int client_fd, ServerState * st) {
         st->cfg.alias + "-nothink"
     };
 
+    if (req.path == "/v1/memory") {
+        // {"cache_mib": N} from the program that watches the Mac's memory. A running answer goes on: the change is made
+        // between two tokens (or two pieces of a long prompt).
+        if (req.method == "POST") {
+            JsonParser p{req.body.data(), req.body.size(), 0};
+            JsonValue root;
+            std::string perr;
+            const bool parsed = p.parse(root, perr) && root.is_object();
+            const JsonValue * v = parsed ? root.get("cache_mib") : nullptr;
+            if (!v || !v->is_number() || v->num < 0) { send_error_json(client_fd, 400, "Bad Request", "cache_mib is missing"); close(client_fd); return; }
+            st->want_cache_mib = (long) v->num;
+            std::unique_lock<std::mutex> lk(st->infer_mu, std::try_to_lock);
+            if (lk.owns_lock()) { @autoreleasepool { st->apply_memory(); } }
+        }
+        task_vm_info_data_t i; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+        const long foot = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t) &i, &n) == KERN_SUCCESS ? (long) (i.phys_footprint >> 20) : -1;
+        send_json_response(client_fd, 200, "OK", "{\"cache_mib\":" + std::to_string(st->cache_mib_now.load()) + ",\"pending\":" + (st->want_cache_mib.load() >= 0 ? "true" : "false") +
+                                              ",\"footprint_mib\":" + std::to_string(foot) + "}");
+        close(client_fd);
+        return;
+    }
     if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/models")) {
         std::string body = "{\"object\":\"list\",\"data\":[";
         for (size_t i = 0; i < aliases.size(); ++i) {
@@ -2240,6 +2279,7 @@ int main(int argc, char ** argv) {
             wall_now() - t_init0, st.eng.arch_name().c_str(), st.cfg.model_path.c_str(), st.cfg.alias.c_str(),
             st.eng.n_vocab(), st.cfg.max_ctx);
 
+    st.cache_mib_now = (long) st.cfg.cache_mib;
     if (!st.cfg.kv_dir.empty()) {
         const bool ok = st.talks.open(st.cfg.kv_dir, st.cfg.sessions,
             [&st](const std::string & b, std::string & e) { return st.eng.save_session(b, e); },
