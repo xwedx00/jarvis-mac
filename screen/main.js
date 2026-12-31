@@ -1,170 +1,250 @@
-import {Orb} from './orb.js';
-import {Panes} from './panes.js';
-const $ = s => document.querySelector(s), el = (t, c, x) => { const e = document.createElement(t); if (c) e.className = c; if (x !== undefined) e.textContent = x; return e; };
-const q = new URLSearchParams(location.search), token = q.get('t') || '', native = window.webkit?.messageHandlers?.jarvis;
-const S = {agents: new Map(), asks: new Map(), engine: {state: 'starting'}, settings: {}, to: 'main', seq: 0, spoken: '', heard: '', voice: {}, voices: [], talk: []};
-const panes = new Panes($('#panes'), $('#shelf'), id => S.agents.get(id)?.name || id, () => document.body.classList.toggle('quiet', !panes.any()));
+// What is on the screen: one scene at a time, and the user always comes first.
+//
+// Amber is you. White is Jarvis with the large model, green is Jarvis with the small one. Red broke. Dark sleeps.
+(() => {
+const {el, grow, plain, isLong, clip} = words, $ = s => document.querySelector(s);
+const q = new URLSearchParams(location.search), token = q.get('t') || '', demo = q.has('demo'), app = () => window.webkit?.messageHandlers?.jarvis;
+const store = { get: (k, or) => { try { return JSON.parse(localStorage.getItem('jarvis.' + k)) ?? or; } catch { return or; } }, set: (k, v) => { try { localStorage.setItem('jarvis.' + k, JSON.stringify(v)); } catch {} } };
+const S = window.S = {agents: new Map(), asks: new Map(), cards: [], diffs: [], doing: {}, said: [], full: '', you: '', note: '', settings: {}, engine: {state: 'ready'}, mem: {}, model: '', voice: {}, view: '', pick: null, thing: 0, seq: 0, run: new Set(), plain: demo ? q.has('plain') : store.get('plain', false), log: demo ? [] : store.get('log', []), off: false};
+const glass = new Glass($('#glass')); glass.plain = S.plain;
 
-let post = (path, body) => fetch(path, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Jarvis-Token': token}, body: JSON.stringify(body)}).then(r => { if (!r.ok) throw new Error(r.status); });
-const send = (path, body) => post(path, body).catch(() => note('That did not reach the core.'));
-const app = m => native?.postMessage(m);
+// ---- to the core
+async function call(path, body) {
+  if (demo) return window.demoCall?.(path, body) ?? {};
+  const r = await fetch(path, {method: body === undefined ? 'GET' : 'POST', headers: {'X-Jarvis-Token': token, ...(body === undefined ? {} : {'Content-Type': 'application/json'})}, body: body === undefined ? undefined : JSON.stringify(body)});
+  const text = await r.text(); let j; try { j = JSON.parse(text); } catch { j = {text}; } if (!r.ok) { const e = new Error(j.error || 'It answered ' + r.status + '.'); e.status = r.status; throw e; } return j;
+}
+const note = t => { S.note = t; tellReader(t); paint(); };
+const send = (path, body) => call(path, body).catch(e => { note(e.status ? 'That did not work: ' + e.message + '.' : 'That did not reach me. I keep trying to connect.'); throw e; });
+const native = m => app()?.postMessage(m), quiet = () => {};
+const forget = () => { S.cards.forEach(c => c.fresh = false); S.said = []; S.full = ''; S.note = ''; S.pick = null; S.thing = 0; };
+function tell(text) {
+  if (!S.asks.size) { keepTalk(); forget(); S.you = text; S.sent = true; S.diffs = []; S.doing = {}; } S.view = ''; for (let i = 0; i < 3; i++) setTimeout(() => glass.pulse(-1, 1.1, true), i * 90); paint();
+  send('/say', {text}).catch(() => { S.sent = false; if (!$('#type').value) $('#type').value = text; paint(); });
+}
+const live = $('#live'); let liveAt = 0; const tellReader = t => { clearTimeout(liveAt); liveAt = setTimeout(() => { live.textContent = t; }, 60); };
 
-// ---- agents around the ball
-const nodes = new Map();
-const orb = new Orb($('#orb'), (id, x, y, left, room) => {
-  const n = nodes.get(id); if (!n) return;
-  n.style.maxWidth = Math.round(room) + 'px';
-  n.classList.toggle('left', left);
-  n.style.transform = `translate(${Math.round(left ? x - n.offsetWidth : x)}px,${Math.round(y - n.offsetHeight / 2)}px)`;
-});
-const WORDS = {ready: 'waits for its turn', thinking: 'thinks', writing: 'writes', tool: 'works', waiting: 'asks you', frozen: 'frozen', done: 'done', failed: 'failed'};
-function drawAgents() {
-  const shown = [...S.agents.values()].filter(a => a.id !== 'main' && !a.gone).slice(-6);
-  for (const [id, n] of nodes) if (!shown.some(a => a.id === id)) { n.remove(); nodes.delete(id); }
-  for (const a of shown) {
-    let n = nodes.get(a.id);
-    if (!n) { n = el('button', 'ag'); n.append(el('b'), el('span')); n.onclick = () => pick(S.to === a.id ? 'main' : a.id); $('#ring').append(n); nodes.set(a.id, n); }
-    n.children[0].textContent = a.name; n.children[1].textContent = a.why && a.state !== 'done' ? `${WORDS[a.state]}: ${a.why}` : WORDS[a.state] || a.state;
-    n.title = a.task || ''; n.setAttribute('aria-pressed', S.to === a.id);
-    const left = n.classList.contains('left');
-    n.className = 'ag ' + (left ? 'left ' : '') + (a.state === 'thinking' || a.state === 'writing' ? 'hot' : a.state);
+// ---- what is going on
+const busy = a => ['thinking', 'writing', 'tool', 'ready', 'waiting', 'frozen'].includes(a.state), main = () => S.agents.get('main') || {id: 'main', name: 'Jarvis', state: 'done'};
+const helpers = () => [...S.agents.values()].filter(a => a.id !== 'main' && busy(a)), atWork = a => ['thinking', 'writing', 'tool'].includes(a?.state);
+const build = () => ['shared', 'tight', 'parked'].includes(S.mem.level) || S.mem.tools?.some(t => t.mb > 700) ? [...(S.mem.tools || [])].sort((a, b) => a.paused - b.paused || b.mb - a.mb)[0] : null;
+const slow = () => ['shared', 'tight'].includes(S.mem.level) && !!build() && !build().paused;
+const small = () => /dory|small/i.test(S.engine.model || S.engine.which || S.model || ''), who = () => { const m = S.engine.model || S.model || ''; return /dory/i.test(m) ? 'Dory' : /qwen/i.test(m) ? 'Qwen 4' : m.split('/').pop().replace(/\.gguf$/i, '').slice(0, 28); };
+const noModel = () => S.first || (S.engine.state === 'off' && !S.model && !S.engine.model && S.known);
+function scene() {
+  const last = S.cards[S.cards.length - 1], m = main().state; if (S.off && !['earlier', 'code'].includes(S.view)) return 'lost'; if (S.view) return S.view; if (S.voice.listening || S.listening) return 'listening'; if (S.asks.size) return 'question'; if (noModel()) return 'first';
+  if (S.pick) return S.pick.kind === 'bad' ? 'trouble' : S.pick.kind === 'said' ? 'speaking' : 'result';
+  if (['off', 'parked', 'starting'].includes(S.engine.state) && !S.sent) return 'asleep';
+  if (m === 'writing' || (S.voice.speaking && S.said.length)) return 'speaking'; if (last?.fresh && last.kind === 'bad' && !S.sent) return 'trouble';
+  if (helpers().length || m === 'tool') return 'working'; if (S.sent || m === 'thinking' || m === 'ready') return S.full && m !== 'ready' && !S.sent ? 'speaking' : 'thinking';
+  if (last?.fresh) return 'result'; return S.full || S.said.length ? 'speaking' : 'idle';
+}
+// what an agent does, from the call it made
+const file = p => String(p || '').split('/').pop();
+function doing(name, a = {}) {
+  const p = file(a.path || a.filePath || a.file); if (['run', 'shell', 'bash'].includes(name)) return a.description || 'Runs ' + clip(String(a.command || 'a program'), 60); if (name === 'read') return `Reads ${p || 'a file'}`; if (name === 'write') return `Writes ${p || 'a file'}`; if (['edit', 'patch', 'multiedit'].includes(name)) return `Changes ${p || 'a file'}`;
+  if (name === 'recall') return a.learn ? 'Remembers that for next time' : 'Looks at what I remember'; if (name === 'helper') return 'Gives a helper a job'; if (name === 'use') return `Uses ${a.name || 'a plugin'}`; if (['grep', 'glob', 'list'].includes(name)) return `Looks for ${clip(String(a.pattern || a.path || 'files'), 40)}`; if (name === 'finish') return 'Checks its work'; if (name === 'ask') return 'Has a question'; return `Uses ${name}`;
+}
+const STATE = {thinking: 'thinks', writing: 'writes now', tool: 'runs a program', ready: 'waits for its turn', waiting: 'needs an answer', frozen: 'stands still'};
+
+// ---- the light of each scene
+const AMBER = [1, .62, .24], WHITE = {tint: [.97, .98, 1], haze: [.52, .69, 1]}, GREEN = {tint: [.80, 1, .70], haze: [.16, .88, .40]}, RED = {tint: [1, .46, .32], haze: [1, .13, .06]}, EMBER = {tint: [1, .50, .20], haze: [.92, .27, .05]};
+function look(o = {}) { const k = o.dim ?? 1, c = o.light || (small() ? GREEN : WHITE), g = c.haze; return {deep: [.010, .014, .020], you: AMBER, tint: c.tint, haze: c.haze, room: [.55 * k, .66 * k, .75 * k], near: o.near || [.06, 300], far: o.far || [.3, 600], a: {at: o.a || [.02, .95, .55, .6], c: (o.ac ?? [.05, .028, .010]).map(v => v)}, b: {at: o.b || [.98, .1, .6, .7], c: o.bc ?? [g[0] * .05, g[1] * .07, g[2] * .085]}}; }
+
+let shown = '', queued = false, wide = 0; const paint = () => { if (!queued) { queued = true; setTimeout(() => { queued = false; draw(); }, 33); } };
+const size = (t, big, w = 1) => { const k = Math.min(innerWidth / 1440, innerHeight / 880, 1.35), n = t.length; return Math.max(24, Math.round(big * k * (n < 40 ? 1 : n < 80 ? .84 : n < 150 ? .68 : n < 230 ? .54 : .44) * w)); };
+const at = (e, o) => { for (const k of ['left', 'top', 'right', 'bottom', 'width', 'height', 'maxWidth', 'maxHeight']) { const v = o[k] === undefined ? '' : typeof o[k] === 'number' ? Math.round(o[k]) + 'px' : o[k]; if (e.style[k] !== v) e.style[k] = v; } if (o.font && e.style.fontSize !== o.font + 'px') e.style.fontSize = o.font + 'px'; };
+// a word with a hyphen stays in one piece
+const spoken = (e, t) => e.replaceChildren(...t.split(/(\S+-\S+)/).map((w, i) => i % 2 && w.length < 24 ? el('span', 'one', w) : w));
+const text = (e, t) => { if (e.textContent !== t) e.textContent = t; };
+// keeps elements that are still needed, so that a focus or a loaded page is not lost
+function keep(box, list, make) { const old = new Map([...box.children].map(e => [e.dataset.k, e])); list.forEach((x, i) => { let e = old.get(x.k); if (e) old.delete(x.k); else { e = make(x); e.dataset.k = x.k; } x.put?.(e, x); if (box.children[i] !== e) box.insertBefore(e, box.children[i] || null); }); for (const e of old.values()) e.remove(); }
+
+function draw() {
+  const W = innerWidth, H = innerHeight, tight = W < 1150 || H < 760, m = Math.max(40, Math.min(110, W * .06)), foot = tight ? 62 : W >= 1700 && H >= 1000 ? 84 : 76, D = H - foot, n = scene(), v = {state: '', what: '', you: '', say: '', sub: '', facts: [], acts: [], ends: [], things: [], ways: 0, look: look(), pins: [], cuts: []}; let shape, key = '';
+  const last = S.cards[S.cards.length - 1], card = S.pick || last, model = who(), S1 = shapes, b = build(); S.keys = [];
+  const slower = slow() ? `Slower than usual, ${b.name} is running.` : '';
+
+  if (n === 'idle') {
+    const k = [...S.cards, ...(S.cards.length ? [] : S.log)].slice(-4).reverse(), xs = [.42, .60, .745, .86].map(f => f * W); let line = [[-90, .82 * D + 20, -430], [.20 * W, .78 * D, -230], [.5 * W, .62 * D, 60], [.78 * W, .42 * D, 560], [1.03 * W, .24 * D, 1500]];
+    v.state = 'Ready'; v.what = S.voice.handsFree && !S.voice.muted ? 'I hear you. Just talk.' : 'Your turn.'; v.say = S.note || (S.log.length || S.cards.length ? 'Nothing needs you.' : 'What shall we do?'); v.sayFont = size(v.say, 86); v.top = (k.length ? .19 : .30) * H; v.width = W * (k.length ? .56 : .6); v.sub = k.length ? `The knots are finished work, the newest is nearest.` : 'Ask me something, or give me something to do. I can work with your files and programs, and I ask before I change anything outside this folder.';
+    if (S.log.length > 4) v.acts = [[`All ${S.log.length} from earlier`, () => view('earlier')]]; const pb = S.voice.problem; if (pb?.pane) v.acts.unshift(['Open the setting on this Mac', () => native({do: 'openVoiceSettings', pane: pb.pane})]);
+    v.knots = k.map((c, i) => { const p = S1.seen(line, xs[i]); return {k: c.key || c.title, x: p[0], y: p[1] + 34 * p[2], s: p[2], t: c.short || clip(c.title, 38), c}; }); if (!k.length) line = [[-90, .84 * D + 20, -330], [.20 * W, .80 * D, -170], [.5 * W, .67 * D, 60], [.78 * W, .46 * D, 560], [1.03 * W, .26 * D, 1500]]; shape = S1.whole(line, k.map((c, i) => ({x: xs[i], s: 23}))); v.pins = v.knots.map((p, i) => ({near: [p.x, p.y - 62 * p.s], s: [.95, .6, .5, .5][i], w: 70})); v.look = look({near: [.55, 380], far: [.16, 420]}); key = k.length;
+  } else if (n === 'listening') {
+    const w = S.voice.heard || S.heard || ''; v.state = 'Listening'; v.what = S.voice.muted ? 'The microphone is off.' : 'Everything else stands still. A pause ends your turn, Esc forgets it.'; v.mine = true; v.say = w || 'Go on, I am listening.'; v.faint = !w; v.sayFont = size(v.say, 92); v.width = W - 2 * m; v.bottom = D * .40;
+    shape = S1.whole([[-90, .80 * D, -420], [.3 * W, .77 * D, -170], [.7 * W, .75 * D, 80], [1.04 * W, .66 * D, 520]]); v.look = look({near: [.62, 2600], far: [0, 100], a: [.25, .85, .9, .7], ac: [.13, .062, .016], bc: [0, 0, 0]});
+  } else if (n === 'thinking') {
+    v.state = 'Thinking'; const d = S.doing.main || ''; v.you = S.you; v.youFont = size(v.you, 60); v.youTop = .2 * H; v.youWidth = W * .42; const s = Math.min(W * .046, D * .082);
+    shape = S1.whole([[-90, .88 * D, -380], [.3 * W, .80 * D, -130], [.71 * W, .76 * D, 0], [1.05 * W, .60 * D, 520]], [{x: .71 * W, s, lift: s, turn: .25}]); v.by = {x: .71 * W, y: .76 * D + (tight ? 44 : 58), t: d}; v.what = slower; v.look = look({near: [.10, 260], far: [.42, 620]}); if (glass.resting) v.pins = [{near: [.71 * W - 2 * s, .76 * D - 3.6 * s], s: .9, w: 210}, {near: [.71 * W + 1.6 * s, .76 * D - 3 * s], s: .8, w: 190}];
+  } else if (n === 'speaking') {
+    const whole = S.pick ? S.pick.text : S.full || S.said.join(' '), t = plain(whole) || S.note; v.state = main().state === 'writing' || S.voice.speaking ? 'Speaking' : S.pick ? 'Earlier' : 'Ready'; v.what = S.pick ? 'Esc goes back.' : main().state === 'writing' ? slower : v.state === 'Ready' ? 'Your turn.' : ''; v.you = S.pick ? S.pick.title : S.you; v.youFont = tight ? 20 : 25; v.youWidth = Math.min(W * .62, 900); v.youTop = tight ? 74 : 92;
+    if (isLong(whole)) { v.rich = whole; v.top = tight ? 136 : 172; v.width = Math.min(W - 2 * m, 830); shape = S1.whole([[1.05 * W, .80 * H, -420], [.90 * W, .66 * H, -120], [.84 * W, .40 * H, 160], [.92 * W, -.06 * H, 900]]); }
+    else { v.say = t; v.sayFont = size(t, 84); v.top = .37 * H; v.width = Math.min(W - 2 * m, 1240); v.past = v.state === 'Speaking' && S.said.length > 1 && t.startsWith(S.said[0].slice(0, 12)) ? S.said.slice(0, -1).join(' ') : ''; shape = S1.whole([[-90, .325 * H, -400], [.3 * W, .29 * H, -150], [.7 * W, .235 * H, 100], [1.04 * W, .12 * H, 760]]); }
+    if (S.diffs.length && !S.pick) v.acts = [['Show the change', () => view('code')]]; v.look = v.state === 'Speaking' ? look({near: [.05, 200], far: [.55, 1500]}) : look({near: [.5, 420], far: [.18, 700]}); key = !!v.rich;
+  } else if (n === 'working') {
+    const h = helpers(), some = h.slice(0, 6), k = Math.max(1, some.length), xs = W * (b ? .40 : .33), gx = W * .5, list = some.length ? some : [{...main(), name: 'Jarvis', lone: true}]; v.state = 'Working'; v.what = h.length > 6 ? `${h.length} helpers, the first six are shown.` : S.asks.size ? '' : slower; v.you = S.you; v.youFont = tight ? 21 : 27; v.youWidth = W * .34; v.youTop = tight ? 74 : 92;
+    v.say = S.note || plain(S.full) || (h.length ? `${['', 'One helper is', 'Two helpers are', 'Three helpers are', 'Four helpers are', 'Five helpers are', 'Six helpers are'][k]} on it. You can go on talking.` : ''); if (v.say.length > 200) v.say = clip(v.say, 200); v.sayFont = Math.min(tight ? 25 : 34, size(v.say, 60)); v.width = W * .34; v.bottom = D - (b ? .955 : .86) * D;
+    const top = k === 1 ? .36 * H : .17 * H + 30, gap = Math.min(.24 * H, (.80 * D - top) / Math.max(1, k - 1)), stem = b ? [[-90, .36 * H, -290], [.08 * W, .40 * H, -170], [.21 * W, .455 * H, -50], [xs, .39 * H, 0]] : [[-90, .55 * H, -290], [.15 * W, .50 * H, -130], [xs, .45 * H, 0]];
+    const ways = list.map((a, i) => { const y = top + i * gap, idle = !atWork(a); return {a, y, idle, dark: idle ? .86 : ['thinking', 'writing'].includes(a.state) ? -1.5 : 0, to: [gx, y, 10], places: [[gx + (W - gx) * .5, y - 4 + (idle ? 6 : 0), 90], [W * 1.05, y - 14, 420]]}; });
+    shape = S1.fan(stem, ways); v.ways = k; v.ends = ways.map(({a, y, idle, dark}) => ({k: 'h' + a.id, kind: 'helper', a, x: gx + 4, y: y + (idle ? 36 : 28), w: W - gx - m, rest: dark > 0, now: ['thinking', 'writing'].includes(a.state)}));
+    if (b) { const p = S1.seen(stem, .21 * W); v.load = {x: p[0], y: p[1] + 20, b}; } v.look = look({near: [.12, 300], far: [.55, 900]}); key = ways.map(w => !!w.dark) + !!b;
+  } else if (n === 'question' || n === 'first') {
+    const a = n === 'first' ? FIRST() : [...S.asks.values()][0]; a.seen ??= performance.now(); const o = options(a), xs = W * .36, gx = W * (tight ? .47 : .485), h = n === 'question' ? helpers().filter(x => atWork(x) || x.state === 'ready') : [];
+    v.state = n === 'first' ? 'Hello' : 'Your turn'; v.what = n === 'first' ? '' : S.asks.size > 1 ? `${S.asks.size - 1} more after this.` : a.id && a.id !== 'main' ? `${S.agents.get(a.id)?.name || 'A helper'} asks.` : ''; v.say = a.title; v.sayFont = size(a.title, tight ? 62 : 70); v.width = xs - m + 20; v.top = .49 * H; if (a.kind === 'allow') v.detail = a.detail; else v.sub = a.detail || ''; if (S.note) v.sub = S.note;
+    const f = Math.min(o.length, 6), room = .76 * D - .20 * H, gap = f > 1 ? Math.min(room / (f - 1), .25 * H) : 0, top = f > 1 ? .20 * H + (room - gap * (f - 1)) * .42 : .36 * H, ways = o.slice(0, 6).map((_, i) => ({to: [gx, top + i * gap]})); const stem = [[-90, .45 * H, -290], [.14 * W, .405 * H, -130], [xs, .37 * H, 0]];
+    if (h.length && f && f < 5) ways.unshift({dark: .5, to: [W * .50, tight ? 40 : 46, 160], places: [[W * .7, .035 * H, 500], [W * 1.05, -.01 * H, 1100]]}); shape = f ? S1.fan(stem, ways) : S1.whole([...stem.slice(0, 2), [.4 * W, .36 * H, 0], [1.04 * W, .20 * H, 700]]);
+    v.ends = picks(o, i => ({x: gx + 18, y: top + i * gap, w: W - gx - m - 18})); v.keys = o.map(x => x.run); v.skip = ways.length - f; v.cuts = o.slice(0, f).map((_, i) => ({x: gx, y: top + i * gap, i})); if (h.length && f && f < 5) v.beside = {x: W * (tight ? .555 : .60), y: tight ? 52 : 64, t: h.map(x => x.name).slice(0, 4)}; v.look = look({near: [.85, 2600], far: [0, 100], a: [.2, .7, .9, .7], ac: [.095, .046, .013]}); key = f + '/' + h.length; v.ways = ways.length;
+  } else if (n === 'trouble') {
+    const o = [...(card.acts || card.options || []).map(t => typeof t === 'string' ? {text: t, run: () => tell(t)} : {...t, run: () => tell(t.text)}), ...(S.diffs.length || card.log || card.open ? [{text: 'Show me what happened', quiet: true, run: () => { S.logOf = card; view('code'); }}] : [])], xs = W * .45, gx = W * (tight ? .56 : .57), thing = card.open && ['url', 'file'].includes(card.open.what) && !/\.(log|txt)$/.test(card.open.ref) ? card.open : null;
+    v.state = 'Something went wrong'; v.say = card.title; v.sayFont = size(card.title, tight ? 64 : 76); v.top = .40 * H; v.width = W * (tight ? .39 : .42); v.sub = card.text || ''; if (card.safe) v.facts = [['Safe', card.safe]];
+    const top = thing ? .70 * H : .53 * H, gap = Math.min(.155 * H, (.93 * D - top) / Math.max(1, o.length - 1)), broken = [.66 * W, .36 * H], ways = o.map((_, i) => ({to: [gx, top + i * gap]}));
+    shape = S1.fan([[-90, .36 * H, -290], [.18 * W, .29 * H, -130], [xs, .26 * H, 0]], ways.length ? ways : [{to: [xs + 90, .36 * H, 0]}], [[...broken, -40], [.71 * W, .26 * H, 40], [.82 * W, .16 * H, 260], [1.04 * W, .05 * H, 800]]);
+    v.ends = picks(o, i => ({x: gx + 18, y: top + i * gap, w: W - gx - m - 18})); v.keys = o.map(x => x.run); v.cuts = ways.map((_, i) => ({x: gx, y: top + i * gap, i})); v.pins = [{near: broken, s: 1.3, w: 70, each: true}]; v.look = look({light: RED, near: [.42, 900], far: [0, 100], b: [.62, .34, .5, .5], bc: [.13, .018, .008]}); v.break = broken; key = o.length + (card.key || card.title); v.ways = o.length;
+    if (thing) v.things.push({k: 'bad' + thing.ref, o: thing, x: .66 * W, y: .20 * H, w: W - m - .66 * W, h: .42 * H, small: true, i: 0});
+  } else if (n === 'result') {
+    const list = (card.open ? [card.open] : []).concat(card.also || []).filter(o => o.what !== 'diff' && o.what !== 'log'), others = S.pick ? [] : S.cards.filter(c => c.fresh && c !== card); v.state = S.pick ? 'Earlier' : card.kind === 'need' ? 'Your turn' : 'Done'; v.what = S.pick ? 'Esc goes back.' : card.kind === 'need' ? 'I cannot go on without you.' : card.checked === false ? 'Not checked.' : ''; const spoke = plain(card.said || (S.pick ? '' : S.full)), named = /^[^\s/]+\.\w{1,8}$/.test(card.title), first = spoke.split(/(?<=[.!?])\s/)[0]; // what I said about it is the better headline than the name of a file
+    v.say = named ? (first && first.length < 90 ? first : `${card.title} is ready.`) : card.title; v.sub = named ? (first.length < 90 ? spoke.slice(first.length).trim() : spoke) : card.text || (spoke.length < 260 ? spoke : ''); if (v.sub.length > 260) v.sub = clip(v.sub, 240);
+    v.facts = [...(card.works ? [['Works', card.works]] : []), ...(card.not_yet ? [['Not yet', card.not_yet]] : []), ...(card.know ? [['Good to know', card.know]] : []), ...others.map(c => [{good: 'Works', bad: 'Broke', need: 'Needs you', result: 'Also done'}[c.kind] || 'Also', c.title, () => show(c)])].slice(-5);
+    if (list.length) {
+      const x0 = W * (tight ? .37 : .355), lone = list.length === 1, w = (W - m - x0) * (lone ? 1 : .73), top = (tight ? .215 : .185) * H, hh = D - top - 46, big = list[S.thing % list.length], rest = list.filter(x => x !== big).slice(0, 3), w2 = W - m - x0 - w - 28; v.sayFont = size(v.say, tight ? 50 : 60); v.top = tight ? .31 * H : .285 * H; v.width = x0 - m - 34;
+      const pic = isPicture(big.ref), hang = tight ? [[-90, .235 * H, -200], [.25 * W, .172 * H, -60], [.6 * W, .115 * H, 60], [1.04 * W, .04 * H, 700]] : [[-90, .185 * H, -230], [.25 * W, .13 * H, -70], [.6 * W, .088 * H, 60], [1.04 * W, .03 * H, 700]]; v.things.push({k: 'big' + big.ref, o: big, x: x0, y: top, w, h: hh, pic}); const hs = (hh - 46 * (rest.length - 1)) / Math.max(1, rest.length); rest.forEach((o, i) => v.things.push({k: 'side' + o.ref, o, x: x0 + w + 28, y: top + i * (hs + 46), w: w2, h: hs, small: true, i: list.indexOf(o)}));
+      shape = S1.hang(hang, [{x: x0 + w * .16, y: top}, {x: x0 + w * (lone ? .84 : 1) + (lone ? 0 : 28 + w2 * .5), y: top}]);
+    } else { v.sayFont = size(v.say, 84); v.top = .46 * H; v.width = Math.min(W - 2 * m, 1160); shape = S1.whole([[-90, .43 * H, -400], [.3 * W, .385 * H, -150], [.7 * W, .31 * H, 100], [1.04 * W, .16 * H, 760]]); }
+    if (card.open?.what === 'url') v.acts.push(['Open the page', () => browse(card.open.ref)]); if (S.diffs.length || card.diffs) v.acts.push(['Show the change', () => view('code')]); const all = card.said || (S.pick ? '' : S.full); if (all && plain(all).length > 260) v.acts.push(['Read my whole answer', () => show({kind: 'said', title: card.you || S.you || card.title, text: all})]); if (card.open?.what === 'log' || card.log) v.acts.push(['Show what happened', () => { S.logOf = card; view('code'); }]);
+    v.look = look({near: card.kind === 'need' ? [.8, 1400] : [.32, 300], far: [.62, 2600], b: [.62, .12, .7, .6], bc: small() ? [.02, .075, .035] : [.040, .055, .082]}); key = list.length + '/' + tight;
+  } else if (n === 'asleep') {
+    const up = S.engine.state === 'starting'; v.state = up ? 'Waking up' : 'Asleep'; v.say = up ? 'I am waking up.' : S.engine.state === 'off' ? 'My model is not running.' : 'Asleep, to make room.'; v.sayFont = size(v.say, 86); v.top = .25 * H; v.sub = S.engine.why || (up ? 'The large model takes a moment to load.' : 'Say something and I wake up.'); if (S.engine.state !== 'starting') v.acts = [['Wake up now', () => tell('Wake up.')]];
+    shape = S1.whole([[-90, .66 * D, -380], [.3 * W, .80 * D, -120], [.68 * W, .74 * D, 40], [1.04 * W, .50 * D, 620]]); v.pins = [{near: [.71 * W, .73 * D], s: up ? .9 : .5, w: up ? 90 : 34}]; v.look = look({light: up ? undefined : EMBER, dim: .42, near: [.05, 160], far: [0, 100], bc: [0, 0, 0], ac: [.012, .007, .004]}); v.dim = true;
+  } else if (n === 'lost') {
+    v.state = S.denied ? 'This window is out of date' : 'Not connected'; v.say = S.denied ? 'Please open me again.' : 'I lost the program.'; v.sayFont = size(v.say, 86); v.top = .24 * H; v.sub = S.denied ? 'The key of this window no longer fits. Close it and start Jarvis again.' : 'I try again every few seconds, and your work goes on without this window. If it stays like this, “jarvis doctor” in a terminal says what is missing.';
+    shape = S1.fan([[-90, .76 * D, -400], [.2 * W, .695 * D, -160], [.44 * W, .67 * D, 0]], [{to: [.545 * W, .76 * D, 0]}], [[.62 * W, .62 * D, 60], [.70 * W, .54 * D, 140], [.85 * W, .47 * D, 400], [1.04 * W, .34 * D, 900]]); v.look = look({dim: .7, near: [.42, 520], far: [0, 100], bc: [0, 0, 0]}); v.dim = true;
+  } else if (n === 'code') {
+    const c = S.logOf, f = S.diffs[S.file || 0]; v.state = c ? 'What happened' : 'The change'; v.what = 'Esc goes back.'; v.say = c ? c.title : f?.say || (S.diffs.length > 1 ? `${S.diffs.length} files changed.` : 'One file changed.'); v.sayFont = size(v.say, 48); v.top = .2 * H; v.width = W * .23; if (!c) v.files = S.diffs; v.code = {x: m + W * .265, y: tight ? 92 : 108, f, c}; key = 1;
+    shape = S1.whole([[-90, 1.0 * D, -160], [.09 * W, .92 * D, -60], [.20 * W, .775 * H, 30], [m + W * .243, .48 * H, 700], [m + W * .248, tight ? 96 : 120, 3400]]); v.look = look({near: [.35, 300], far: [.25, 700]});
+  } else {
+    const mid = m + (tight ? 160 : W >= 1700 && H >= 1000 ? 250 : 210) + Math.max(24, Math.min(64, W * .04)) * .5;
+    if (S.off) v.what = 'Not connected. I try again.'; v.state = {settings: 'Settings', models: 'Models', plugins: 'Plugins', earlier: 'Earlier'}[n] || n; v.what = 'Esc goes back.'; shape = S1.whole([[-90, 1.0 * D, -160], [.06 * W, .93 * D, -60], [m + .5 * (mid - m), (tight ? .80 : .775) * H, 30], [mid - 8, .45 * H, 700], [mid, tight ? 100 : 120, 3400]]); v.look = look({near: [.5, 330], far: [.22, 600]}); v.page = n;
   }
-  orb.agents = shown; mood();
+
+  document.body.dataset.scene = n; document.body.classList.toggle('mine', ['idle', 'question', 'trouble', 'first', 'listening'].includes(n) || v.what === 'Your turn.'); document.body.classList.toggle('dark', !!v.dim); document.body.classList.toggle('dory', small());
+  glass.pace = slow() ? .34 : 1; glass.ways = v.ways; glass.skip = v.skip || 0; glass.pins = v.pins; glass.ends = v.cuts.map(c => ({x: c.x, y: c.y, ply: plyOf(c.i + (v.skip || 0), v.ways), you: true, light: S.on === c.i ? 1.5 : .55, size: 1.1})); const sk = [n, W, H, key].join(); if (sk !== shown) { if (shown && !glass.calm && shown.split(',')[0] !== n) $('main').animate([{opacity: 0}, {opacity: 0, offset: .3}, {opacity: 1}], 420); if (v.break && shown && !shown.startsWith('trouble')) setTimeout(() => glass.spark(...v.break), 120); glass.shape(shape, !shown); } glass.paint(v.look, !shown); if (sk !== shown) shown = sk;
+
+  text($('#state b'), v.state); text($('#state em'), model && !['first', 'lost'].includes(n) ? model : ''); text($('#state span'), v.what);
+  const you = $('#you'); you.hidden = !v.you; if (you.textContent !== v.you) spoken(you, v.you); at(you, {left: m, top: v.youTop, maxWidth: v.youWidth, font: v.youFont});
+  const say = $('#say'), it = $('#it'); say.hidden = !v.say && !v.rich; say.classList.toggle('rich', !!v.rich); it.classList.toggle('rich', !!v.rich); say.classList.toggle('mine', !!v.mine); say.classList.toggle('faint', !!v.faint);
+  if (v.rich) { const low = it.scrollHeight - it.scrollTop - it.clientHeight < 60; if (say.dataset.is !== 'rich') { say.replaceChildren(); say.parts = null; say.dataset.is = 'rich'; } say.style.fontSize = ''; grow(say, v.rich); if (low && main().state === 'writing') it.scrollTop = it.scrollHeight; }
+  else { const k = v.past + '|' + v.say; if (say.dataset.is !== k) { say.dataset.is = k; say.parts = null; if (v.past && v.say.length > v.past.length) say.replaceChildren(el('span', 'past', v.say.slice(0, v.past.length)), v.say.slice(v.past.length)); else spoken(say, v.say); } say.style.fontSize = (v.sayFont || 60) + 'px'; }
+  text($('#sub'), v.sub); const beside = $('#beside'); beside.hidden = !v.beside; if (v.beside) { keep(beside, [...v.beside.t, tight ? 'go on' : 'go on meanwhile'].map((t, i, l) => ({k: t, t: t + (i < l.length - 2 ? ', ' : ' '), last: i === l.length - 1})), x => el(x.last ? 'em' : 'span', '', x.t)); at(beside, {left: v.beside.x, top: v.beside.y, maxWidth: W - v.beside.x - m}); } const by = $('#by'); by.hidden = !v.by?.t; if (v.by?.t) { text(by, v.by.t); at(by, {left: v.by.x, top: v.by.y}); } $('#detail').hidden = !v.detail; text($('#detail'), v.detail || '');
+  at(it, {left: m, top: v.bottom === undefined ? v.top || 0 : undefined, bottom: v.bottom === undefined ? undefined : H - D + v.bottom, width: v.width || W * .62, maxHeight: v.bottom === undefined ? D - (v.top || 0) - 8 : undefined}); it.hidden = !!v.page;
+  const facts = $('#facts'); facts.hidden = !v.facts.length; keep(facts, v.facts.map(([a, t, run]) => ({k: a + t, a, t, run})), x => { const d = el('div'); d.append(el('dt', '', x.a)); const y = el('dd'); if (x.run) { const b = el('button', '', x.t); b.type = 'button'; b.onclick = x.run; y.append(b); } else y.textContent = x.t; d.append(y); d.className = x.a === 'Broke' || x.a === 'Not yet' ? 'bad' : x.a === 'Needs you' ? 'need' : ''; return d; });
+  const files = (v.files || []).map((d, i) => [file(d.path), () => { S.file = i; paint(); }, i === (S.file || 0)]); S.keys = v.keys || [...v.acts, ...files].map(a => a[1]);
+  keep($('#acts'), [...v.acts, ...files].map(([t, run, on], i) => ({k: n + t, t, i, on, put: (e, x) => { e.onclick = run; e.classList.toggle('on', x.on ?? x.i === 0); }})), x => { const b = el('button', 'act', x.t); b.type = 'button'; return b; });
+  ends(v.ends); $('#ends').setAttribute('aria-label', n === 'working' ? 'Helpers' : 'Answers');
+  const load = $('#load'); load.hidden = !v.load; if (v.load) { const {b} = v.load; text(load.children[0], b.name[0].toUpperCase() + b.name.slice(1)); text(load.children[1], b.paused ? 'Paused. It goes on where it was.' : (b.last_s ? `Last time it took ${span(b.last_s)}. ` : '') + 'I am slower until it is done.'); text(load.children[2], b.paused ? 'Go on with it' : 'Pause it'); load.children[2].onclick = () => send(b.paused ? '/thaw' : '/freeze', {tool: b.name}).catch(quiet); at(load, {left: v.load.x, top: v.load.y}); }
+  keep($('#knots'), (v.knots || []).map(k => ({k: k.k, put: e => { at(e, {left: k.x, top: k.y}); if (e.textContent !== k.t) spoken(e, k.t); e.style.opacity = Math.max(.72, Math.min(1, k.s + .25)); e.onclick = () => show(k.c); }})), () => { const b = el('button'); b.type = 'button'; return b; });
+  things(v.things); code(v.code, W, D, m); const page = $('#page'); if (v.page) { page.hidden = false; at(page, {left: m, right: m, top: tight ? 78 : 92, height: D - (tight ? 78 : 92)}); if (page.dataset.is !== v.page) { page.dataset.is = v.page; page.replaceChildren(); page.className = v.page; Pages[v.page](page, api); } } else if (!page.hidden) { page.hidden = true; page.dataset.is = ''; page.replaceChildren(); }
+  $('#stop').hidden = !(S.sent || S.voice.speaking || atWork(main()) || main().state === 'ready' || helpers().some(atWork)); $('#talk').setAttribute('aria-pressed', n === 'listening'); $('#mute').hidden = !app(); text($('#mute'), S.voice.muted ? 'Unmute' : 'Mute'); $('#mute').setAttribute('aria-pressed', !!S.voice.muted);
+  $('#type').placeholder = v.page === 'earlier' ? 'Type to search what we did' : n === 'question' ? (v.keys.length ? 'Say it, type your own answer, or press a number and Enter' : 'Type or say your answer') : n === 'listening' ? 'Or type it' : n === 'trouble' ? 'Or tell me what to do instead' : 'Type, or press space twice and talk'; light();
 }
-function pick(id) {
-  S.to = S.agents.has(id) ? id : 'main'; const a = S.agents.get(S.to);
-  $('#to').textContent = S.to === 'main' ? 'Jarvis' : a.name; panes.focus(S.to === 'main' ? null : S.to); drawAgents(); tools(); $('#say').focus();
+const plyOf = (i, n) => Math.max(0, Math.ceil(i * 6 / n - .001)), span = s => s < 90 ? `${Math.round(s)} seconds` : `${Math.round(s / 60)} minutes`;
+
+// ---- answers and helpers at the ends of the fibre
+const picks = (o, place) => o.map((x, i) => ({k: 'p' + i + x.text, kind: 'pick', i, t: x.text, why: x.why, run: x.run, quiet: x.quiet, ...place(i)}));
+const ask = {allow: a => [{text: 'Yes', body: {yes: true}}, {text: 'No', body: {yes: false}}, ...(a.always ? [{text: 'Always', why: typeof a.always === 'string' ? 'Do not ask again for ' + a.always.replace(/^for /i, '') + '.' : 'Do not ask again for this here.', body: {yes: true, always: true}}] : [])], choose: a => (a.options || []).map(o => ({text: o.text, why: o.why, body: {key: o.key, yes: true}})), tell: () => []};
+const options = a => a.local || (ask[a.kind] || ask.tell)(a).map((o, i) => ({...o, run: () => { if (performance.now() - (a.seen || 0) < 300) return; S.on = i; glass.pulse(plyOf(i + glass.skip, glass.ways), 1.5, true); send('/answer', {ask: a.ask, ...o.body}).then(() => setTimeout(() => { S.asks.delete(a.ask); S.on = null; paint(); }, demo ? 0 : 1200), e => { if (e.status === 400) S.asks.delete(a.ask); S.on = null; }); if (demo) S.asks.delete(a.ask); tellReader(o.text); paint(); $('#type').focus(); }}));
+function ends(list) {
+  keep($('#ends'), list.map(x => ({...x, put: e => { at(e, {left: x.x, top: x.y, maxWidth: x.w, width: x.kind === 'pick' ? x.w : undefined});
+    if (x.kind === 'pick') { e.onclick = x.run; const on = i => () => { if (S.on !== i) { S.on = i; if (i !== null) glass.pulse(plyOf(i + glass.skip, glass.ways), .9, true); paint(); } }; e.onpointerenter = e.onfocus = on(x.i); e.onpointerleave = e.onblur = on(null); e.classList.toggle('on', S.on === x.i); }
+    else { const a = x.a; e.className = 'helper' + (x.rest ? ' rest' : '') + (x.now ? ' now' : ''); text(e.children[0], a.name || 'Helper'); text(e.children[1], a.state === 'tool' && S.doing[a.id] ? 'runs a program' : STATE[a.state] || ''); text(e.children[2], (a.state === 'frozen' && a.why ? a.why[0].toUpperCase() + a.why.slice(1) + '.' : '') || S.doing[a.id] || a.job_text || a.task || ''); const [p, s] = e.children[3].children; e.children[3].hidden = !!a.lone; text(p, a.state === 'frozen' ? 'Go on' : 'Hold'); p.setAttribute('aria-label', `${p.textContent}: ${a.name}`); s.setAttribute('aria-label', `End: ${a.name}`); p.onclick = () => send(a.state === 'frozen' ? '/thaw' : '/freeze', {id: a.id}).catch(quiet); s.onclick = () => send('/stop', {id: a.id}).catch(quiet); } }})), x => {
+    if (x.kind === 'pick') { const b = el('button', 'pick' + (x.quiet ? ' quiet' : '')); b.type = 'button'; b.append(el('i', '', x.i + 1), el('span', '', x.t)); if (x.why) b.append(el('small', '', x.why)); return b; }
+    const d = el('article', 'helper'), t = el('div', 'tools'); for (const n of ['Hold', 'End']) { const b = el('button', '', n); b.type = 'button'; t.append(b); } d.append(el('b'), el('em'), el('p'), t); return d; });
 }
-function tools() {
-  $('#to').querySelectorAll('button').forEach(b => b.remove()); const a = S.agents.get(S.to); if (!a || S.to === 'main') return;
-  const b = el('button', '', a.state === 'frozen' ? ' Thaw' : ' Freeze'); b.type = 'button'; b.style.marginLeft = '10px'; b.onclick = () => send(a.state === 'frozen' ? '/thaw' : '/freeze', {id: a.id});
-  if (!['done', 'failed'].includes(a.state)) $('#to').append(b);
+const FIRST = () => ({title: 'I need a model to think with.', detail: 'It runs on this Mac and nothing leaves it. You can change it at any time.', local: [
+  {text: 'The small one, now', why: 'Dory, 2 GB. Quick answers and small tasks, English only.', run: () => view('models', 'small')}, {text: 'The large one', why: 'Qwen 4, 21.8 GB. It knows far more and does long work. Get it over night.', run: () => view('models', 'big')}, {text: 'One that you choose', why: 'From Hugging Face, a link, or a file you have.', run: () => view('models', 'own')}]});
+
+// ---- finished things
+// an answer counts only when the question was on the screen for a moment (`seen`), so nobody answers one that just appeared
+const isPicture = r => /\.(png|jpe?g|svg|gif|webp|avif)$/i.test(r || ''), isPage = r => /^https?:\/\//i.test(r), browse = u => { if (!isPage(u) && !demo) return; app() ? native({do: 'openLink', url: u}) : window.open(u, '_blank', 'noopener'); };
+const show = k => { S.view = ''; S.pick = k; S.thing = 0; if (k.diffs) S.diffs = k.diffs; paint(); }, view = (v, part) => { S.view = v; S.part = part; S.file = 0; if (!v) type.focus(); paint(); if (v !== 'earlier') setTimeout(() => ($('#page:not([hidden]) .find') || $('#page:not([hidden]) [aria-current]'))?.focus({preventScroll: true, focusVisible: false}), 60); };
+const load = async ref => { if (demo) return fetch(ref); const r = await fetch('/open?ref=' + encodeURIComponent(ref), {headers: {'X-Jarvis-Token': token}}); if (!r.ok) throw r; return r; };
+addEventListener('securitypolicyviolation', e => { if (!/frame|default|child/.test(e.violatedDirective)) return; document.querySelectorAll('.thing iframe').forEach(f => blank(f.closest('.thing'))); });
+const blank = t => { const d = t?.querySelector('.in'); if (!d || d.dataset.no) return; d.dataset.no = 1; d.replaceChildren(el('p', 'no', 'This page cannot be shown in here. Open it in the browser.')); };
+function things(list) {
+  keep($('#things'), list.map(t => ({...t, put: b => { at(b, {left: t.x, top: t.y, width: t.w, height: t.h}); b.classList.toggle('small', !!t.small); b.querySelector('button').onclick = () => { if (t.small && scene() === 'result') { S.thing = t.i; paint(); } else if (t.o.what === 'url') browse(t.o.ref); else openBig(t.o); }; const f = b.querySelector('iframe'); if (f) { const w = t.small ? 640 : Math.max(900, Math.min(1180, t.w)), s = t.w / w; f.style.cssText = `width:${w}px;height:${t.h / s}px;transform:scale(${s})`; } }})), t => {
+    const b = el('figure', 'thing'), inn = el('div', 'in'), {o} = t, nm = o.name || file(o.ref);
+    if (o.what === 'url') { if (demo || (isPage(o.ref) && new URL(o.ref).origin !== location.origin)) { const f = el('iframe'); f.sandbox = 'allow-scripts allow-forms' + (/^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/.test(o.ref) && new URL(o.ref).origin !== location.origin && new URL(o.ref).port !== location.port ? ' allow-same-origin' : ''); f.src = o.ref; f.tabIndex = -1; f.title = nm; f.referrerPolicy = 'no-referrer'; f.onerror = () => blank(b); inn.append(f); } else inn.append(el('p', 'no', o.ref)); }
+    else if (isPicture(o.ref)) { const i = el('img'); i.alt = nm; load(o.ref).then(r => r.blob()).then(x => i.src = URL.createObjectURL(x)).catch(() => inn.replaceChildren(el('p', 'no', 'I cannot open this picture.'))); i.onload = () => URL.revokeObjectURL(i.src); inn.append(i); }
+    else { const p = el('div', 'paper'); inn.append(p); p.tabIndex = 0; const html = /\.html?$/i.test(o.ref); (o.text !== undefined ? Promise.resolve(o.text) : load(o.ref).then(r => r.text())).then(x => { if (html) { const f = el('iframe'); f.sandbox = ''; f.referrerPolicy = 'no-referrer'; f.title = nm; f.tabIndex = -1; f.srcdoc = x; p.replaceWith(f); paint(); return; } if (/\.(md|txt|)$/i.test(o.ref.replace(/^[^.]*$/, ''))) grow(p, x.slice(0, 20000)); else p.append(el('pre', '', x.slice(0, 20000))); }).catch(() => p.append(el('p', 'no', 'I cannot open this file.'))); }
+    const c = el('figcaption'), a = el('button', '', nm); a.type = 'button'; a.setAttribute('aria-label', (t.small ? 'Look at ' : 'Open ') + nm); c.append(a); inn.append(el('i', 'lamp')); b.append(inn, c); return b; });
+}
+const openBig = o => { S.logOf = {title: o.name || file(o.ref), text: o.text, open: o}; view('code'); };
+function code(c, W, D, m) {
+  const box = $('#code'); box.hidden = !c; if (!c) { box.dataset.k = ''; return; } at(box, {left: c.x, top: c.y, width: W - m - c.x, height: undefined, maxHeight: D - c.y - 18}); const k = c.c ? 'log' + c.c.title : c.f?.path + c.f?.lines.length; if (box.dataset.k === k) return; box.dataset.k = k; const d = el('div'); d.tabIndex = 0; box.replaceChildren(d);
+  if (c.c) { const p = el('pre', '', c.c.log || c.c.open?.text || ''); d.append(el('h2', '', c.c.open?.name || file(c.c.open?.ref) || 'The last lines'), p); if (!p.textContent && c.c.open) load(c.c.open.ref).then(r => r.text()).then(t => p.textContent = t.slice(-60000)).catch(() => p.textContent = 'I cannot open it.'); return; }
+  if (!c.f) { d.append(el('h2', '', 'No file was changed.')); return; } const t = el('table'); t.setAttribute('aria-label', 'Lines of ' + c.f.path); for (const [s, x] of c.f.lines) { const r = el('tr', s === '+' ? 'add' : s === '-' ? 'del' : ''); r.append(el('td', '', s), el('td', '', x)); t.append(r); } d.append(el('h2', '', c.f.path), t);
 }
 
-// ---- what it does, in words
-const GB = m => (m / 1024).toFixed(1) + ' GB';
-function mood() {
-  const e = S.engine, busy = [...S.agents.values()].find(a => a.state === 'thinking' || a.state === 'writing'), who = busy && busy.id !== 'main' ? busy.name : '';
-  const waiting = [...S.agents.values()].filter(a => a.state === 'frozen' && a.id !== 'main').length, main = S.agents.get('main');
-  let d = 'Ready', w = '';
-  if (e.state === 'parked') { d = 'Frozen in time'; w = e.why || 'The model left the memory to make room.'; }
-  else if (e.state === 'off') { d = 'The model is off'; w = e.why || ''; }
-  else if (e.state === 'starting') { d = 'Waking up'; w = e.why || 'The model comes back from the SSD.'; }
-  else if (S.asks.size) d = 'Your word, please';
-  else if (S.voice.listening) d = 'Listening';
-  else if (busy) { d = e.state === 'reading' ? 'Reading' : busy.state === 'thinking' ? 'Thinking' : 'Writing'; if (who) w = 'for ' + who; }
-  else if (main?.state === 'frozen') { d = 'Waiting for the others'; w = 'Jarvis is frozen until they report.'; }
-  else if ([...S.agents.values()].some(a => a.state === 'tool')) { d = 'Working'; w = 'Tools run. The model is free.'; }
-  if (!w && e.wps) w = `${e.wps.toFixed(0)} tokens a second`;
-  if (S.mem?.level === 'yellow' && e.state !== 'parked') w = `Memory is short: ${GB(S.mem.available)} left. ` + w;
-  $('#doing').textContent = d; $('#why').textContent = w;
-  orb.mode = e.state; orb.to.ice = e.state === 'parked' || e.state === 'off' ? 1 : main?.state === 'frozen' && !busy ? .55 : 0; orb.to.heat = busy ? (e.state === 'reading' ? .55 : 1) : 0;
-  document.body.classList.toggle('parked', e.state === 'parked');
-  $('#stop').hidden = !(busy || S.voice.speaking || [...S.agents.values()].some(a => a.state === 'tool'));
-  $('#talk').setAttribute('aria-pressed', !!S.voice.handsFree); void waiting;
-}
-function caption() {
-  $('#you').textContent = S.heard; const it = $('#it'), cut = S.spoken.length > 340 ? '… ' + S.spoken.slice(-330).replace(/^\S*\s/, '') : S.spoken;
-  it.replaceChildren(document.createTextNode(cut)); if (S.tail) it.append(el('i', '', ' ' + S.tail));
-}
-function note(t) { S.spoken = t; S.tail = ''; caption(); }
+// ---- the light on the words and on the things
+let litAt = 0, box = null; const light = () => { box = null; };
+glass.onlight = l => { const now = performance.now(); if (now - litAt < 66 && l) return; litAt = now; const say = $('#say'); if (!box) { const r = say.getBoundingClientRect(); box = {x: r.left, y: r.top, things: [...document.querySelectorAll('.thing')].map(e => { const r = e.getBoundingClientRect(); return [e.querySelector('.lamp'), r.left, r.width]; })}; }
+  const [x, y, , s, c] = l || [0, 0, 1, 0, [1, 1, 1]], hot = `rgb(${c.map(v => Math.round(255 * (1 - (1 - v) * .55 * Math.min(1, s))))})`; say.style.setProperty('--lx', Math.round(x - box.x) + 'px'); say.style.setProperty('--ly', Math.round(y - box.y) + 'px'); say.style.setProperty('--hot', hot);
+  for (const [e, left, w] of box.things) { if (!e) continue; e.style.transform = `translateX(${Math.round(Math.max(-w * .3, Math.min(w * 1.1, x - left)) - w * .5)}px)`; e.style.opacity = Math.min(1, .35 + s * .7).toFixed(2); } };
 
-// ---- questions for the user
-function drawAsks() {
-  const box = $('#asks'); box.replaceChildren(); document.body.classList.toggle('asking', S.asks.size > 0);
-  for (const a of S.asks.values()) {
-    const c = el('div', 'ask'); c.append(el('small', '', S.agents.get(a.id)?.name || 'Jarvis'), el('h3', '', a.title), el('pre', '', a.detail));
-    const b = (t, k, body, cl) => { const e = el('button', cl, t); e.type = 'button'; e.append(el('kbd', '', k)); e.onclick = () => answer(a.ask, body); c.append(e); };
-    b('Yes', 'Y', {yes: true}, 'yes'); b('No', 'N', {yes: false}); if (a.always) b(`Always ${a.always}`, 'A', {yes: true, always: true});
-    box.append(c);
-  }
-  mood();
-}
-function answer(ask, body) { S.asks.delete(ask); drawAsks(); send('/answer', {ask, ...body}); }
-
-// ---- everything the core tells
+// ---- what the core tells
+const keepLog = () => { if (S.log.length > 400) S.log = S.log.slice(-400); if (!demo) store.set('log', S.log.slice(-300).map(({fresh, diffs, ...c}) => ({...c, text: (c.text || '').slice(0, 3000)}))); };
+const keepTalk = () => { const t = S.full || S.said.join(' '); if (!t || !S.you || S.talkKept === S.you + t) return; S.talkKept = S.you + t; const c = S.cards.findLast(c => c.fresh && c.you === S.you); if (c) { c.said = t; return keepLog(); } S.log.push({key: 't' + Date.now(), kind: 'said', title: S.you, text: t, at: Date.now() / 1000, diffs: S.diffs.length ? S.diffs : undefined}); keepLog(); };
+let pulsed = 0; const word = (id, s = 1) => { const now = performance.now(), i = helpers().slice(0, 6).findIndex(a => a.id === id); if (now - pulsed < 90) return; pulsed = now; glass.pulse(i < 0 || !glass.ways ? -1 : plyOf(i, glass.ways) + (glass.ways < 4 ? Math.floor(Math.random() * (6 / glass.ways)) : 0), s); };
 const on = {
-  hello(e) {
-    S.agents = new Map(e.agents.map(a => [a.id, a])); S.asks = new Map((e.asks || []).map(a => [a.ask, a])); S.engine = e.engine; S.settings = e.settings || {}; S.workspace = e.workspace;
-    if (e.memory) on.memory(e.memory); drawAgents(); drawAsks();
-  },
-  agent(e) {
-    const old = S.agents.get(e.id); S.agents.set(e.id, {...old, ...e});
-    if (['done', 'failed'].includes(e.state) && e.id !== 'main') setTimeout(() => { const a = S.agents.get(e.id); if (a && ['done', 'failed'].includes(a.state)) { a.gone = true; if (S.to === e.id) pick('main'); drawAgents(); } }, e.state === 'done' ? 9000 : 60000);
-    drawAgents(); if (S.to === e.id) tools(); panes.heat([...S.agents.values()].filter(a => a.state === 'writing' || a.state === 'tool').map(a => a.id));
-  },
-  text(e) {
-    if (e.think) return; if (e.id !== 'main') { panes.prose(e.id, e.delta); return; }
-    S.full = (S.full || '') + e.delta; if (!S.voiceOn) { S.spoken = plain(S.full); S.tail = ''; caption(); }
-    if (/```|^\s*\|/m.test(S.full)) panes.prose('main', S.full, true);
-  },
-  tool(e) { if (e.phase === 'start') panes.start(e); else if (e.phase === 'out') panes.out(e); else panes.end(e); },
-  diff(e) { panes.diff(e); },
-  ask(e) { S.asks.set(e.ask, e); drawAsks(); },
-  asked(e) { S.asks.delete(e.ask); drawAsks(); },
-  say(e) { if (e.text) { S.voiceOn = !!native && S.settings.voice !== false; if (e.n <= 1) S.spoken = ''; if (S.voiceOn) { S.spoken = (S.spoken + ' ' + e.text).trim(); caption(); } } if (e.end) S.voiceOn = false; },
-  hush() { orb.to.level = 0; },
-  heard(e) { S.heard = e.text; S.spoken = ''; S.full = ''; S.tail = ''; caption(); if (e.final) S.talk.push(['u', e.text]); },
-  level(e) { orb.to.level = e.v; orb.to.who = e.who; clearTimeout(S.lt); S.lt = setTimeout(() => orb.to.level = 0, 220); },
-  turn(e) { orb.turn = e; S.engine.wps = e.wrote > 4 ? e.wrote / Math.max(1, e.write_ms) * 1000 : S.engine.wps; if (e.id === 'main' && S.full) { S.talk.push(['a', S.full]); S.full = ''; } mood(); },
-  engine(e) { S.engine = {...S.engine, ...e}; mood(); },
-  memory(e) {
-    S.mem = e; orb.mem = e; const m = $('#mem'); m.replaceChildren();
-    for (const [c, t, v] of [['s', 'macOS', e.total - e.available - e.engine - e.tools], ['q', 'Qwen 4', e.engine], ['t', 'Tools', e.tools], ['f', 'Free', e.available], ...(e.swap > 50 ? [['x', 'Swap', e.swap]] : [])]) { const p = el('span', c, t + ' '); p.append(el('b', '', (Math.max(0, v) / 1024).toFixed(1))); m.append(p); }
-    m.append(el('span', 's', 'GB')); mood();
-  },
-  guard(e) { S.guard = e; if (e.action) S.talk.push(['t', `${e.action}. ${e.why || ''}`]); mood(); },
-  error(e) { panes.say(e.text, e.id ? S.agents.get(e.id)?.name : '', true); },
-  settings(e) { S.settings = e; drawSettings(); },
+  hello(e) { S.agents = new Map((e.agents || []).map(a => [a.id, a])); S.asks = new Map((e.asks || []).map(a => [a.ask, a])); S.engine = {state: 'ready', ...e.engine}; S.settings = {...e.settings}; S.workspace = e.workspace; S.mem = e.memory || {}; S.model = e.model || ''; S.known = true; S.sent = false; if (e.cards) for (const c of e.cards) if (!S.log.some(x => x.key === keyOf(c))) S.log.push({...c, key: keyOf(c)}); if (!S.log.length && !demo) old(); },
+  agent(e) { const was = S.agents.get(e.id); S.agents.set(e.id, {...was, ...e}); if (e.id === 'main') { if (['writing', 'tool', 'done', 'failed', 'waiting'].includes(e.state)) S.sent = false; if (e.state === 'done' && was && was.state !== 'done') { keepTalk(); tellReader(plain(S.full).slice(0, 600)); } } else if (!was && busy(e)) glass.pulse(-1, 1.2); if (['done', 'failed'].includes(e.state)) delete S.doing[e.id]; },
+  text(e) { word(e.id, e.think ? .8 : 1); if (e.id !== 'main' || e.think) return 1; if (S.cut) { S.cut = false; S.full = ''; } S.full += e.delta; S.sent = false; },
+  tool(e) { if (e.phase === 'out') { word(e.id, .6); return 1; } if (e.phase === 'start') { S.doing[e.id] = doing(e.name, e.args); if (e.id === 'main') S.cut = true; } else if (e.phase === 'end') return 1; },
+  diff(e) { S.diffs = S.diffs.filter(d => d.path !== e.path).concat(e); }, ask(e) { S.asks.set(e.ask, e); S.view = ''; S.on = null; glass.pulse(-1, 1.3); tellReader(`${e.title} ${(e.options || []).map((o, i) => `${i + 1}: ${o.text}`).join('. ')}`); }, asked(e) { S.asks.delete(e.ask); S.on = null; },
+  card(e) { Object.assign(e, {fresh: true, key: keyOf(e), you: S.you}); if (S.diffs.length) e.diffs = S.diffs; if (e.kind === 'info') { S.note = e.title; return; } if (e.replaces) { S.cards = S.cards.filter(c => c.id !== e.replaces && c.key !== e.replaces); S.log = S.log.filter(c => !(c.id === e.replaces && S.run.has(c.key))); } S.run.add(e.key); S.cards.push(e); S.log.push(e); keepLog(); S.pick = null; S.thing = 0; tellReader(`${e.kind === 'bad' ? 'Something went wrong. ' : ''}${e.title} ${e.text || ''}`); },
+  say(e) { if (e.end) return; if (e.n <= 1) S.said = []; if (e.text) S.said.push(e.text); }, hush() { S.said = []; glass.want = 0; },
+  heard(e) { S.heard = e.text; S.listening = !e.final; if (!e.final) { if (S.view) S.view = ''; return; } if (S.asks.size) return; keepTalk(); forget(); S.you = e.text; S.heard = ''; S.sent = !!e.text; S.diffs = []; S.doing = {}; },
+  level(e) { glass.hear(e.who, e.v); return 1; }, engine(e) { S.engine = {...S.engine, ...e}; if (e.state !== 'off') S.first = false; if (['ready', 'off'].includes(e.state)) fresh(); }, memory(e) { S.mem = e; }, settings(e) { S.settings = {...S.settings, ...(e.settings || e)}; Pages.changed?.('settings'); }, model(e) { Pages.changed?.('models', e); return S.view !== 'models'; }, models(e) { Pages.changed?.('models', e); return 1; }, plugins(e) { Pages.changed?.('plugins', e); return 1; },
+  job(e) { const a = S.agents.get(e.by); if (a) a.job_text = e.title; }, mic() { return 1; }, voice() { return 1; }, turn() { return 1; }, guard() { return 1; },
+  error(e) { if (e.id && e.id !== 'main' && S.agents.has(e.id)) { S.note = `${S.agents.get(e.id).name}: ${e.text}`; return; } S.sent = false; on.card({kind: 'bad', title: e.text.length < 110 ? e.text : clip(e.text, 100), text: e.text.length < 110 ? '' : e.text, at: e.at, acts: S.you ? ['Try it again'] : []}); },
 };
-export function feed(e) { if (e.seq) S.seq = e.seq; on[e.type]?.(e); }
-const plain = t => t.replace(/```[\s\S]*?(```|$)/g, ' ').replace(/[*_`#]/g, '').replace(/\s+/g, ' ').trim();
+// the core names the model only when a window connects, so ask again when an engine came up
+const fresh = () => { if (!demo) call('/state').then(h => { if (h.model !== S.model) { S.model = h.model || ''; paint(); } }).catch(quiet); };
+const keyOf = c => c.key || (c.id ? c.id + ':' : '') + (c.job || '') + ':' + (c.at || '') + c.title;
+const feed = e => { if (e.seq) S.seq = e.seq; const f = Object.hasOwn(on, e.type) && on[e.type]; if (f && !f(e)) paint(); };
+// the talk so far, when this window knows nothing yet
+const old = () => call('/agents/main').then(r => { let you = ''; for (const m of r.messages || []) if (m.role === 'user') you = m.from ? '' : m.content; else if (m.content && you) { S.log.push({key: 'm' + S.log.length, kind: 'said', title: you, text: m.content}); you = ''; } paint(); }).catch(quiet);
 
 // ---- the user
-$('#line').onsubmit = e => { e.preventDefault(); const t = $('#say').value.trim(); if (!t) return; $('#say').value = ''; S.heard = t; S.spoken = S.full = S.tail = ''; caption(); S.talk.push(['u', t]); send('/say', {text: t, to: S.to}); };
-$('#stop').onclick = () => { app({do: 'stopTalking'}); send('/stop', S.to === 'main' ? {} : {id: S.to}); };
-let held = 0;
-const talk = down => { if (!native) return note('Speaking needs the Mac app. Typing works everywhere.'); if (down) { held = performance.now(); app({do: 'talk', on: true}); } else { app({do: 'talk', on: false}); if (performance.now() - held < 250) app({do: 'handsFree', on: !S.voice.handsFree}); } };
-$('#talk').onpointerdown = e => { e.target.setPointerCapture?.(e.pointerId); talk(true); }; $('#talk').onpointerup = () => talk(false);
-addEventListener('keydown', e => {
-  const typing = document.activeElement === $('#say') && $('#say').value, first = [...S.asks.values()][0];
-  if (e.key === 'Escape') { if (!$('#log').hidden || !$('#set').hidden) { $('#log').hidden = $('#set').hidden = true; } else $('#stop').click(); return; }
-  if (first && !typing && !e.metaKey && !e.ctrlKey) { const k = e.key.toLowerCase(); if ('yna'.includes(k) && (k !== 'a' || first.always)) { e.preventDefault(); answer(first.ask, k === 'n' ? {yes: false} : {yes: true, ...(k === 'a' ? {always: true} : {})}); return; } }
-  if (e.code === 'Space' && !typing && !e.repeat && !['BUTTON', 'SELECT'].includes(document.activeElement?.tagName) && $('#set').hidden) { e.preventDefault(); talk(true); }
-  else if (e.key.length === 1 && !e.metaKey && !e.ctrlKey && document.activeElement === document.body) $('#say').focus();
+const type = $('#type'); type.oninput = () => { if (S.view === 'earlier') Pages.find?.(type.value); const k = /^[1-9]$/.test(type.value) && S.keys?.[type.value - 1] && ['question', 'trouble', 'first'].includes(scene()) ? type.value - 1 : null; if (k !== (S.on ?? null)) { S.on = k; if (k !== null) glass.pulse(plyOf(+k + glass.skip, glass.ways), .9, true); paint(); } };
+$('#line').onsubmit = e => { e.preventDefault(); const t = type.value.trim(); if (!t || S.view === 'earlier') return; type.value = ''; if (/^[1-9]$/.test(t) && ['question', 'trouble', 'first'].includes(scene()) && S.keys[t - 1]) return S.keys[t - 1](); tell(t); };
+const stop = () => { send('/stop', {}).catch(quiet); S.voice.speaking = false; S.sent = false; paint(); }; $('#stop').onclick = stop;
+$('#open-settings').onclick = () => view(['settings', 'models', 'plugins'].includes(S.view) ? '' : 'settings'); $('#open-earlier').onclick = () => { view(S.view === 'earlier' ? '' : 'earlier'); type.focus(); };
+function talk() { if (app()) { native({do: 'microphone'}); return; } note('I can only hear you in the Mac app. Typing always works.'); type.focus(); } $('#talk').onclick = talk; $('#mute').onclick = () => native({do: 'mute'});
+function back() {
+  if (S.view) { S.view = ''; S.logOf = null; if (type.value) type.value = ''; } else if (scene() === 'listening') { native({do: 'cancel'}); S.listening = false; S.voice.listening = false; S.heard = ''; } else if (S.pick) S.pick = null; else if (type.value) { type.value = ''; S.on = null; } else if (!$('#stop').hidden) return stop(); else { keepTalk(); forget(); S.you = ''; } type.focus(); paint();
+}
+let space = 0; addEventListener('keydown', e => {
+  const f = document.activeElement, field = f && /^(INPUT|TEXTAREA|SELECT)$/.test(f.tagName), own = f && f !== type && f !== document.body && (field || /^(BUTTON|A|SUMMARY)$/.test(f.tagName));
+  if (e.key === 'Escape') { if (own && field && f.type === 'search' && f.value) return; e.preventDefault(); return back(); }
+  if (e.metaKey || e.ctrlKey) { const k = {',': 'settings', e: 'earlier', d: 'code'}[e.key.toLowerCase()]; if (k) { e.preventDefault(); k === 'code' ? S.diffs.length && view(S.view === 'code' ? '' : 'code') : $('#open-' + k).click(); } return; } if (e.altKey) return;
+  // space twice talks; once it is only a space. In the Mac app the app itself listens for it.
+  if (e.code === 'Space' && !app() && !own && !e.repeat && !type.value.trim()) { const now = performance.now(); if (now - space < 350) { e.preventDefault(); type.value = ''; space = 0; return talk(); } space = now; } else if (e.code !== 'Space') space = 0;
+  if (own || S.view === 'settings') return; if (f !== type && /^[1-9]$/.test(e.key) && S.keys?.[e.key - 1]) { e.preventDefault(); return S.keys[e.key - 1](); }
+  if (!type.value && ['ArrowLeft', 'ArrowRight'].includes(e.key) && !S.view && !S.asks.size) { const l = S.log; if (!l.length) return; e.preventDefault(); const i = S.pick ? l.indexOf(S.pick) : l.length, j = i + (e.key === 'ArrowLeft' ? -1 : 1); S.pick = l[Math.max(0, j)] || null; S.thing = 0; return paint(); }
+  if (!type.value && ['ArrowUp', 'ArrowDown'].includes(e.key)) { const l = [...document.querySelectorAll('#ends .pick')]; if (l.length) { e.preventDefault(); l[e.key === 'ArrowDown' ? 0 : l.length - 1].focus(); } else if ($('#it').classList.contains('rich')) { e.preventDefault(); $('#it').scrollBy(0, e.key === 'ArrowDown' ? 120 : -120); } }
+  if (e.key.length === 1 && f !== type && !field) type.focus();
 });
-addEventListener('keyup', e => { if (e.code === 'Space' && held) { const h = held; held = 0; if (h) { app({do: 'talk', on: false}); if (performance.now() - h < 250) app({do: 'handsFree', on: !S.voice.handsFree}); } } });
-$('#open-log').onclick = async () => {
-  const box = $('#talks'); box.replaceChildren(); $('#log').hidden = false; let rows = S.talk;
-  try { const r = await fetch('/agents/' + S.to, {headers: {'X-Jarvis-Token': token}}); if (r.ok) rows = (await r.json()).messages.filter(m => m.role !== 'system').map(m => [m.role === 'user' ? 'u' : m.role === 'tool' ? 't' : 'a', m.content || (m.tool_calls || []).map(c => c.function.name + ' ' + c.function.arguments).join('\n')]); } catch {}
-  for (const [c, t] of rows) if (t) box.append(el('p', c, t.length > 4000 ? t.slice(0, 4000) + ' …' : t)); box.scrollTop = 1e9; $('#log .x').focus();
-};
-$('#open-set').onclick = () => { app({do: 'voices'}); drawSettings(); $('#set').hidden = false; $('#set .x').focus(); };
-document.querySelectorAll('.x').forEach(b => b.onclick = () => b.closest('aside').hidden = true);
-function drawSettings() {
-  const o = $('#opts'), s = S.settings; o.replaceChildren(); const put = body => send('/settings', body);
-  const row = (t, i, h) => { const l = el('label'); l.append(el('span', '', t), i); if (h) l.append(el('small', '', h)); o.append(l); return i; };
-  const pickOne = (list, v, f) => { const e = el('select'); for (const [k, t] of list) { const p = el('option', '', t); p.value = k; p.selected = k === v; e.append(p); } e.onchange = () => f(e.value); return e; };
-  const box = (v, f) => { const e = el('input'); e.type = 'checkbox'; e.checked = !!v; e.onchange = () => f(e.checked); return e; };
-  row('Before it runs or changes something', pickOne([['ask', 'Ask me'], ['auto', 'Go ahead']], s.mode, v => put({mode: v})), 'It always asks before sudo, git push and deleting outside the workspace.');
-  row('Speak the answers', box(s.voice !== false, v => put({voice: v})));
-  if (native) {
-    row('Voice', pickOne(S.voices.map(v => [v.id, `${v.name}, ${v.quality}`]), S.voice.voice, v => app({do: 'setVoice', id: v, rate: S.voice.rate})), 'Premium voices sound best. They are a free download in the system settings.');
-    const b = el('button', '', 'Get more voices'); b.type = 'button'; b.onclick = () => app({do: 'openVoiceSettings'}); const r = el('div', 'row'); r.append(el('span'), b); o.append(r);
-    for (const [k, t] of [['microphone', 'The microphone'], ['speech', 'Speech recognition']]) if (S.voice.permission?.[k] === 'denied') o.append(el('p', 'bad', `${t} is not allowed yet: System Settings, Privacy & Security.`));
-  } else o.append(el('p', '', 'Voice needs the Mac app.'));
-  const w = el('button', '', S.workspace || s.workspace || 'Choose'); w.type = 'button'; w.onclick = () => { if (native) return app({do: 'chooseWorkspace'}); const p = prompt('Folder', S.workspace); if (p) put({workspace: p}); }; row('Workspace', w, 'Agents may read here without asking.');
-  const n = el('input'); n.type = 'number'; n.min = 1; n.max = 6; n.value = s.max_agents || 6; n.onchange = () => put({max_agents: +n.value}); row('Agents at most', n);
-  row('Go on by itself after a restart', box(s.resume, v => put({resume: v})));
-}
-window.jarvisNative = e => { if (e.type === 'voices') S.voices = e.list; else { S.voice = {...S.voice, ...e}; if (e.workspace) { S.workspace = e.workspace; send('/settings', {workspace: e.workspace}); } } mood(); if (!$('#set').hidden) drawSettings(); };
+$('#ends').addEventListener('keydown', e => { if (!['ArrowUp', 'ArrowDown'].includes(e.key)) return; const l = [...document.querySelectorAll('#ends button')], i = l.indexOf(document.activeElement); if (i < 0) return; e.preventDefault(); e.stopPropagation(); (l[i + (e.key === 'ArrowDown' ? 1 : -1)] || type).focus(); });
+let sizing = 0; addEventListener('resize', () => { clearTimeout(sizing); sizing = setTimeout(() => { glass.size(); shown = ''; draw(); }, 40); }); document.addEventListener('visibilitychange', () => { if (!document.hidden) glass.go(); });
+window.jarvisNative = e => { if (e.type === 'native') { const heard = S.voice.listening; S.voice = {...e}; if (e.listening && !heard) { S.heard = ''; if (S.view) S.view = ''; } if (e.problem?.text && e.problem.text !== S.trouble) { S.trouble = e.problem.text; note(e.problem.text); } } else if (e.type === 'workspace') { S.settings.workspace = e.workspace; send('/settings', {workspace: e.workspace}).catch(quiet); } Pages.changed?.(e.type, e); paint(); };
 
-// ---- the wire
-function connect() {
-  const es = new EventSource(`/events?t=${encodeURIComponent(token)}` + (S.seq ? `&since=${S.seq}` : ''));
-  es.onopen = () => { $('#off').hidden = true; }; es.onmessage = e => feed(JSON.parse(e.data));
-  es.onerror = () => { es.close(); $('#off').hidden = false; setTimeout(connect, 1000); };
+// ---- the connection: it comes back by itself and catches up on what was missed
+let tries = 0; function connect() {
+  const s = new EventSource(`/events?t=${encodeURIComponent(token)}` + (S.seq ? `&since=${S.seq}` : '')); let open = false;
+  s.onopen = () => { open = true; tries = 0; if (S.off) { S.off = false; tellReader('Connected again.'); if (S.note.startsWith('That did not reach me')) S.note = ''; glass.pulse(-1, 1.4); paint(); } }; s.onmessage = e => { try { feed(JSON.parse(e.data)); } catch (x) { console.error(x); } };
+  s.onerror = () => { s.close(); if (!S.off) { S.off = true; tellReader('The connection is lost. I try again.'); paint(); } if (!open) fetch('/state', {headers: {'X-Jarvis-Token': token}}).then(r => { S.denied = r.status === 401; paint(); }, quiet); setTimeout(connect, Math.min(4000, 600 * 1.6 ** tries++)); };
 }
-document.body.classList.add('quiet');
-if (q.has('demo')) { post = async () => {}; import('./demo.js').then(d => d.play(feed, q.get('demo'))); } else connect();
-$('#say').focus();
+const setPlain = on => { S.plain = glass.plain = on; if (!demo) store.set('plain', on); document.body.classList.toggle('plain', on); glass.size(); shown = ''; paint(); };
+const api = window.api = {S, call, send, note, native, app, view, show, browse, tell, setPlain, demo, paint, el, type, back};
+document.body.classList.toggle('plain', S.plain); glass.size(); window.jarvis = {S, glass, feed, draw, paint, scene}; if (demo) playScene(q.get('demo'), {S, feed, glass, draw, view, still: q.has('still')}); else { draw(); connect(); if (app()) native({do: 'state'}); } type.focus();
+})();

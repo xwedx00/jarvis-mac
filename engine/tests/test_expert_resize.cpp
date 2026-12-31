@@ -55,8 +55,30 @@ static void walk() {
     }
     printf("expert cache: 200000 steps with resizing passed\n");
 }
+// The sizes of the groups: never more than asked for, unless the least numbers are more already, and close to it.
+static void shares() {
+    std::mt19937 g(2);
+    const std::vector<size_t> mib100 = {66, 71, 80, 92, 115}; // the five kinds of the IQ1_M file, about
+    std::vector<size_t> stride; for (size_t s : mib100) stride.push_back(s * 10486);
+    const std::vector<int> most = {28 * 256, 5 * 256, 3 * 256, 2 * 256, 2 * 256};
+    auto bytes = [&](const std::vector<int> & n) { size_t b = 0; for (size_t i = 0; i < n.size(); ++i) b += (size_t) n[i] * stride[i]; return b; };
+    const size_t least = bytes({64, 64, 64, 64, 64}), slack = bytes({1, 1, 1, 1, 1});
+    std::vector<int> before(5, 0);
+    for (size_t want = 0; want < (size_t) 8200 << 20; want += (size_t) (g() % 4000) << 10) {
+        const auto n = smol::share_slots(want, stride, most, 64);
+        for (size_t i = 0; i < 5; ++i) { CHECK(n[i] >= 64 && n[i] <= most[i] && n[i] >= before[i]); }
+        if (want <= least) CHECK(bytes(n) == least);
+        else { CHECK(bytes(n) <= want); if (bytes(n) != bytes(most)) CHECK(bytes(n) + slack >= want); }
+        before = n;
+    }
+    CHECK(before == most);
+    CHECK((smol::share_slots(1 << 20, {1024}, {40}, 64) == std::vector<int>{40})); // a group smaller than the least number
+    const auto a = smol::share_slots((size_t) 300 << 20, stride, most, 64);
+    printf("expert cache: 300 MiB asked, %.0f given; the least is %.0f\n", bytes(a) / 1048576.0, least / 1048576.0);
+}
 int main() {
     walk();
+    shares();
     std::mt19937 g(1);
     for (int round = 0; round < 3000; ++round) {
         const int n = 1 + (int) (g() % 60), slots = (int) (g() % (unsigned) (n + 1));

@@ -10,6 +10,7 @@
 #include "core/metal_runtime.h"
 #include "core/gguf_utils.h"
 #include "core/expert_cache.h"
+#include "core/routing.h"
 #include "core/cpu_hybrid.h"
 #include "core/kv_pager.h"
 #include "core/qwen4_cpu_neon.h"
@@ -148,7 +149,7 @@ public:
     id<MTLBuffer> b_xg = nil, b_gu = nil, b_up = nil, b_h = nil, b_y = nil, b_moe = nil;
     id<MTLBuffer> b_wts = nil, b_rows = nil, b_logits = nil;
     id<MTLBuffer> b_sel_slots = nil, b_sel_wts = nil, b_miss_log = nil, b_hit_log = nil;
-    id<MTLBuffer> b_dom_miss_log = nil, b_dom_miss_cnt = nil;
+    id<MTLBuffer> b_dom_miss_log = nil, b_dom_miss_cnt = nil, b_cover = nil;
 
     // Reusable snapshot buffer for Chunked Speculative 1-CB Exact-Dominant Decode rollback
     struct BakSlice { int il; id<MTLBuffer> buf; size_t off; size_t len; };
@@ -417,14 +418,14 @@ public:
         return true;
     }
 
-    // In exact mode the state before each token is kept, 33 MB, so that a token whose experts did not come in time can
+    // When a token waits for experts the state before it is kept, 33 MB, so that a token whose experts did not come in time can
     // be done again. Without it the whole conversation has to be read again.
     bool     late = false;
     uint64_t slow_until = 0;
     std::vector<uint8_t> step_copy;
     const float * eval_token(int32_t token, bool want_logits) {
         for (int tries = 0;; ++tries) {
-            const bool copy = st.tokens < slow_until || (opt_exact_1cb && exact_routing());
+            const bool copy = st.tokens < slow_until || (opt_exact_1cb && stops());
             const int n0 = n_past;
             if (copy) {
                 step_copy.resize(gdn_bak_bytes);
@@ -474,24 +475,60 @@ public:
         for (int k = 0; k < hp.n_expert_used; ++k) wt[k] *= inv;
     }
 
-    // ---- fast or exact
-    // The fast mode answers from the experts that are in memory. With few of them that would be wrong answers, so
-    // then every expert the model asks for is read. What counts is what is really in memory, not the size: a cache
-    // that has just grown is still empty. The lower limit is 23% of all experts: 60% of 2,800 MiB with the IQ1_M file.
+    // ---- exact, balanced or fast (core/routing.h)
+    //   exact     every expert that the model asks for is read. One command buffer that stops at each router.
+    //   balanced  chosen as in the fast mode, but what is missing and has at least `keep_share` of the token's weight is
+    //             read, at the same stops.
+    //   fast      only what is in memory. The graphics chip chooses alone.
+    //   by_hits   fast while the experts in memory cover enough of the weight, otherwise exact.
+    static float env_percent(const char * name, float def) {
+        const char * v = getenv(name);
+        return std::clamp((v && *v) ? (float) atof(v) : def, 0.0f, 101.0f) / 100.0f; // 101: never
+    }
     struct Routing { int mode; int pf_cap, pf_top1; float cache_prior, pf_cache_prior; } full_routing{};
-    size_t fast_floor = 0;
-    bool   exact_now = false;
+    Route        word = Route::by_hits, now = Route::exact;
+    bool         old_way = false; // this file's experts have no kernels for one command buffer a token
+    bool         pinned = false;  // SMOL_GPU_ROUTE fixes the mode until somebody calls set_routing()
+    RouteChooser chooser;
+    float        keep_share = env_percent("SMOL_BALANCED_SHARE", 5.0f);
+    double       cover_sum = 0;  // of the layers of the token that runs now
+    int          cover_n = 0;
     void choose_routing() {
-        const bool exact = fast_floor > 0 && ecache.filled_bytes() < fast_floor;
-        if (exact) { gpu_route_mode = 0; pf_cap = 0; pf_top1_always = 1; cache_prior = 0.0f; pf_cache_prior = 0.0f; }
-        else {
+        if (pinned) return;
+        const Route next = old_way || !opt_exact_1cb ? Route::exact : word != Route::by_hits ? word : chooser.is_fast() ? Route::fast : Route::exact;
+        if (next == Route::fast) {
             gpu_route_mode = full_routing.mode; pf_cap = full_routing.pf_cap; pf_top1_always = full_routing.pf_top1;
             cache_prior = full_routing.cache_prior; pf_cache_prior = full_routing.pf_cache_prior;
+            start_prefetcher();
+        } else { // a balanced prompt also takes near-equal experts that are in memory, and reads the others
+            gpu_route_mode = 0; pf_cap = 0; pf_top1_always = 1; cache_prior = 0.0f;
+            pf_cache_prior = next == Route::balanced ? full_routing.cache_prior : 0.0f;
         }
-        if (exact != exact_now && opt.verbose) fprintf(stderr, "smol: %s routing, %.0f MiB of experts in memory\n", exact ? "exact" : "fast", ecache.filled_bytes() / 1048576.0);
-        exact_now = exact;
+        if (next != now && opt.verbose) fprintf(stderr, "smol: %s routing, %.1f%% of the weight is in memory\n", route_name(next), 100.0 * chooser.hits());
+        now = next;
     }
-    bool exact_routing() const override { return gpu_route_mode == 0 || (fast_floor > 0 && ecache.filled_bytes() < fast_floor); }
+    void measured(double covered) { // one token
+        chooser.token((float) covered);
+        st.covered += covered; st.n_covered++;
+        choose_routing(); // now, because eval_token() asks what the next token will be
+    }
+    void forget_hits() { chooser.restart(); choose_routing(); }
+    bool stops() const { return gpu_route_mode == 0; } // the next token waits for the CPU at each router
+    RoutingState routing() const override {
+        RoutingState r;
+        r.word = route_name(word);
+        r.now = pinned ? (stops() ? "exact" : "fast") : route_name(now);
+        r.hits = chooser.known() ? chooser.hits() : -1.0f;
+        return r;
+    }
+    bool set_routing(const std::string & w, std::string & err) override {
+        Route r;
+        if (!route_from(w, r)) { err = "routing is exact, balanced, fast or auto, not '" + w + "'"; return false; }
+        if (r != word || pinned) chooser.restart();
+        word = r; pinned = false;
+        choose_routing();
+        return true;
+    }
 
     void set_quiet(bool on) override { quiet = on; }
     bool gpu_lost() const override { return revoked; }
@@ -508,8 +545,8 @@ public:
         const bool ok = ecache.resize(rt, mib << 20, err);
         if (!ecache.usable()) breaks("the expert cache has no memory");
         if (ok && ecache.bytes() > before) ecache.plan_fill(warm_pct); // filled in small pieces by the next steps and idle_step()
-        choose_routing();
-        if (opt.verbose) fprintf(stderr, "smol: expert cache %.0f -> %.0f MiB, %s routing\n", before / 1048576.0, ecache.bytes() / 1048576.0, exact_now ? "exact" : "fast");
+        if (ecache.bytes() != before) forget_hits();
+        if (opt.verbose) fprintf(stderr, "smol: expert cache %.0f -> %.0f MiB, %s routing\n", before / 1048576.0, ecache.bytes() / 1048576.0, route_name(now));
         return ecache.bytes() >> 20;
     }
     // Fill the cache a little while nobody asks for anything. True while there is more to do.
@@ -517,7 +554,6 @@ public:
         if (broken || !ecache.filling()) return false;
         ecache.fill(32, st);
         ecache.settle();
-        if (!ecache.filling()) choose_routing();
         return ecache.filling();
     }
 
@@ -1012,21 +1048,18 @@ public:
         // When cache is pre-warmed (~97.5% hit rate), promote fast 1-CB cached routing & capped prefill (<=4 misses/layer)
         // so both 4K & 16K Needle-in-a-Haystack pass 3/3 exact while keeping 4-thread AMX active (~200+ tok/s prefill)!
         if (cache_prewarmed) {
-            if (!getenv("SMOL_GPU_ROUTE"))      gpu_route_mode = 1;
             if (!getenv("SMOL_PF_CAP"))         pf_cap         = 4;
             if (!getenv("SMOL_PF_TOP1"))        pf_top1_always = 0;
             if (!getenv("SMOL_PF_CACHE_PRIOR")) pf_cache_prior = 0.40f;
         }
 
-        full_routing = {gpu_route_mode, pf_cap, pf_top1_always, cache_prior, pf_cache_prior};
         // Whoever sets SMOL_GPU_ROUTE wants exactly that mode, at any size.
-        if (!getenv("SMOL_GPU_ROUTE")) {
-            const char * v = getenv("SMOL_FAST_MIN_MIB");
-            size_t all_experts = 0;
-            for (const auto & d : ecache.layers) all_experts += (size_t) hp.n_expert * (d.gu_bytes + d.up_bytes + d.dn_bytes);
-            fast_floor = std::max<size_t>(1, std::max((size_t) (0.6 * (double) ecache.max_bytes() * std::min(1.0, warm_pct / 82.0)), v ? (size_t) atol(v) << 20 : (size_t) (0.232 * (double) all_experts)));
-            choose_routing();
-        }
+        pinned = getenv("SMOL_GPU_ROUTE") != nullptr;
+        full_routing = {pinned && gpu_route_mode > 0 ? gpu_route_mode : 1, pf_cap, pf_top1_always, cache_prior, pf_cache_prior};
+        chooser.on  = env_percent("SMOL_FAST_HITS", 95.0f);
+        chooser.off = std::min(chooser.on, env_percent("SMOL_FAST_HITS_LOW", 100.0f * chooser.on - 3.0f));
+        if (!route_from(opt.routing, word)) { err = "routing is exact, balanced, fast or auto, not '" + opt.routing + "'"; return false; }
+        choose_routing();
 
         // 5. Allocate DeltaNet recurrent states & Q8_0 KV caches
         const int conv_ch = 2 * hp.ssm_n_group * hp.ssm_d_state + hp.ssm_dt_rank * hp.ssm_d_state;
@@ -1117,6 +1150,7 @@ public:
         b_hit_log      = rt.buf((size_t) hp.n_layer * MAX_VERIFY_T * hp.n_expert_used * sizeof(int32_t));
         b_dom_miss_log = rt.buf((size_t) hp.n_layer * hp.n_expert_used * sizeof(int32_t));
         b_dom_miss_cnt = rt.buf(sizeof(int32_t));
+        b_cover        = fbuf((size_t) hp.n_layer * MAX_VERIFY_T);
 
         // Build snapshot slice table for fast parallel DeltaNet+PLE rollback (Chunked Speculative & eval_verify!)
         size_t bak_tot = 0;
@@ -1144,7 +1178,7 @@ public:
             res_hc_bak.resize(hc_dim);
         }
 
-        if (full_routing.mode > 0) start_prefetcher();
+        if (gpu_route_mode > 0) start_prefetcher();
         if (opt_async_ple) {
             start_ple_worker();
             emb_cache_id.assign(EMB_CACHE_SZ, -1);
@@ -1199,6 +1233,7 @@ public:
 
     void reset() override {
         broken = !ecache.usable();
+        forget_hits();
         n_past = 0;
         tok_history.clear();
         ver_valid = false;
@@ -1252,6 +1287,7 @@ public:
     }
 
     void restore_state(const StateSnapshot & in) override {
+        forget_hits();
         if (kvp) { qsa_restore(in); broken = kvp->failed() || !ecache.usable(); return; }
         if (in.arch != "qwen4exp" || in.payload.size() < sizeof(uint32_t)) return;
         broken = !ecache.usable();
@@ -1456,12 +1492,13 @@ public:
         }
     }
     // Without these kernels a token cannot be done in one command buffer, in no mode.
-    void say_if_slow() const {
+    void say_if_slow() {
         for (const auto & gr : ecache.groups) {
             const char * why = nullptr;
             if (!gr.split_gu) why = "with gate and up in one tensor";
             else for (const ggml_type t : {gr.gu_type, gr.up_type, gr.dn_type}) if (!ind_mv_name(t, false)) why = ggml_type_name(t);
             if (!why) continue;
+            old_way = true;
             fprintf(stderr, "smol: this file stores experts %s%s: every token is computed the old, slower way, at any cache size\n", gr.split_gu ? "as " : "", why);
             return;
         }
@@ -1474,10 +1511,12 @@ public:
         ple_failed = false;
         ecache.begin_token();
         ecache.begin_layer();
-        choose_routing();
+        if (T > 1) forget_hits(); // a prompt: a new answer begins after it
+        else choose_routing();
+        cover_sum = 0; cover_n = 0;
         if (ecache.filling()) { // the cache has just become larger
             ecache.fill(T > 1 ? 64 : 16, st);
-            if (!exact_now) ecache.settle(); // the fast mode reads the slot table on the graphics chip
+            if (!stops()) ecache.settle(); // the fast mode reads the slot table on the graphics chip
         }
         const int hc_dim = hp.hc * hp.n_embd;
         const bool prof = getenv("SMOL_PROFILE") && atoi(getenv("SMOL_PROFILE")) != 0;
@@ -2223,6 +2262,7 @@ public:
                 [enc setBuffer:b_hit_log       offset:0 atIndex:6];
                 [enc setBuffer:b_dom_miss_log  offset:0 atIndex:7];
                 [enc setBuffer:b_dom_miss_cnt  offset:0 atIndex:8];
+                [enc setBuffer:b_cover         offset:0 atIndex:9];
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                 }
                 const bool shexp_here = l.has_shexp && !exact_1cb;
@@ -2547,7 +2587,21 @@ public:
                 float * wts_p = (float *) b_wts.contents;
                 int32_t * rows_p = (int32_t *) b_rows.contents;
                 std::vector<std::vector<int>> by(hp.n_expert);
-                const bool prune_tail = (T >= 16 && (pf_exact_top < hp.n_expert_used || pf_cap != 0));
+                // "auto" decides for a prompt in each layer: the whole piece is there to be measured.
+                bool hit_well = false;
+                if (word == Route::by_hits && !pinned && !old_way && T >= 16) {
+                    double sum = 0;
+                    int n = 0, ex[16];
+                    float w[16];
+                    for (int t = 0; t < T; t += std::max(1, T / 64), ++n) {
+                        sum += route_cover(r_all + (size_t) t * hp.n_expert, hp.n_expert, hp.n_expert_used, full_routing.pf_cache_prior, [&](int e) { return ecache.has(il, e); }, ex, w);
+                    }
+                    hit_well = sum / n >= chooser.on;
+                }
+                const int   pf_cap         = hit_well ? full_routing.pf_cap : this->pf_cap;
+                const int   pf_top1_always = hit_well ? full_routing.pf_top1 : this->pf_top1_always;
+                const float pf_cache_prior = hit_well ? full_routing.pf_cache_prior : this->pf_cache_prior;
+                const bool prune_tail = (T >= 16 && (pf_exact_top < hp.n_expert_used || pf_cap != 0 || pf_cache_prior > 0.0f));
                 if (!prune_tail) {
                     for (int t = 0; t < T; ++t) {
                         const float * lg = r_all + (size_t) t * hp.n_expert;
@@ -3114,11 +3168,22 @@ public:
                 int ex[16];
                 int32_t * sl = (int32_t *) b_sel_slots.contents + (size_t) rs.il * hp.n_expert_used;
                 float   * wt = (float *)   b_sel_wts.contents   + (size_t) rs.il * hp.n_expert_used;
-                pick_experts((const float *) b_router.contents, ex, wt);
+                const float * lg = (const float *) b_router.contents;
+                auto here = [&](int e) { return ecache.has(rs.il, e); };
+                int n_ex = hp.n_expert_used;
+                if (now == Route::balanced && !pinned) {
+                    cover_sum += route_cover(lg, hp.n_expert, n_ex, full_routing.cache_prior, here, ex, wt);
+                    n_ex = route_keep(ex, wt, n_ex, keep_share, here);
+                    for (int k = 0; k < hp.n_expert_used; ++k) if (k < n_ex) wt[k] *= hp.exp_w_scale; else { sl[k] = -1; wt[k] = 0.0f; }
+                } else {
+                    cover_sum += route_cover(lg, hp.n_expert, n_ex, full_routing.cache_prior, here, ex, wt); // what the fast mode would have
+                    pick_experts(lg, ex, wt);
+                }
+                ++cover_n;
                 ecache.begin_layer(); // the layer before is over: its slots are free again
                 if (!broken && !late) {
                     ecache.patience = 3.0; // macOS kills a command buffer that waits 5 s at one place
-                    if (!ecache.need(rs.il, ex, hp.n_expert_used, sl, st)) { if (ecache.slow) late = true; else breaks(ecache.error); }
+                    if (!ecache.need(rs.il, ex, n_ex, sl, st)) { if (ecache.slow) late = true; else breaks(ecache.error); }
                     ecache.patience = 0;
                     if (now_s() - t_go > 0.3) slow_until = st.tokens + 256;
                 }
@@ -3180,6 +3245,7 @@ public:
             }
             const bool cb1_ok = finish(cb1);
             if (prof) pf_cb1 += now_s() - t_c1;
+            if (exact_1cb && cb1_ok && !broken && !late && cover_n > 0) measured(cover_sum / cover_n);
             if (!cb1_ok || exact_1cb) break; // the logs below belong to the fast mode
 
             const int32_t n_dom = spec_1cb ? *(const int32_t *) b_dom_miss_cnt.contents : 0;
@@ -3214,6 +3280,7 @@ public:
             // Chunk accepted! Record hits/misses for this chunk's layers
             const int32_t * ml = (const int32_t *) b_miss_log.contents;
             for (int il = il0; il < il1; ++il) {
+                if (!skip_layer[il] && !skip_moe_layer[il] && L[il].ffn_gate_inp.ok()) { cover_sum += ((const float *) b_cover.contents)[il]; ++cover_n; }
                 for (int k = 0; k < hp.n_expert_used; ++k) {
                     const int idx = il * hp.n_expert_used + k;
                     if (hl[idx] >= 0) {
@@ -3233,6 +3300,7 @@ public:
         } // end chunk loop
         ecache.settle();
         if (broken) return step_lost(ple_sig_all);
+        if (fast_1cb && !exact_1cb && cover_n > 0) { measured(cover_sum / cover_n); st.fast_tokens++; }
 
         if (fast_1cb && !all_next_pf.empty()) {
             {
@@ -3412,7 +3480,7 @@ public:
         }
         // The batch kernels below choose from the experts in memory. In exact mode that would be other answers.
         choose_routing();
-        if (!ok_batch || gpu_route_mode == 0) return verify_by_steps(tokens, T);
+        if (!ok_batch || stops()) return verify_by_steps(tokens, T);
         ecache.settle();
         ecache.begin_layer();
         ple_failed = false;
@@ -3860,6 +3928,7 @@ public:
                 [enc setBuffer:b_sel_wts       offset:wt_off atIndex:4];
                 [enc setBuffer:b_miss_log      offset:0 atIndex:5];
                 [enc setBuffer:b_hit_log       offset:0 atIndex:6];
+                [enc setBuffer:b_cover         offset:0 atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             }
             if (l.has_shexp) {
@@ -3959,6 +4028,11 @@ public:
         const int32_t * hl = (const int32_t *) b_hit_log.contents;
         const int32_t * ml = (const int32_t *) b_miss_log.contents;
         std::vector<std::pair<int, int>> next_pf;
+        for (int t = 0; t < T; ++t) {
+            cover_sum = 0; cover_n = 0;
+            for (int il = 0; il < hp.n_layer; ++il) if (!skip_layer[il] && !skip_moe_layer[il] && L[il].ffn_gate_inp.ok()) { cover_sum += ((const float *) b_cover.contents)[il * T + t]; ++cover_n; }
+            if (cover_n > 0) { measured(cover_sum / cover_n); st.fast_tokens++; }
+        }
         for (int il = 0; il < hp.n_layer; ++il) {
             if (skip_layer[il] || skip_moe_layer[il] || !L[il].ffn_gate_inp.ok()) continue;
             for (int t = 0; t < T; ++t) {

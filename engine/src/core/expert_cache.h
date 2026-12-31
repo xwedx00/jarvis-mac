@@ -101,13 +101,12 @@ public:
             total_model_exp += (size_t) layer_counts[g] * (size_t) n_experts * groups[g].stride;
         }
 
+        std::vector<int> all;
+        for (int c : layer_counts) all.push_back(c * n_experts);
+        const std::vector<int> slots = share_slots(budget, strides(), all, LEAST_SLOTS);
         for (size_t g = 0; g < groups.size(); ++g) {
             auto & gr = groups[g];
-            const size_t full_bytes = (size_t) layer_counts[g] * (size_t) n_experts * gr.stride;
-            const double share = total_model_exp > 0 ? (double) full_bytes / (double) total_model_exp : 1.0;
-            const size_t g_budget = std::min(full_bytes, (size_t) ((double) budget * share));
-            gr.n_slots = std::max(LEAST_SLOTS, (int) (g_budget / std::max<size_t>(1, gr.stride)));
-            gr.n_slots = std::min(gr.n_slots, layer_counts[g] * n_experts);
+            gr.n_slots = slots[g];
 
             // Not locked in memory: resize() gives pages back while the engine runs.
             gr.max_slots = gr.n_slots;
@@ -137,10 +136,12 @@ public:
     // room; plan_fill() and fill() use it. No command buffer may be running.
     bool resize(MetalRuntime & rt, size_t want_bytes, std::string & err) {
         settle();
-        const double share = std::min(1.0, (double) want_bytes / (double) std::max<size_t>(1, max_bytes()));
-        for (auto & gr : groups) {
-            const int least = std::min(gr.max_slots, LEAST_SLOTS);
-            const int next = std::clamp((int) (share * gr.max_slots), least, gr.max_slots);
+        std::vector<int> most;
+        for (const auto & gr : groups) most.push_back(gr.max_slots);
+        const std::vector<int> slots = share_slots(want_bytes, strides(), most, LEAST_SLOTS);
+        for (size_t g = 0; g < groups.size(); ++g) {
+            auto & gr = groups[g];
+            const int next = slots[g];
             const int old = gr.n_slots;
             if (next == old) continue;
             gr.gu_bank = nil; gr.up_bank = nil; gr.dn_bank = nil;
@@ -171,6 +172,7 @@ public:
     }
 
 private:
+    std::vector<size_t> strides() const { std::vector<size_t> s; for (const auto & g : groups) s.push_back(g.stride); return s; }
     int banks() const { int n = 0; for (const auto & g : groups) n += (g.gu_bank != nil) + (g.up_bank != nil) + (g.dn_bank != nil); return n; }
     static bool bind_banks(MetalRuntime & rt, ExpertGroup & gr) {
         @autoreleasepool { // or a later resize would wait for a reference that hangs in an outer pool

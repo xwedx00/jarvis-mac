@@ -23,6 +23,13 @@ struct Options {
     std::string tuning;              // optional kernel tuning file
     std::string kv_dir;              // qwen4exp: keep the K/V cache on disk in this directory ("" = in memory)
     size_t      kv_pool_mib  = 256;  // K/V blocks kept in memory when kv_dir is set
+    std::string routing = "auto";    // qwen4exp: exact, balanced, fast or auto, see set_routing()
+};
+
+struct RoutingState {
+    std::string word = "exact";  // what was asked for
+    std::string now  = "exact";  // what the next token gets: exact, balanced or fast
+    float       hits = -1;       // share of the routing weight that the experts in memory cover, last 50 tokens; -1: not known yet
 };
 
 using DumpFn = std::function<void(const std::string & name, const float * data, size_t n)>;
@@ -33,6 +40,8 @@ struct Stats {
     uint64_t n_cb = 0, n_disp = 0;
     uint64_t pf_issued = 0, pf_inflight = 0, deferred = 0;
     uint64_t guess_reads = 0, guess_used = 0; // experts read before it was known that they are needed (qwen4exp)
+    double   covered = 0;                     // sum over n_covered tokens of the share described at RoutingState::hits
+    uint64_t n_covered = 0, fast_tokens = 0;  // tokens it was measured for; tokens that got only experts in memory
     double   t_route_wait = 0;                // exact mode: time the engine waited for the graphics chip
     uint64_t ple_reads = 0, ple_bytes = 0; // Engram / PLE SSD lookups (qwen4exp)
     uint64_t kv_picks = 0, kv_hits = 0, kv_read_blocks = 0, kv_write_blocks = 0; // K/V pool (kv_dir), blocks of 4 tokens
@@ -58,12 +67,17 @@ public:
     void save_state(StateSnapshot & out) const;
     void restore_state(const StateSnapshot & in);
 
-    // Give memory back, or take it again, while the engine runs (qwen4exp). While few experts are in memory the engine
-    // reads every one that the model asks for ("exact"), so answers stay right and only become slower. Returns the MiB
+    // Which experts a token gets (qwen4exp). "exact": all that the model asks for, read when needed. "fast": only those in
+    // memory. "balanced": as fast, but a missing one that weighs something is read. "auto": fast while the experts in
+    // memory cover 95% of the weight, exact otherwise, at the start of an answer and after a change of the size.
+    // Between two tokens, not from another thread.
+    bool         set_routing(const std::string & word, std::string & err);
+    RoutingState routing() const;
+
+    // Give memory back, or take it again, while the engine runs (qwen4exp). Returns the MiB
     // it takes now. A cache that has grown is filled little by little: by the next steps, and by idle_step().
     size_t set_cache_mib(size_t mib, std::string & err);
     bool   idle_step();               // when nobody asks for anything: about 20 ms of filling. True: there is more to do.
-    bool   exact_routing() const;
     void   set_quiet(bool on);        // from any thread: reading ahead in the background pauses
     bool   gpu_lost() const;          // macOS refuses this process the graphics chip after errors: start it again
     // Called between two layers of a long prompt, when nothing runs on the graphics chip. set_cache_mib() is allowed there.

@@ -11,6 +11,9 @@ L=${LLAMA_DIR:-$(. ../scripts/versions.sh 2>/dev/null && echo "$PWD/../build/src
   sed -n '/^kernel void q4_qsa_attn_q8_gqa8(/,/^}/p' kernels/qwen4exp.metal
   cat kernels/qsa_paged.metal; } \
   | sed -E 's/^( +)threadgroup +(float|half4) +/\1static \2 /' > "$B/kernels_cpu.h"
+# The routers of the fast mode.
+awk '/^struct q4_route_args/{f=1} /^struct q4_ind_mv_meta/{f=0} /^struct q4_route_batch_args/{f=1} /^struct q4_ind_mv_batch_meta/{f=0} f' kernels/qwen4exp.metal \
+  | sed 's/ \[\[[a-z_]*([0-9]*)\]\]//; s/ \[\[[a-z_]*\]\]//' > "$B/route_kernels_cpu.h"
 CXX=${CXX:-g++}; CC=${CC:-gcc}; F="-std=c++17 -O3 -g -Wall -Wno-attributes -Wno-unused-variable -I. -Isrc -Iinclude -I$B"
 # Parts of the Objective-C++ files that are plain logic, cut out and run with an invented engine.
 Q=src/archs/qwen4exp/qwen4exp_backend.mm
@@ -22,13 +25,14 @@ Q=src/archs/qwen4exp/qwen4exp_backend.mm
 for k in $(grep -o '"q4_moe_mv_ind_[A-Za-z0-9_]*"' $Q | grep -v '_batch"' | sort -u); do
   grep -q "$k" tests/metal_smoke.mm || { echo "FAILED: tests/metal_smoke.mm does not build $k"; exit 1; }
 done
-tests="test_late_token test_server_parts test_hold test_expert_store test_expert_resize test_kv_pager test_talk_book test_kernels"
+tests="test_routing test_late_token test_server_parts test_hold test_expert_store test_expert_resize test_kv_pager test_talk_book test_kernels"
 pids=()
 $CXX $F ${SAN:-} tests/test_kv_pager.cpp -o "$B/test_kv_pager" -lpthread & pids+=($!)
 $CXX $F tests/test_expert_resize.cpp -o "$B/test_expert_resize" & pids+=($!)
 $CXX $F ${SAN:-} tests/test_expert_store.cpp -o "$B/test_expert_store" -lpthread & pids+=($!)
 $CXX $F ${SAN:-} tests/test_late_token.cpp -o "$B/test_late_token" & pids+=($!)
 $CXX $F ${SAN:-} tests/test_server_parts.cpp -o "$B/test_server_parts" -lpthread & pids+=($!)
+$CXX $F tests/test_routing.cpp -o "$B/test_routing" & pids+=($!)
 $CXX $F ${SAN:-} tests/test_hold.cpp -o "$B/test_hold" -lpthread & pids+=($!)
 $CXX $F ${SAN:-} tests/test_talk_book.cpp -o "$B/test_talk_book" & pids+=($!)
 $CXX $F tests/test_kernels.cpp -o "$B/test_kernels" -lpthread & pids+=($!)

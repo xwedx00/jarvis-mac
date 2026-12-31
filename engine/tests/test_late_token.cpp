@@ -19,7 +19,7 @@ struct Backend {
     struct Kv { int n = 0; bool bad = false; void poison(const char *) { bad = true; } void truncate(int k) { n = std::min(n, k); } bool failed() const { return bad; } } pager, * kvp = &pager;
     int rt = 0, UB = 32, n_past = 0;
     bool broken = false, ver_valid = false, opt_exact_1cb = true, exact = true;
-    bool exact_routing() const { return exact; }
+    bool stops() const { return exact; } // the token waits for experts
     void breaks(const char *) { broken = true; }
     std::vector<int32_t> tok_history;
     // The state is a hash of all tokens so far: a token that is lost, done twice or done without its experts changes it.

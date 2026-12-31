@@ -8,6 +8,26 @@
 
 namespace smol {
 
+// Slots for each group of experts within `budget` bytes: the same share of every group, but `least` slots at least. What
+// the small groups get beyond their share is taken from the large ones, so the sum stays within the budget whenever the
+// least numbers fit into it.
+inline std::vector<int> share_slots(size_t budget, const std::vector<size_t> & stride, const std::vector<int> & most, int least) {
+    std::vector<int> n(stride.size());
+    auto fits = [&](double share) {
+        size_t sum = 0;
+        for (size_t g = 0; g < n.size(); ++g) {
+            n[g] = std::clamp((int) (share * most[g]), std::min(least, most[g]), most[g]);
+            sum += (size_t) n[g] * stride[g];
+        }
+        return sum <= budget;
+    };
+    if (fits(1.0)) return n;
+    double lo = 0, hi = 1;
+    for (int i = 0; i < 40; ++i) { const double mid = (lo + hi) / 2; (fits(mid) ? lo : hi) = mid; }
+    fits(lo);
+    return n;
+}
+
 // key_of[slot] is the expert in a slot or -1; score is its use. Keeps the `slots` best ones.
 // Returns moves (from, to) with from >= slots > to. Every slot >= `slots` is free afterwards.
 inline std::vector<std::pair<int, int>> plan_shrink(const std::vector<int64_t> & key_of, const std::vector<float> & score, int slots) {

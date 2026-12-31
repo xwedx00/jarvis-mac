@@ -67,7 +67,11 @@ size_t Engine::set_cache_mib(size_t mib, std::string & err) {
 bool Engine::idle_step() { @autoreleasepool { return p->backend && p->backend->idle_step(); } }
 void Engine::set_quiet(bool on) { if (p->backend) p->backend->set_quiet(on); }
 bool Engine::gpu_lost() const { return p->backend && p->backend->gpu_lost(); }
-bool Engine::exact_routing() const { return p->backend && p->backend->exact_routing(); }
+bool Engine::set_routing(const std::string & word, std::string & err) {
+    if (!p->backend) { err = "engine not initialized"; return false; }
+    return p->backend->set_routing(word, err);
+}
+RoutingState Engine::routing() const { return p->backend ? p->backend->routing() : RoutingState{}; }
 void Engine::set_rest_hook(std::function<void()> fn) { if (p->backend) p->backend->set_rest_hook(std::move(fn)); }
 bool Engine::save_session(const std::string & base, std::string & err) {
     if (!p->backend) { err = "engine not initialized"; return false; }

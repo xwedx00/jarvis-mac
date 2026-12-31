@@ -21,7 +21,8 @@ public:
     virtual size_t set_cache_mib(size_t /*mib*/, std::string & err) { err = "not supported by this backend"; return 0; }
     virtual bool idle_step() { return false; }
     virtual void set_rest_hook(std::function<void()> /*fn*/) {}
-    virtual bool exact_routing() const { return false; }
+    virtual bool set_routing(const std::string & /*word*/, std::string & err) { err = "not supported by this backend"; return false; }
+    virtual RoutingState routing() const { return {"fast", "fast", -1}; }
     virtual void set_quiet(bool /*on*/) {}
     virtual bool gpu_lost() const { return false; }
     virtual bool save_session(const std::string & /*base*/, std::string & err) { err = "not supported by this backend"; return false; }

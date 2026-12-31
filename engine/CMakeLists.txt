@@ -74,7 +74,7 @@ target_compile_definitions(smol-check PRIVATE SMOL_SHADER_DIR="${SMOL_SHADER_DIR
 target_compile_options(smol-check PRIVATE -fobjc-arc -Wall -Wno-unused-function)
 
 add_executable(smol-server tools/smol_server.mm)
-target_include_directories(smol-server PRIVATE include ${LLAMA_INC})
+target_include_directories(smol-server PRIVATE include src ${LLAMA_INC})
 target_link_libraries(smol-server PRIVATE smol_metal llama llama-common ggml ggml-base)
 target_compile_definitions(smol-server PRIVATE SMOL_SHADER_DIR="${SMOL_SHADER_DIR}")
 target_compile_options(smol-server PRIVATE -fobjc-arc -Wall -Wno-unused-function)

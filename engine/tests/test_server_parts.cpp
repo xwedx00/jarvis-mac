@@ -1,6 +1,7 @@
 // The server's memory changes during a hold, and reading again after an error, with an invented engine.
 // server_parts.h is cut out of tools/smol_server.mm by tests/run.sh.
 #include "tools/hold.h"
+#include "core/routing.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -13,12 +14,17 @@
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAILED %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
 static std::atomic<bool> g_stop_requested{false};
 static double wall_now() { return 0; }
-namespace smol { struct StateSnapshot { std::vector<uint8_t> payload; std::shared_ptr<void> ext; std::vector<int32_t> toks; }; }
+namespace smol {
+struct StateSnapshot { std::vector<uint8_t> payload; std::shared_ptr<void> ext; std::vector<int32_t> toks; };
+struct RoutingState { std::string word, now; float hits; };
+}
 
 struct Eng {
     std::atomic<int> idles{0}, sizes{0};
     size_t set_cache_mib(size_t m, std::string &) { ++sizes; return m; }
-    bool exact_routing() const { return false; }
+    std::string word = "auto";
+    bool set_routing(const std::string & w, std::string &) { word = w; return true; }
+    smol::RoutingState routing() const { return {word, word == "auto" ? "exact" : word, word == "fast" ? 0.9666f : -1.0f}; }
     void set_quiet(bool) {}
     bool idle_step() { ++idles; usleep(20000); return true; } // there is always more to fill
     std::vector<int32_t> held; size_t read = 0; bool broken = false, bad_snapshot = false; int fail_evals = 0; float lg = 1;
@@ -50,6 +56,14 @@ int main() {
         usleep(50000); const int at = s.eng.idles; usleep(400000);
         CHECK(s.eng.idles == at && s.filling); // nothing is read while it holds
         s.set_hold(false); while (s.eng.idles < at + 3) usleep(1000); // and it goes on afterwards
+        g_stop_requested = true; t.join(); g_stop_requested = false;
+    }
+    { // another word for the routing, also while it holds, without a new size
+        Server s; s.apply_memory(); CHECK(s.route_word == (int) smol::Route::by_hits && s.route_now == (int) smol::Route::exact && s.hits_permille == -1);
+        std::thread t([&] { s.keep_house(); });
+        s.set_hold(true); s.want_routing = (int) smol::Route::fast;
+        for (int i = 0; i < 100 && s.route_now != (int) smol::Route::fast; ++i) usleep(10000);
+        CHECK(s.want_routing < 0 && s.eng.word == "fast" && s.route_word == (int) smol::Route::fast && s.route_now == (int) smol::Route::fast && s.hits_permille == 967 && s.eng.sizes == 0);
         g_stop_requested = true; t.join(); g_stop_requested = false;
     }
     std::vector<int32_t> talk; for (int i = 0; i < 5000; ++i) talk.push_back(i);

@@ -110,8 +110,14 @@ static void walk(bool with_pack, uint32_t seed) {
             for (int & e : ex) { do e = (int) (std::min(g() % EXPERTS, g() % EXPERTS)); while (!had.insert(e).second); }
             if (trouble && il == 3) FileWatch::get().test_fail = 1 + (int) (g() % 3);
             w.s.begin_layer();
+            bool here[8]; const bool asleep = w.s.groups[(size_t) (il % 2)].slot_of.empty();
+            for (int k = 0; k < 8; ++k) { here[k] = w.s.has(il, ex[k]); CHECK(!(here[k] && (asleep || w.map[(size_t) w.s.key(il, ex[k])] < 0))); }
+            const uint64_t used = w.st.guess_used, hits = w.st.hits;
             CHECK(w.s.need(il, ex, 8, slot, w.st)); // a few failures are repaired by trying again
             for (int k = 0; k < 8; ++k) CHECK(slot[k] >= 0 && w.right(il, ex[k], slot[k]));
+            // has() is a hit that is not owed to a guess, and what was needed is there afterwards.
+            CHECK((uint64_t) std::count(here, here + 8, true) == (w.st.hits - hits) - (w.st.guess_used - used));
+            for (int e : ex) CHECK(w.s.has(il, e));
             if (il + 1 < LAYERS) { int next[4]; for (int & e : next) e = (int) (g() % EXPERTS); w.s.guess(il + 1, next, 4, 3, w.st); }
             // While the graphics chip works on this layer, guesses must not touch its slots.
             for (int k = 0; k < 8; ++k) CHECK(w.right(il, ex[k], slot[k]));

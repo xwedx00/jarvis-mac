@@ -828,6 +828,7 @@ kernel void q4_gpu_route_softmax(
         device int32_t *       hit_log      [[buffer(6)]], // [n_layers * topk]
         device int32_t *       dom_miss_log [[buffer(7)]], // [n_layers * topk] (dominant misses only)
         device atomic_int *    dom_miss_cnt [[buffer(8)]], // [1] total dominant misses across all layers
+        device float *         cover        [[buffer(9)]], // [n_layers] share of the weight that is in memory
         ushort tiisg [[thread_index_in_simdgroup]]) {
     float   lg[8];
     float   sc[8];
@@ -892,6 +893,13 @@ kernel void q4_gpu_route_softmax(
             p_all[k] = exp(picked_lg[k] - mx_all);
             if (p_all[k] > p_max) p_max = p_all[k];
         }
+        // What is left out, for the choice between fast and exact (core/routing.h).
+        float p_sum = 0.0f, p_here = 0.0f;
+        for (int k = 0; k < a.topk; ++k) {
+            p_sum += p_all[k];
+            if (picked_sl[k] >= 0) p_here += p_all[k];
+        }
+        cover[a.layer] = p_here / p_sum;
         const int base = a.layer * a.topk;
         int layer_dom_miss = 0;
         for (int k = 0; k < a.topk; ++k) {
@@ -1457,6 +1465,7 @@ kernel void q4_gpu_route_softmax_batch(
         device float *         sel_wts   [[buffer(4)]], // [T * topk]
         device int32_t *       miss_log  [[buffer(5)]], // [n_layers * T * topk]
         device int32_t *       hit_log   [[buffer(6)]], // [n_layers * T * topk]
+        device float *         cover     [[buffer(7)]], // [n_layers * T] share of the weight that is in memory
         uint3  tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]]) {
     const int t = (int) tgpig.x;
@@ -1516,6 +1525,15 @@ kernel void q4_gpu_route_softmax_batch(
     }
 
     if (tiisg == 0) {
+        float mx_all = picked_lg[0];
+        for (int k = 1; k < a.topk; ++k) if (picked_lg[k] > mx_all) mx_all = picked_lg[k];
+        float p_sum = 0.0f, p_here = 0.0f;
+        for (int k = 0; k < a.topk; ++k) {
+            const float p_k = exp(picked_lg[k] - mx_all);
+            p_sum += p_k;
+            if (picked_sl[k] >= 0) p_here += p_k;
+        }
+        cover[a.layer * a.T + t] = p_here / p_sum;
         const int base = (a.layer * a.T + t) * a.topk;
         for (int k = 0; k < a.topk; ++k) {
             if (picked_sl[k] >= 0) {

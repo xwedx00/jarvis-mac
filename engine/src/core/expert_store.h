@@ -279,6 +279,12 @@ public:
         if (it != gr.slot_of.end()) touch(gr, it->second);
     }
 
+    // In memory, and not only because it was guessed for this token: the fast mode would find it too.
+    bool has(int il, int ex) {
+        const int s = map ? map[key(il, ex)] : -1;
+        return s >= 0 && !group_of(il).guessed[(size_t) s];
+    }
+
     // The same, and nobody may replace it until begin_layer().
     void hold(int il, int ex) {
         auto & gr = group_of(il);

@@ -3,33 +3,29 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
 <title>Jarvis</title>
 <link rel="stylesheet" href="style.css">
+<script defer src="glass.js"></script><script defer src="shapes.js"></script><script defer src="text.js"></script><script defer src="settings-basic.js"></script><script defer src="pages.js"></script><script defer src="demo.js"></script><script defer src="main.js"></script>
 </head>
-<body class="cold">
-<div id="drag"></div>
+<body data-scene="idle">
+<canvas id="glass" aria-hidden="true"></canvas>
+<header id="state"><b></b><em></em><span></span></header>
 <main>
-  <section id="mind" aria-label="Jarvis">
-    <canvas id="orb" aria-hidden="true"></canvas>
-    <div id="ring" role="group" aria-label="Agents"></div>
-    <button id="talk" aria-pressed="false" title="Hold to talk, click for hands-free"><span class="vh">Talk</span></button>
-    <div id="now"><b id="doing">Starting</b><span id="why"></span></div>
-    <div id="mem" aria-label="Memory of this Mac"></div>
-    <div id="caption" aria-live="polite"><p id="you"></p><p id="it"></p></div>
-  </section>
-  <section id="bench" aria-label="Work"><div id="panes"></div><nav id="shelf" aria-label="Closed windows"></nav></section>
+  <nav id="knots" aria-label="Earlier work"></nav>
+  <p id="you" aria-label="You said"></p>
+  <section id="it" tabindex="-1"><div id="say"></div><p id="sub"></p><pre id="detail" hidden></pre><dl id="facts" hidden></dl><div id="acts"></div></section>
+  <p id="by" hidden></p>
+  <p id="beside" hidden></p>
+  <div id="ends"></div>
+  <section id="load" hidden aria-label="Runs beside me"><b></b><span></span><button type="button"></button></section>
+  <section id="things" aria-label="Finished"></section>
+  <section id="code" aria-label="Changes" hidden></section>
+  <section id="page" hidden></section>
 </main>
-<form id="line">
-  <span id="to">Jarvis</span>
-  <input id="say" autocomplete="off" spellcheck="false" placeholder="Say it, or type it" aria-label="Message">
-  <button type="button" id="stop" hidden>Stop</button>
-  <button type="button" id="open-log">History</button>
-  <button type="button" id="open-set">Settings</button>
-</form>
-<div id="asks" role="alertdialog" aria-label="Permission"></div>
-<aside id="log" hidden aria-label="History"><header><h2>History</h2><button type="button" class="x">Close</button></header><div id="talks"></div></aside>
-<aside id="set" hidden aria-label="Settings"><header><h2>Settings</h2><button type="button" class="x">Close</button></header><div id="opts"></div></aside>
-<div id="off" hidden><p>No connection to the core.</p><small>It is tried again every second. <code>jarvis doctor</code> says what is missing.</small></div>
-<script type="module" src="main.js"></script>
+<form id="line"><input id="type" autocomplete="off" spellcheck="false" aria-label="Say something to Jarvis">
+  <button type="button" id="stop" hidden>Stop <kbd>esc</kbd></button><button type="button" id="talk">Talk <kbd>space space</kbd></button><button type="button" id="mute" hidden aria-pressed="false">Mute</button>
+  <button type="button" id="open-earlier">Earlier <kbd>⌘E</kbd></button><button type="button" id="open-settings">Settings <kbd>⌘,</kbd></button></form>
+<div id="live" role="status" aria-live="polite"></div>
 </body>
 </html>

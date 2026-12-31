@@ -5,12 +5,13 @@
 //
 // Endpoints:
 //   GET  /health                -> 200 {"status":"ok"}
-//   GET, POST /v1/memory        -> {"cache_mib":N, "pause_ms":N}: give memory back or take it again, rest after each token
+//   GET, POST /v1/memory        -> {"cache_mib":N, "pause_ms":N, "routing":"auto"}: memory, rest after each token, which experts are used
 //   GET  /v1/models             -> 200 OpenAI models list
 //   POST /v1/chat/completions   -> OpenAI chat completions (SSE streaming & non-streaming)
 //   OPTIONS *                   -> 204 CORS preflight
 
 #include "smol/engine.h"
+#include "core/routing.h"
 #include "hold.h"
 #include "talk_book.h"
 
@@ -763,6 +764,7 @@ struct ServerConfig {
     int         max_ctx       = 16384;
     int         ubatch        = 512;
     size_t      cache_mib     = 2800;
+    std::string routing       = "auto"; // exact, balanced, fast or auto
     size_t      cache_now_mib = 0;    // start smaller than cache_mib and grow later through /v1/memory; 0: start full
     int         io_threads    = 12;
     std::string kv_dir;              // K/V cache on disk (qwen4exp)
@@ -784,20 +786,37 @@ struct ServerState {
     std::atomic<long> cache_mib_now{0};
     std::atomic<long> pause_ms{0};        // rest after every token, so that other programs get the graphics chip
 
+    std::atomic<int>  want_routing{-1};   // POST /v1/memory; a smol::Route, applied at the same places
+    std::atomic<int>  route_word{(int) smol::Route::by_hits}, route_now{0}, hits_permille{-1}; // for the answer
+
+    void note_routing() {
+        const smol::RoutingState r = eng.routing();
+        smol::Route w = smol::Route::exact, n = smol::Route::exact;
+        smol::route_from(r.word, w); smol::route_from(r.now, n);
+        route_word = (int) w; route_now = (int) n;
+        hits_permille = r.hits < 0 ? -1 : (int) (r.hits * 1000 + 0.5f);
+    }
     // Only while infer_mu is held and nothing runs on the GPU.
     void apply_memory() {
+        if (const int r = want_routing.exchange(-1); r >= 0) {
+            std::string err;
+            if (!eng.set_routing(smol::route_name((smol::Route) r), err)) fprintf(stderr, "[smol-server] routing: %s\n", err.c_str());
+        }
+        apply_size();
+        note_routing();
+    }
+    void apply_size() {
         const long want = want_cache_mib.exchange(-1);
         if (want < 0) return;
         std::string err;
         const double t0 = wall_now();
         const size_t now = eng.set_cache_mib((size_t) want, err);
         if (now > 0) cache_mib_now = (long) now;
-        exact_now = eng.exact_routing();
         filling = true;
         if (!err.empty()) fprintf(stderr, "[smol-server] memory: %s\n", err.c_str());
         else fprintf(stderr, "[smol-server] expert cache is %zu MiB now (%.2fs)\n", now, wall_now() - t0);
     }
-    std::atomic<bool> exact_now{false}, filling{false}, busy{false};
+    std::atomic<bool> filling{false}, busy{false};
     Hold hold; // POST /v1/memory {"hold": true}
 
     // Every point where nothing runs comes through here, infer_mu held: between two tokens, between two pieces and two
@@ -814,12 +833,11 @@ struct ServerState {
     void keep_house() {
         while (!g_stop_requested.load()) {
             bool more = false;
-            if (want_cache_mib.load() >= 0 || (filling.load() && !hold.on())) {
+            if (want_cache_mib.load() >= 0 || want_routing.load() >= 0 || (filling.load() && !hold.on())) {
                 std::unique_lock<std::mutex> lk(infer_mu, std::try_to_lock);
                 if (lk.owns_lock()) {
                     apply_memory(); // also during a hold: somebody needs the memory now
                     if (!hold.on()) { more = eng.idle_step(); filling = more; }
-                    exact_now = eng.exact_routing();
                 }
             }
             usleep(more ? 3000 : 100000);
@@ -1943,7 +1961,8 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
 
             std::vector<int32_t> draft;
             const int k_want = std::min({max_draft, 7, kv_rem - 1, rem_toks - 1});
-            if ((use_suffix_spec || use_dspark) && k_want >= 1) {
+            // Only the fast mode checks several tokens at once. Otherwise a draft costs time and never saves any.
+            if ((use_suffix_spec || use_dspark) && k_want >= 1 && st.route_now == (int) smol::Route::fast) {
                 // 1. Check strong 0-ms suffix match (L >= 4, 100% lossless via exact verify_draft_token)
                 const int H = (int) hist.size();
                 if (use_suffix_spec && H >= 5) {
@@ -2222,21 +2241,30 @@ static void handle_client(int client_fd, ServerState * st) {
             const JsonValue * v = parsed ? root.get("cache_mib") : nullptr;
             const JsonValue * w = parsed ? root.get("pause_ms") : nullptr;
             const JsonValue * h = parsed ? root.get("hold") : nullptr;
+            const JsonValue * r = parsed ? root.get("routing") : nullptr;
             const bool has_h = h && h->is_bool();
+            smol::Route route = smol::Route::by_hits;
+            const bool has_r = r != nullptr;
+            if (has_r && !(r->is_string() && smol::route_from(r->str, route))) { send_error_json(client_fd, 400, "Bad Request", "routing is exact, balanced, fast or auto"); close(client_fd); return; }
             const bool has_v = v && v->is_number() && v->num >= 0, has_w = w && w->is_number() && w->num >= 0;
-            if (!has_v && !has_w && !has_h) { send_error_json(client_fd, 400, "Bad Request", "send cache_mib, pause_ms or hold"); close(client_fd); return; }
+            if (!has_v && !has_w && !has_h && !has_r) { send_error_json(client_fd, 400, "Bad Request", "send cache_mib, pause_ms, hold or routing"); close(client_fd); return; }
             if (has_w) st->pause_ms = std::min(5000L, (long) w->num);
             if (has_v) st->want_cache_mib = (long) std::min(v->num, 1e6);
+            if (has_r) st->want_routing = (int) route;
             if (has_h) st->set_hold(h->b);
             std::unique_lock<std::mutex> lk(st->infer_mu, std::try_to_lock);
             if (lk.owns_lock()) { @autoreleasepool { st->apply_memory(); } }
         }
         const bool held = st->hold.on();
         task_vm_info_data_t i; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+        const int hits = st->hits_permille.load();
+        char hit_text[16] = "null";
+        if (hits >= 0) snprintf(hit_text, sizeof(hit_text), "%d.%d", hits / 10, hits % 10);
         const long foot = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t) &i, &n) == KERN_SUCCESS ? (long) (i.phys_footprint >> 20) : -1;
-        send_json_response(client_fd, 200, "OK", "{\"cache_mib\":" + std::to_string(st->cache_mib_now.load()) + ",\"pause_ms\":" + std::to_string(st->pause_ms.load()) + ",\"pending\":" + (st->want_cache_mib.load() >= 0 ? "true" : "false") +
+        send_json_response(client_fd, 200, "OK", "{\"cache_mib\":" + std::to_string(st->cache_mib_now.load()) + ",\"pause_ms\":" + std::to_string(st->pause_ms.load()) + ",\"pending\":" + (st->want_cache_mib.load() >= 0 || st->want_routing.load() >= 0 ? "true" : "false") +
                                               ",\"hold\":" + (held ? "true" : "false") + ",\"still\":" + (held && (!st->busy.load() || st->hold.standing()) ? "true" : "false") +
-                                              ",\"exact\":" + (st->exact_now.load() ? "true" : "false") + ",\"filling\":" + (st->filling.load() ? "true" : "false") +
+                                              ",\"routing\":\"" + smol::route_name((smol::Route) st->route_word.load()) + "\",\"routing_now\":\"" + smol::route_name((smol::Route) st->route_now.load()) + "\",\"hits_pct\":" + hit_text +
+                                              ",\"exact\":" + (st->route_now.load() == (int) smol::Route::exact ? "true" : "false") + ",\"filling\":" + (st->filling.load() ? "true" : "false") +
                                               ",\"footprint_mib\":" + std::to_string(foot) + "}");
         close(client_fd);
         return;
@@ -2298,6 +2326,9 @@ static void print_usage(const char * prog) {
         "  --ubatch, -ub N       Prefill ubatch size (default: $INK_UB or 256)\n"
         "  --cache-mib N         Expert cache budget in MiB (default: $INK_CACHE_MIB or 2048)\n"
         "  --cache-now-mib N     Start with this much of it and grow later through POST /v1/memory (default: all)\n"
+        "  --routing WORD        Which experts a token gets (Qwen4). exact: all that the model asks for, read from the SSD\n"
+        "                        when needed. fast: only those in memory. balanced: as fast, but those that count are read.\n"
+        "                        auto: fast while the ones in memory are nearly all that is needed, else exact (default)\n"
         "  --io-threads N        SSD I/O threads (default: $INK_IO_THREADS or 12)\n"
         "  --kv-dir DIR          Keep the K/V cache on disk in DIR: long contexts, conversations survive a restart (Qwen4)\n"
         "  --kv-pool-mib N       K/V blocks kept in memory with --kv-dir (default: 256)\n"
@@ -2353,6 +2384,9 @@ int main(int argc, char ** argv) {
             st.cfg.cache_mib = (size_t) std::max(64, atoi(need_val("--cache-mib")));
         } else if (arg == "--cache-now-mib") {
             st.cfg.cache_now_mib = (size_t) std::max(0, atoi(need_val("--cache-now-mib")));
+        } else if (arg == "--routing") {
+            st.cfg.routing = need_val("--routing");
+            if (smol::Route r; !smol::route_from(st.cfg.routing, r)) { fprintf(stderr, "smol-server: --routing is exact, balanced, fast or auto\n"); return 1; }
         } else if (arg == "--io-threads") {
             st.cfg.io_threads = std::max(1, atoi(need_val("--io-threads")));
         } else if (arg == "--kv-dir") {
@@ -2420,6 +2454,7 @@ int main(int argc, char ** argv) {
     opt.ubatch     = st.cfg.ubatch;
     opt.cache_mib  = st.cfg.cache_mib;
     opt.cache_now_mib = st.cfg.cache_now_mib;
+    opt.routing    = st.cfg.routing;
     opt.io_threads = st.cfg.io_threads;
     opt.verbose    = st.cfg.verbose;
     opt.kv_dir     = st.cfg.kv_dir;

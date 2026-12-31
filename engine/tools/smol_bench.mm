@@ -177,14 +177,14 @@ static int run_sizes(smol::Options opt, const llama_vocab * vocab) {
         {"+ reading ahead (default)", {}, {full, 1024, 512, 260}, true},
         {"+ fading use, 16 tokens",   {{"SMOL_EVICT_HALF_LIFE", "16"}}, {1024, 512, 260}, true},
         {"+ waiting awake",           {{"SMOL_SPIN", "1"}}, {full, 260}, true},
+        {"balanced",                  {}, {full, 1024, 260}, false},
         {"fast mode",                 {}, {full}, false},
     };
     printf("%-26s %6s %8s %9s %7s %6s %8s %7s %7s %9s  %s\n", "", "cache", "tokens/s", "MiB/token", "misses", "hits", "buffers", "GPU ms", "guesses", "footprint", "answers");
     std::vector<std::vector<float>> want;
     bool ok = true;
     for (const auto & w : ways) @autoreleasepool {
-        setenv("SMOL_FAST_MIN_MIB", "1000000", 1);
-        if (!w.exact) unsetenv("SMOL_FAST_MIN_MIB");
+        opt.routing = w.exact ? "exact" : !strcmp(w.name, "balanced") ? "balanced" : "fast";
         for (const auto & e : w.env) setenv(e.first, e.second, 1);
         smol::Engine eng;
         std::string err;
@@ -218,7 +218,7 @@ static int run_sizes(smol::Options opt, const llama_vocab * vocab) {
             if (guess > 0) snprintf(g, sizeof(g), "%.0f%%", 100.0 * (double) (b.guess_used - a.guess_used) / guess);
             printf("%-26s %6zu %8.2f %9.1f %7.1f %5.1f%% %8.1f %7.1f %7s %5.0f MiB  %s\n", w.name, now, n / s, (double) (b.bytes_read - a.bytes_read) / 1048576.0 / n, miss / n,
                    100.0 * hit / std::max(1.0, hit + miss), (double) (b.n_cb - a.n_cb) / n, 1000.0 * (b.t_route_wait - a.t_route_wait) / n, g, phys_footprint_mib(),
-                   !w.exact ? "fast" : same ? "the same bits" : "DIFFERENT");
+                   !w.exact ? "others" : same ? "the same bits" : "DIFFERENT");
             fflush(stdout);
             ok = ok && same;
         }
@@ -237,9 +237,75 @@ static int run_sizes(smol::Options opt, const llama_vocab * vocab) {
     return ok ? 0 : 1;
 }
 
+// How good and how fast are the four ways to choose experts, at three sizes of the cache? Every row starts with a new
+// engine, because a cache that has seen the text already would hit better than it does in use.
+static int run_routing(smol::Options opt, const llama_vocab * vocab, std::vector<size_t> sizes, const std::string & json_file) {
+    const std::vector<int32_t> t = tokenize_text(vocab, kHeldoutText, true);
+    const int head = 48, n = std::min(192, (int) t.size() - head - 1);
+    if (n < 100) { fprintf(stderr, "text too short\n"); return 1; }
+    if (sizes.empty()) sizes = {opt.cache_mib, 1680, 260};
+    setenv("SMOL_AMX_PF_FRAC", "0", 1); // the split between CPU and GPU depends on what is in memory
+    for (const char * e : {"SMOL_GPU_ROUTE", "SMOL_EXACT_1CB"}) if (getenv(e)) { printf("%s is ignored here\n", e); unsetenv(e); }
+    printf("%6s %-9s %8s %10s %7s %7s %7s %6s %9s %9s\n", "cache", "routing", "tokens/s", "perplexity", "same 1st", "KL", "hits", "fast", "MiB/token", "footprint");
+    std::vector<GoldenPos> ref; // from the first exact run
+    bool ok = true;
+    for (const size_t mib : sizes) for (const char * word : {"exact", "balanced", "fast", "auto"}) @autoreleasepool {
+        smol::Engine eng;
+        std::string err;
+        opt.verbose = false; opt.cache_mib = mib; opt.cache_now_mib = 0; opt.routing = word;
+        bool up = false;
+        @autoreleasepool { up = eng.init(opt, err); }
+        if (!up) { printf("FAIL  %s\n", err.c_str()); return 1; }
+        const int nv = eng.n_vocab();
+        const float * lg = eng.eval(t.data(), head, true);
+        const smol::Stats a = eng.stats();
+        const bool first = ref.empty();
+        double nll = 0, kl = 0, secs = 0;
+        int same = 0, differ = 0;
+        for (int i = 0; lg && i < n; ++i) {
+            const int32_t target = t[(size_t) (head + i)];
+            const GoldenPos g = summarize_logits(lg, nv, target);
+            if (first) ref.push_back(g);
+            const GoldenPos & r = ref[(size_t) i];
+            nll -= g.target_logp;
+            same += g.top1_tok == r.top1_tok;
+            differ += g.top1_tok != r.top1_tok || g.target_logp != r.target_logp;
+            double sum = 0;
+            for (int k = 0; k < 64; ++k) { // the 64 likeliest words of the exact run, looked up in this one
+                if (r.top_probs[k] <= 1e-9f) continue;
+                // log of this run's probability, from the one number that is known: that of the target
+                const double lq = (double) lg[r.top_ids[k]] - (double) lg[target] + (double) g.target_logp;
+                sum += r.top_probs[k] * (std::log((double) r.top_probs[k]) - lq);
+            }
+            kl += std::max(0.0, sum);
+            const double t0 = wall_s(); // only the engine, not the arithmetic above
+            lg = eng.step(target, true);
+            secs += wall_s() - t0;
+        }
+        if (!lg) { printf("FAIL  the engine stopped, see above\n"); return 1; }
+        const auto & b = eng.stats();
+        const double hits = 100.0 * (b.covered - a.covered) / std::max<double>(1.0, (double) (b.n_covered - a.n_covered));
+        const double fast = 100.0 * (double) (b.fast_tokens - a.fast_tokens) / n, read = (double) (b.bytes_read - a.bytes_read) / 1048576.0 / n;
+        const double ppl = std::exp(nll / n), top1 = 100.0 * same / n;
+        const bool wrong = !strcmp(word, "exact") && differ > 0;
+        printf("%6zu %-9s %8.2f %10.3f %6.1f%% %8.3f %6.1f%% %5.0f%% %9.1f %5.0f MiB%s\n", mib, word, n / secs, ppl, top1, kl / n, hits, fast, read, phys_footprint_mib(),
+               wrong ? "  EXACT ANSWERS DIFFER" : "");
+        fflush(stdout);
+        ok = ok && !wrong;
+        if (!json_file.empty()) {
+            std::ofstream jf(json_file, std::ios::app);
+            jf << "{\"mode\":\"routing\",\"routing\":\"" << word << "\",\"cache_mib\":" << mib << ",\"dec_tok_s\":" << n / secs << ",\"ppl\":" << ppl << ",\"top1_pct\":" << top1
+               << ",\"kl\":" << kl / n << ",\"hits_pct\":" << hits << ",\"fast_pct\":" << fast << ",\"mib_token\":" << read << "}\n";
+        }
+    }
+    printf("same 1st: how often the likeliest next word is that of the exact run. hits: share of the routing weight in memory.\n");
+    printf(ok ? "PASS  exact answers are the same at every size\n" : "FAIL  exact answers depend on the size\n");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: smol-bench MODEL.gguf [--mode bench|sizes|golden|quality|needle] [--golden FILE] [--ctx N] [--ubatch N] [--cache-mib N] [--decode N] [--json FILE] [--label STR] [--kv-dir DIR] [--kv-pool-mib N]\n");
+        fprintf(stderr, "usage: smol-bench MODEL.gguf [--mode bench|sizes|routing|golden|quality|needle] [--golden FILE] [--ctx N] [--ubatch N] [--cache-mib N] [--decode N] [--json FILE] [--label STR] [--kv-dir DIR] [--kv-pool-mib N] [--routing exact|balanced|fast|auto] [--sizes MIB,MIB,...]\n");
         return 1;
     }
     smol::Options opt;
@@ -257,6 +323,7 @@ int main(int argc, char ** argv) {
     int draft_max = 4;
     float p_min = 0.0f;
     int needle_ctx = 4096;
+    std::vector<size_t> sizes;
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -276,6 +343,8 @@ int main(int argc, char ** argv) {
         else if (a == "--kv-pool-mib" && i + 1 < argc) opt.kv_pool_mib = (size_t) atoi(argv[++i]);
         else if (a == "--json" && i + 1 < argc)   json_file = argv[++i];
         else if (a == "--label" && i + 1 < argc)  label = argv[++i];
+        else if (a == "--routing" && i + 1 < argc) opt.routing = argv[++i];
+        else if (a == "--sizes" && i + 1 < argc) { std::stringstream s(argv[++i]); for (std::string x; std::getline(s, x, ',');) sizes.push_back((size_t) atol(x.c_str())); }
         else if (a == "--quiet")                  opt.verbose = false;
     }
 
@@ -299,6 +368,8 @@ int main(int argc, char ** argv) {
     const llama_vocab * vocab = llama_model_get_vocab(lmodel);
 
     if (mode == "sizes") return run_sizes(opt, vocab);
+    if (mode == "routing") return run_routing(opt, vocab, sizes, json_file);
+    if (mode == "calib" || mode == "golden") opt.routing = "exact"; // what is measured there must not depend on the cache
 
     smol::Engine eng;
     std::string err;
@@ -838,10 +909,10 @@ int main(int argc, char ** argv) {
 
                 std::vector<int32_t> draft;
                 const int rem = n_decode - (int) gen.size();
-                if (spec_mode != "none" && eng.exact_routing()) {
-                    // Exact mode checks a draft one token at a time and does the kept ones again: never a gain.
+                if (spec_mode != "none" && eng.routing().now != "fast") {
+                    // Every other mode checks a draft one token at a time and does the kept ones again: never a gain.
                     static bool said = false;
-                    if (!said) printf("  no drafts while the engine is exact (small or cold cache)\n");
+                    if (!said) printf("  no drafts while experts are read (small or cold cache)\n");
                     said = true;
                 } else if (spec_mode == "dflash2" && eng.has_draft()) {
                     const double t_dr0 = wall_s();

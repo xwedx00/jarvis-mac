@@ -13,6 +13,7 @@
 #include <string>
 #include <unistd.h>
 #include <vector>
+#include "../src/core/routing.h"
 
 static id<MTLDevice> dev; static id<MTLLibrary> lib; static id<MTLCommandQueue> queue;
 static id<MTLBuffer> mk(size_t n) { return [dev newBufferWithLength:n options:MTLResourceStorageModeShared]; }
@@ -138,6 +139,26 @@ int main(int argc, char ** argv) { @autoreleasepool {
             for (int h = 0; h < H; ++h) { std::vector<double> x(N); for (int d = 0; d < N; ++d) x[d] = ((float *) rq.contents)[(t * H + h) * N + d]; const auto y = nr(x, qn, t); double s = 0; for (int d = 0; d < N; ++d) s += y[d] * key[d]; want += std::max(s, 0.0); }
             worst = std::max(worst, std::fabs(want - ((float *) out.contents)[t * (T / 4) + b])); size = std::max(size, want); }
         const bool good = worst < 0.02 * size; ok = ok && good; printf("%s  block scores against a plain calculation (largest difference %.2g of %.2g)\n", good ? "PASS" : "FAIL", worst, size);
+    }
+    { // The router of the fast mode against the calculation of the exact mode: what is in memory, and how much of the weight
+        const int E = 256, K = 8, LAYERS = 40; double worst = 0; bool same = true;
+        std::vector<Step> steps; std::vector<id<MTLBuffer>> lg, map; id<MTLBuffer> slots = mk(K * 4), wts = mk(K * 4), miss = mk(LAYERS * K * 4), hit = mk(LAYERS * K * 4), dom = mk(LAYERS * K * 4), cnt = mk(4), cover = mk(LAYERS * 4);
+        for (int il = 0; il < LAYERS; ++il) {
+            lg.push_back(rnd(E, g, 0, 0.86f)); map.push_back(mk(E * 4));
+            for (int e = 0; e < E; ++e) ((int32_t *) map[(size_t) il].contents)[e] = (int) (g() % 40) < il ? e : -1;
+            struct { int32_t ne, topk, il, mh, etop; float dom_r, prior, wsc, top_p; int32_t min_k, eff_topk; } a = {E, K, il, 4, 0, 0, 0.4f, 1, 1, 4, K};
+            steps.push_back({"q4_gpu_route_softmax", raw(a), {lg.back(), map.back(), slots, wts, miss, hit, dom, cnt, cover}, MTLSizeMake(1, 1, 1), MTLSizeMake(32, 1, 1), false});
+        }
+        run(steps);
+        for (int il = 0; il < LAYERS; ++il) {
+            const int32_t * m = (const int32_t *) map[(size_t) il].contents; int ex[16]; float w[16];
+            auto here = [&](int e) { return m[e] >= 0; };
+            const float c = smol::route_cover((const float *) lg[(size_t) il].contents, E, K, 0.4f, here, ex, w);
+            worst = std::max(worst, (double) std::fabs(c - ((float *) cover.contents)[il]));
+            for (int k = 0; k < K; ++k) same = same && ((const int32_t *) (here(ex[k]) ? hit : miss).contents)[il * K + k] == ex[k];
+        }
+        const bool good = same && worst < 1e-3; ok = ok && good;
+        printf("%s  the router of the fast mode: %s experts, covered weight differs by %.2g at most\n", good ? "PASS" : "FAIL", same ? "the same" : "OTHER", worst);
     }
     many_waits();
     printf(ok ? "All checks passed\n" : "FAILED\n"); return ok ? 0 : 1;
