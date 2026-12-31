@@ -1,0 +1,21 @@
+name: mac
+on:
+  push: {branches: [main]}
+  workflow_dispatch:
+permissions: {contents: read}
+concurrency: {group: "mac-${{ github.ref }}", cancel-in-progress: true}
+jobs:
+  engine:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with: {path: ~/ai/llama.cpp, key: "llama-${{ hashFiles('scripts/versions.sh') }}-1"}
+      - run: scripts/build_engine.sh
+      - name: Shaders and new kernels on this machine's graphics device
+        run: |
+          clang++ -std=c++17 -O2 -fobjc-arc -framework Metal -framework Foundation engine/tests/metal_smoke.mm -o build/metal_smoke
+          build/metal_smoke build/engine/shaders
+      - uses: actions/upload-artifact@v4
+        with: {name: engine-macos-arm64, path: "build/dist/engine", if-no-files-found: error}

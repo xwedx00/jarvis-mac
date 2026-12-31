@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Jarvis</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="cold">
+<div id="drag"></div>
+<main>
+  <section id="mind" aria-label="Jarvis">
+    <canvas id="orb" aria-hidden="true"></canvas>
+    <div id="ring" role="group" aria-label="Agents"></div>
+    <button id="talk" aria-pressed="false" title="Hold to talk, click for hands-free"><span class="vh">Talk</span></button>
+    <div id="now"><b id="doing">Starting</b><span id="why"></span></div>
+    <div id="mem" aria-label="Memory of this Mac"></div>
+    <div id="caption" aria-live="polite"><p id="you"></p><p id="it"></p></div>
+  </section>
+  <section id="bench" aria-label="Work"><div id="panes"></div><nav id="shelf" aria-label="Closed windows"></nav></section>
+</main>
+<form id="line">
+  <span id="to">Jarvis</span>
+  <input id="say" autocomplete="off" spellcheck="false" placeholder="Say it, or type it" aria-label="Message">
+  <button type="button" id="stop" hidden>Stop</button>
+  <button type="button" id="open-log">History</button>
+  <button type="button" id="open-set">Settings</button>
+</form>
+<div id="asks" role="alertdialog" aria-label="Permission"></div>
+<aside id="log" hidden aria-label="History"><header><h2>History</h2><button type="button" class="x">Close</button></header><div id="talks"></div></aside>
+<aside id="set" hidden aria-label="Settings"><header><h2>Settings</h2><button type="button" class="x">Close</button></header><div id="opts"></div></aside>
+<div id="off" hidden><p>No connection to the core.</p><small>It is tried again every second. <code>jarvis doctor</code> says what is missing.</small></div>
+<script type="module" src="main.js"></script>
+</body>
+</html>

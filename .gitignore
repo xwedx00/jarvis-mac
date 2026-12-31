@@ -1,0 +1,8 @@
+build/
+build-tests/
+.tools/
+.DS_Store
+*.gguf
+*.q4pack
+*.log
+*.bin

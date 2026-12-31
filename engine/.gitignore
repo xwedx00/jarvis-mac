@@ -1,0 +1,11 @@
+build/
+.DS_Store
+*.gguf
+*.bin
+*.inkpack
+*.q4pack
+*.log
+__pycache__/
+.vscode/
+.idea/
+build-tests/
