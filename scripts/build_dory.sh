@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds llama-server with support for NVIDIA's looped Dory models. Result: build/dist/dory/llama-server
 set -euo pipefail
-cd "$(dirname "$0")/.."; . scripts/versions.sh
+cd "$(dirname "$0")/.."; . scripts/versions.sh; PATH=$PWD/.tools/cmake/bin:$PATH:/opt/homebrew/bin
 [ "$(uname -sm)" = "Darwin arm64" ] || { echo "STOP: this needs a Mac with Apple Silicon"; exit 1; }
 S=$PWD/build/src/llama-dory-$DORY_COMMIT; J=${JOBS:-$(sysctl -n hw.perflevel0.logicalcpu 2>/dev/null || echo 4)}
 if [ "$(git -C "$S" rev-parse HEAD 2>/dev/null || true)" != "$DORY_COMMIT" ]; then

@@ -4,12 +4,17 @@
 # Written for the bash 3.2 and the BSD tools of macOS.
 set -euo pipefail
 cd "$(dirname "$0")/.."; . scripts/versions.sh
-H=${JARVIS_HOME:-$HOME/.jarvis}; B=$H/bin; A=$HOME/Applications/Jarvis.app; LOG=$H/logs/setup.log
+H=$HOME/.jarvis; B=$H/bin; A=$HOME/Applications/Jarvis.app; LOG=$H/logs/setup.log
 YES=0; BIG=; SMALL=dory; VOICE=1; SOURCE=0; STEPS=
 while [ $# -gt 0 ]; do case $1 in
   --yes|-y) YES=1;; --big) BIG=$2; shift;; --small) SMALL=$2; shift;; --no-voice) VOICE=0;; --from-source) SOURCE=1;;
   -h|--help) sed -n '2,4p' "$0"; exit 0;; -*) echo "Unknown option $1" >&2; exit 2;; *) STEPS="$STEPS $1";; esac; shift; done
 mkdir -p "$B" "$H/models" "$H/logs"; chmod 700 "$H"
+# One setup at a time: two downloads into the same file would spoil it.
+if ! mkdir "$H/setup.lock" 2>/dev/null; then
+  if kill -0 "$(cat "$H/setup.lock/pid" 2>/dev/null || echo 999999)" 2>/dev/null; then echo "STOP: another setup is running" >&2; exit 1; fi
+fi
+echo $$ > "$H/setup.lock/pid"; trap 'rm -f "$H/setup.lock/pid"; rmdir "$H/setup.lock" 2>/dev/null || true' EXIT
 say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 die() { printf '\nSTOP: %s\n' "$*" >&2; exit 1; }
 # Runs a long step quietly; its whole output is in the log, the end of it is shown when it fails.
@@ -25,15 +30,21 @@ check() {
   [ "$(uname -sm)" = "Darwin arm64" ] || die "this needs a Mac with Apple Silicon"
   [ "${os%%.*}" -ge 15 ] || die "macOS 15 or newer is needed, this is $os"
   xcode-select -p >/dev/null 2>&1 || die "Apple's command line tools are missing. Run  xcode-select --install  and start this again"
+  local need=12; [ ! -x "$B/dory/llama-server" ] || need=5
   free=$(df -g "$H" | awk 'NR==2{print $4}')
-  [ "$free" -ge 12 ] || die "12 GB of free disk space are needed without a large model, $free GB are free"
+  [ "$free" -ge "$need" ] || die "$need GB of free disk space are needed (a large model comes on top), $free GB are free"
+  if [ "$SOURCE" = 1 ] || [ ! -f scripts/release.txt ]; then
+    local v; v=$(swift --version 2>/dev/null | sed -nE 's/.*Swift version ([0-9]+)\.([0-9]+).*/\1 \2/p' | head -1); set -- ${v:-0 0}
+    [ "$1" -gt 6 ] || { [ "$1" -eq 6 ] && [ "$2" -ge 2 ]; } ||
+      die "Swift 6.2 is needed, this is $1.$2. In System Settings, General, Software Update: first macOS 15.6 or newer, then the Command Line Tools"
+  fi
   echo "  $(sysctl -n machdep.cpu.brand_string), $ram GB of memory, macOS $os, $free GB of disk space free"
   if ! command -v cmake >/dev/null; then
     if command -v brew >/dev/null; then quiet "Installing cmake" brew install cmake
     else quiet "Fetching cmake" scripts/get_cmake.sh; fi
   fi
 }
-PATH=$PWD/.tools/cmake/bin:$PATH
+PATH=$PWD/.tools/cmake/bin:$PATH:/opt/homebrew/bin
 
 # A finished build from GitHub saves about 15 minutes of compiling. It is only used when its checksum is right.
 ready() {

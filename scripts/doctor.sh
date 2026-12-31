@@ -3,7 +3,7 @@
 # --deep also reads the models completely, speaks and hears a sentence, and asks both models something (some minutes).
 set -uo pipefail
 cd "$(dirname "$0")/.."; . scripts/versions.sh
-H=${JARVIS_HOME:-$HOME/.jarvis}; B=$H/bin; A=$HOME/Applications/Jarvis.app/Contents/MacOS/Jarvis; DEEP=${1:-}; bad=0
+H=$HOME/.jarvis; B=$H/bin; A=$HOME/Applications/Jarvis.app/Contents/MacOS/Jarvis; DEEP=${1:-}; bad=0
 ok() { printf '  ok    %s\n' "$*"; }
 no() { printf '  FAIL  %s\n        repair: %s\n' "$1" "$2"; bad=1; }
 hint() { printf '  --    %s\n' "$*"; }

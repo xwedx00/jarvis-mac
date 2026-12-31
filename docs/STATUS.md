@@ -1,15 +1,17 @@
 # Status (for whoever continues, person or agent)
 
-Updated 31 December 2026.
+Updated 31 December 2026, 11:00. **Nothing has run on a Mac yet.** Open work: `docs/BACKLOG.md`.
 
 | Part | Where | State |
 |---|---|---|
-| Engine: smol-metal with the K/V cache on disk, stored conversations, Qwen's own block index | `engine/`, `engine/docs/kv-on-disk.md` | written; tests in `engine/tests/run.sh` pass on Linux; compiles for arm64 macOS; never run on a Mac |
-| Engine gives memory back while running (`resize`) | `engine/src/core/expert_cache.h` | to do |
-| Core in Blood: agents, tools, board, memory, guard, HTTP | `core/` | being written |
-| Screen | `screen/` (`index.html?demo`) | first version; to be rebuilt around the conversation |
-| Mac app: window, microphone, voice | `app/` | being written |
-| Builds on GitHub's Macs | `.github/workflows/mac.yml`, `scripts/build_engine.sh`, `engine/tests/metal_smoke.mm` | waiting for a first run |
-| Setup for any agent | `AGENTS.md`, `scripts/setup.sh` | to do |
+| Engine for Qwen 4: K/V cache on the SSD, gives memory back while running | `engine/` | tests in `engine/tests/run.sh` pass on Linux; compiles for arm64 macOS against stand-in headers; bug and speed round under way |
+| Engine for Dory 2.0 | `scripts/build_dory.sh` | NVIDIA's branch of llama.cpp, pinned; not built yet |
+| Core in Blood | `core/` | first version answers, uses tools and asks for permission with a stand-in engine (3 MB); being moved onto ocb's engine |
+| Guard, two models, settings | `core/src/{guard,keeper,models,settings,system}.blood` | being written |
+| Memory of the assistant | `core/src/{recall,facts,days}.blood` | being written |
+| Screen | `screen/` | first version rejected; three rivals in `screen/rival-*` are being judged |
+| Mac app and voice | `app/` | written; logic tested on Linux; the Mac part only checked against stand-ins |
+| Installer | `install.sh`, `scripts/setup.sh` | tested from start to end with stand-ins (`scripts/test_setup.sh`) |
+| GitHub's Macs | `.github/workflows/` | written, never ran |
 
-Blood compiler for development on Linux: release v0.0.28 of github.com/anomalyco/blood, unpacked into `.tools/blood`.
+Blood compiler for development on Linux: `scripts/get_blood.sh`.

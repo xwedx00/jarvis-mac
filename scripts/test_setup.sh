@@ -23,6 +23,9 @@ f shasum <<<'#!/bin/sh
 shift 2; exec sha256sum "$@"'
 f stat <<<'#!/bin/sh
 exit 0'
+f swift <<<'#!/bin/sh
+echo "Apple Swift version ${FAKE_SWIFT:-6.2.1} (swiftlang)"'
+missing=$(grep -oE '(scripts|app)/[a-z_]+\.sh' scripts/setup.sh | sort -u | while read -r x; do [ -f "$x" ] || echo "$x"; done)
 step() { printf '#!/usr/bin/env bash\nset -e\ncd "$(dirname "$0")/.."\n[ "${FAKE_FAIL:-}" != "%s" ] || { echo "compiler says no"; exit 1; }\n%s\n' "$1" "$2" > "$W/repo/$3"; chmod +x "$W/repo/$3"; }
 step engine 'mkdir -p build/dist/engine/bin; echo x > build/dist/engine/bin/smol-server' scripts/build_engine.sh
 step dory 'mkdir -p build/dist/dory; echo x > build/dist/dory/llama-server' scripts/build_dory.sh
@@ -37,6 +40,10 @@ o=$(FAKE_FREE=5 run install.sh --yes) && bad "a full disk must stop it" "$o"; ha
 o=$(FAKE_OS=14.7 run install.sh --yes) && bad "an old macOS must stop it" "$o"; has "an old macOS stops it with the reason" "$o" "macOS 15 or newer"
 o=$(FAKE_FAIL=dory run install.sh --yes) && bad "a failed build must stop it" "$o"; has "a failed build shows its last lines" "$o" "compiler says no"
 o=$(run install.sh --yes --big qwen4) || bad "the whole way" "$o"; has "the whole way" "$o" "Ready."
+o=$(FAKE_SWIFT=6.1 run install.sh --yes) && bad "old command line tools must stop it" "$o"; has "old command line tools stop it at once" "$o" "Swift 6.2 is needed, this is 6.1"
+mkdir -p "$W/home/.jarvis/setup.lock"; echo $$ > "$W/home/.jarvis/setup.lock/pid"
+o=$(run install.sh --yes) && bad "two at once" "$o"; has "a second setup at the same time is refused" "$o" "another setup is running"
+echo 999999 > "$W/home/.jarvis/setup.lock/pid"
 c=$(cat "$W/home/calls"); has "voice models" "$c" "app --get-models"; has "small model" "$c" "2p0GB.gguf --as small"; has "large model" "$c" "IQ1_M.gguf --as big"; has "it is prepared" "$c" "models prepare"
 o=$(run install.sh --yes --small none --no-voice --big none) || bad "a second time" "$o"; has "a second time" "$o" "Ready."
 o=$(printf '3\n/tmp/my model.gguf\n' | run install.sh) || bad "own file" "$o"; has "own file with a blank in its name" "$(tail -3 "$W/home/calls")" "models add /tmp/my model.gguf --as big"
@@ -44,4 +51,5 @@ o=$(printf '5\n' | run install.sh) || bad "no large model" "$o"; has "no large m
 [ -x "$W/home/.jarvis/bin/jarvis" ] && [ -d "$W/home/.jarvis/bin/old/engine" ] && ok "programs in place, the former ones kept" || bad "programs" "$(ls -R "$W/home/.jarvis/bin")"
 echo kept > "$W/home/.jarvis/facts"; o=$(printf 'n\nn\n' | run uninstall.sh) || bad "uninstall" "$o"
 [ -f "$W/home/.jarvis/facts" ] && [ ! -e "$W/home/.jarvis/bin" ] && [ ! -e "$W/home/Applications/Jarvis.app" ] && ok "uninstall keeps what is personal" || bad "uninstall" "$o"
+[ -z "$missing" ] && ok "every script that setup.sh calls exists" || echo "MISSING $missing"
 echo "all passed; files of this test: $W"

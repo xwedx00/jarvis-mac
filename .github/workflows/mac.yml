@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
-        with: {path: ~/ai/llama.cpp, key: "llama-${{ hashFiles('scripts/versions.sh', 'scripts/build_engine.sh') }}"}
+        with: {path: build/src, key: "llama-${{ hashFiles('scripts/versions.sh', 'scripts/build_engine.sh') }}"}
       - run: scripts/build_engine.sh
       - name: Shaders and new kernels on this machine's graphics device
         run: |

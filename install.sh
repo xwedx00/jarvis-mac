@@ -4,7 +4,7 @@
 # or, from a clone:  ./install.sh
 # Options: --yes (ask nothing)  --big qwen4|none|<hugging face repo:file>|<file>  --small dory|none  --no-voice  --from-source
 set -euo pipefail
-REPO=${JARVIS_REPO:-https://github.com/xwedx00/jarvis-mac}; H=${JARVIS_HOME:-$HOME/.jarvis}
+REPO=${JARVIS_REPO:-https://github.com/xwedx00/jarvis-mac}; H=$HOME/.jarvis
 [ "$(uname -sm)" = "Darwin arm64" ] || { echo "STOP: Jarvis needs a Mac with Apple Silicon." >&2; exit 1; }
 here=$(cd "$(dirname "${BASH_SOURCE[0]:-/nowhere}")" 2>/dev/null && pwd || true)
 if [ -n "$here" ] && [ -f "$here/scripts/setup.sh" ]; then exec "$here/scripts/setup.sh" "$@"; fi
