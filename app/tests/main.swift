@@ -217,6 +217,35 @@ do {
     check(SpokenText.synthesizerRate(9) == SpokenText.synthesizerRate(2), "speed has an end")
 }
 
+// MARK: What goes to the core
+
+do {
+    typealias Post = Outbox.Post
+    var box = Outbox()
+    func paths() -> [String] { box.waiting.map(\.path) }
+    check(box.add(Post("/heard", ["text": "a", "final": false])) == nil, "in order")
+    _ = box.add(Post("/heard", ["text": "a b", "final": false]))
+    same(box.waiting.count, 1, "only the newest words")
+    _ = box.add(Post("/heard", ["text": "a b.", "final": true]))
+    _ = box.add(Post("/say", ["text": "a b."]))
+    _ = box.add(Post("/mic", ["open": false]))
+    same(paths(), ["/heard", "/say", "/mic"], "said first, then the work goes on")
+    same(box.next()?.path, "/heard", "the first")
+    check(box.next() == nil, "one at a time")
+    same(box.add(Post("/mic", ["open": true]))?.path, "/mic", "opening overtakes")
+    same(paths(), ["/say"], "and makes the waiting close void")
+    box.finished()
+    _ = box.next()
+    box.again()
+    same(box.next()?.tries, 1, "tried again")
+    box.finished()
+    _ = box.add(Post("/mic", ["open": false]))
+    _ = box.next()
+    check(box.add(Post("/mic", ["open": true])) == nil, "a close on its way has to arrive first")
+    box.finished()
+    same(box.next()?.body["open"] as? Bool, true, "then it opens")
+}
+
 // MARK: Words
 
 do {

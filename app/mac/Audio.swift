@@ -107,23 +107,30 @@ final class Audio {
         var player: AVAudioPlayerNode?
         /// Asking an engine for its input node creates one, so remember who has a microphone.
         var listens = false
+        /// The microphone's format when the tap was made. With another one the engine would crash the app.
+        var heard: AVAudioFormat?
         var observer: NSObjectProtocol?
     }
 
     private var speaker: Machine?
     private var microphone: Machine?
+    /// A bare microphone that only has to be started. It hears nothing until then.
+    private var prepared: Machine?
     private var isHandsFree = false
     private var repairs: [Double] = []
 
     /// The microphone does not hear what is played here.
     var cancelsEcho: Bool { microphone != nil && microphone === speaker }
     var isMicrophoneOpen: Bool { microphone != nil }
+    /// Opened with the wish to play and listen at the same time.
+    var isOpenForBoth: Bool { microphone != nil && isHandsFree }
 
     // MARK: Microphone
 
     func openMicrophone(handsFree: Bool) throws {
         closeMicrophone()
         isHandsFree = handsFree
+        if handsFree { close(&prepared) }
         if handsFree, let both = try? makeBoth() {
             let hadSpeaker = speaker != nil
             close(&speaker)
@@ -133,7 +140,23 @@ final class Audio {
             return
         }
         // Without voice processing the caller compares the loudness instead.
-        microphone = try makeMicrophone()
+        if let ready = prepared {
+            prepared = nil
+            var machine: Machine? = ready
+            if ready.engine.inputNode.outputFormat(forBus: 0) == ready.heard, (try? ready.engine.start()) != nil {
+                microphone = ready
+                return
+            }
+            close(&machine)
+        }
+        let machine = try makeMicrophone()
+        try start(machine)
+        microphone = machine
+    }
+
+    /// Does everything that can be done before the microphone is wanted. Only with the user's permission for it.
+    func prepareMicrophone() {
+        if prepared == nil && microphone == nil { prepared = try? makeMicrophone() }
     }
 
     func closeMicrophone() {
@@ -150,7 +173,8 @@ final class Audio {
     private func makeMicrophone() throws -> Machine {
         let machine = Machine()
         try listen(machine)
-        try start(machine)
+        watch(machine)
+        machine.engine.prepare()
         return machine
     }
 
@@ -167,6 +191,7 @@ final class Audio {
         engine.connect(engine.mainMixerNode, to: engine.outputNode, format: format)
         try listen(machine)
         addPlayer(machine)
+        watch(machine)
         try start(machine)
         return machine
     }
@@ -176,6 +201,7 @@ final class Audio {
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw Failure.noMicrophone }
         machine.listens = true
+        machine.heard = format
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self, weak machine] buffer, _ in
             guard let sound = Sound(buffer) else { return }
             DispatchQueue.main.async { [weak self, weak machine] in
@@ -195,6 +221,7 @@ final class Audio {
         close(&speaker)
         let machine = Machine()
         addPlayer(machine)
+        watch(machine)
         guard (try? start(machine)) != nil else { return nil }
         speaker = machine
         return machine.player
@@ -228,6 +255,9 @@ final class Audio {
     private func start(_ machine: Machine) throws {
         machine.engine.prepare()
         try machine.engine.start()
+    }
+
+    private func watch(_ machine: Machine) {
         machine.observer = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: machine.engine, queue: .main
         ) { [weak self, weak machine] _ in
@@ -239,6 +269,10 @@ final class Audio {
     }
 
     private func changed(_ machine: Machine) {
+        if machine === prepared {
+            close(&prepared)
+            return prepareMicrophone()
+        }
         guard machine === speaker || machine === microphone, !machine.engine.isRunning else { return }
         let now = ProcessInfo.processInfo.systemUptime
         repairs.removeAll { now - $0 > 20 }

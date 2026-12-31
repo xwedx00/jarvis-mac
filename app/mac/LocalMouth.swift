@@ -45,6 +45,19 @@ final class LocalMouth: SpeechOut {
         idle.onIdle = { [weak self] in self?.unload() }
     }
 
+    static var isHere: Bool { PhononModels.isInstalled(at: folder) }
+
+    /// For the self-test: the whole sound at 24 kHz, and the seconds until its first piece was there.
+    func sound(_ text: String) async throws -> (samples: [Float], first: Double) {
+        let phonon = try await model.get(), start = ProcessInfo.processInfo.systemUptime
+        var samples: [Float] = [], first: Double?
+        for try await piece in phonon.stream(text) {
+            first = first ?? ProcessInfo.processInfo.systemUptime - start
+            samples += piece
+        }
+        return (samples, first ?? 0)
+    }
+
     private static func fetch(_ progress: @escaping @Sendable (Double) -> Void) async throws {
         if PhononModels.isInstalled(at: folder) { return progress(1) }
         let files = FileManager.default

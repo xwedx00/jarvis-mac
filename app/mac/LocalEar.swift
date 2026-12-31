@@ -7,6 +7,10 @@ import Foundation
 final class LocalEar: SpeechIn {
     let name = "parakeet"
     private(set) var isLoaded = false
+    /// Loaded now and as long as this holds, and warm: the first sentence is as fast as the others.
+    var isKept = false {
+        didSet { if isKept && !isLoaded { loadAndWarm() } }
+    }
     private let model: Keeper<AsrManager>
     private let idle = Idle()
     private var working = 0
@@ -19,7 +23,20 @@ final class LocalEar: SpeechIn {
             let models = try await AsrModels.downloadAndLoad(version: .v2, progressHandler: { progress($0.fractionCompleted) })
             return AsrManager(config: .default, models: models)
         }
-        idle.onIdle = { [weak self] in self?.unload() }
+        idle.onIdle = { [weak self] in
+            if self?.isKept == false { self?.unload() }
+        }
+    }
+
+    static var isHere: Bool { AsrModels.modelsExist(at: AsrModels.defaultCacheDirectory(for: .v2), version: .v2) }
+
+    private func loadAndWarm() {
+        if working > 0 { return }
+        Step.load.begin()
+        // A second of silence takes the same way as a sentence.
+        read([Float](repeating: 0, count: 16000)) { text in
+            if text == nil { Step.load.cancel() } else { Step.load.end() }
+        }
     }
 
     func load(_ progress: @escaping @Sendable (Double) -> Void) async throws {
@@ -41,17 +58,12 @@ final class LocalEar: SpeechIn {
 
     /// The words of a sentence at 16 kHz. Nil when the model has failed.
     fileprivate func read(_ samples: [Float], _ done: @escaping (String?) -> Void) {
-        let model = self.model
         working += 1
         let answer = Callback(done)
         Task(priority: .userInitiated) { [weak self] in
             var text: String?
             do {
-                // It refuses less than 0.3 s, and a little silence behind the last word helps it.
-                let sound = samples + [Float](repeating: 0, count: max(4800, 16000 - samples.count))
-                let manager = try await model.get()
-                var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
-                text = try await manager.transcribe(sound, decoderState: &state).text
+                text = try await self?.words(samples)
             } catch {
                 NSLog("Speech recognition failed: %@", String(describing: error))
             }
@@ -64,6 +76,14 @@ final class LocalEar: SpeechIn {
                 if self?.isUnwanted == true { self?.unload() }
             }
         }
+    }
+
+    func words(_ samples: [Float]) async throws -> String {
+        // It refuses less than 0.3 s, and a little silence behind the last word helps it.
+        let sound = samples + [Float](repeating: 0, count: max(4800, 16000 - samples.count))
+        let manager = try await model.get()
+        var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
+        return try await manager.transcribe(sound, decoderState: &state).text
     }
 
     func unload() {
@@ -170,7 +190,6 @@ final class LocalTurns {
     }
 
     private static func fetchTurn(_ progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
-        let folder = Download.folder.appendingPathComponent("smart_turn.mlmodelc", isDirectory: true)
         let source = "https://huggingface.co/aufklarer/Smart-Turn-v3.2-CoreML/resolve/75f069717f500947195fa1945c46ddb472559cff/smart_turn.mlmodelc/"
         let small = [
             ("analytics/coremldata.bin", "1646746d0029e78d26be065e62602d4f89e51013ec238b653adf7d7d21057f89"),
@@ -186,7 +205,28 @@ final class LocalTurns {
         return folder
     }
 
+    private static let folder = Download.folder.appendingPathComponent("smart_turn.mlmodelc", isDirectory: true)
+    static var isHere: Bool { FileManager.default.fileExists(atPath: folder.appendingPathComponent("weights/weight.bin").path) }
+
     func load(_ progress: @escaping @Sendable (Double) -> Void) async throws { _ = try await models.get(progress) }
+
+    /// Loads them before they are needed.
+    func warm() {
+        idle.used()
+        let models = self.models
+        Task { _ = try? await Self.ask(models.get().turn, [Float](repeating: 0, count: 16000)) }
+    }
+
+    /// For the self-test: how sure it is of a voice in this sound and in silence, and that the sentence is finished.
+    func test(_ samples: [Float]) async throws -> (voice: Double, silence: Double, finished: Double) {
+        let models = try await self.models.get()
+        func loudest(_ sound: [Float]) async throws -> Double {
+            Double(try await models.voice.process(sound).map(\.probability).max() ?? 0)
+        }
+        let voice = try await loudest(samples)
+        let silence = try await loudest([Float](repeating: 0, count: 16000))
+        return (voice, silence, Double(try await Self.ask(models.turn, Array(samples.suffix(128_000)))))
+    }
 
     /// From now on `hear` leads to `onVoice`.
     func start() {

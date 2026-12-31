@@ -1960,7 +1960,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                         "\",\"choices\":[],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens.size()) +
                         ",\"completion_tokens\":" + std::to_string(completion_tokens) +
                         ",\"total_tokens\":" + std::to_string(prompt_tokens.size() + (size_t) completion_tokens) +
-                        "}}\n\n";
+                        ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(reused) + "}}}\n\n";
                     send_str(client_fd, uchunk);
                 }
                 if (client_alive) {
@@ -2003,7 +2003,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                 "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens.size()) +
                 ",\"completion_tokens\":" + std::to_string(completion_tokens) +
                 ",\"total_tokens\":" + std::to_string(prompt_tokens.size() + (size_t) completion_tokens) +
-                "}}";
+                ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(reused) + "}}}";
             send_json_response(client_fd, 200, "OK", body);
         }
 

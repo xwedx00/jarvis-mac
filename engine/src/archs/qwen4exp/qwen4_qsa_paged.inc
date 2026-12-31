@@ -366,7 +366,7 @@
 
     bool save_session(const std::string & base, std::string & err) override {
         if (!kvp) { err = "start with --kv-dir to store conversations"; return false; }
-        if (kvp->failed()) { err = kvp->error_text(); return false; }
+        if (broken || kvp->failed()) { err = broken ? "the last step was lost" : kvp->error_text(); return false; }
         std::vector<uint8_t> body;
         qsa_pack(body);
         const SessionHeader h{SESSION_MAGIC, qsa_tag(), kvp->config().fingerprint, body.size()};

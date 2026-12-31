@@ -1,5 +1,7 @@
 import AppKit
 
+Tool.runIfAsked()
+
 MainActor.assumeIsolated {
     let application = NSApplication.shared
     // The application holds it weakly; `run` never returns, so it lives here.

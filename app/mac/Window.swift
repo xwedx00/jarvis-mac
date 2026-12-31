@@ -10,6 +10,8 @@ final class PageWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     /// The page is there and can take events.
     var onLoaded: (() -> Void)?
     var onRetry: (() -> Void)?
+    /// The window is open now, or closed.
+    var onOpen: ((Bool) -> Void)?
 
     private var window: NSWindow?
     private var web: WKWebView?
@@ -70,6 +72,7 @@ final class PageWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
         self.window = window
         showNotice()
         load()
+        onOpen?(true)
     }
 
     /// The core answers at this address: show its page.
@@ -99,6 +102,8 @@ final class PageWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
         if web == nil {
             let configuration = WKWebViewConfiguration()
             configuration.userContentController.add(self, name: "jarvis")
+            configuration.userContentController.addUserScript(
+                WKUserScript(source: DoubleSpace.script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
             let web = WKWebView(frame: content.bounds, configuration: configuration)
             web.autoresizingMask = [.width, .height]
             web.navigationDelegate = self
@@ -126,14 +131,15 @@ final class PageWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
         web.evaluateJavaScript("window.jarvisNative && window.jarvisNative(\(json)); null", completionHandler: nil)
     }
 
-    func chooseFolder(_ done: @escaping (String) -> Void) {
+    /// A folder for the workspace, or one file, for example a model.
+    func choose(folder: Bool, _ done: @escaping (String) -> Void) {
         guard let window else { return }
         let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
+        panel.canChooseDirectories = folder
+        panel.canChooseFiles = !folder
+        panel.canCreateDirectories = folder
         panel.prompt = "Choose"
-        panel.message = "In this folder Jarvis may read without asking."
+        if folder { panel.message = "In this folder Jarvis may read without asking." }
         panel.beginSheetModal(for: window) { response in
             if response == .OK, let url = panel.url { done(url.path) }
         }
@@ -150,6 +156,7 @@ final class PageWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
         web = nil
         isLoaded = false
         window = nil
+        onOpen?(false)
     }
 
     // MARK: Page
@@ -176,7 +183,7 @@ final class PageWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     }
 
     /// Only the web: a page must not start other programs.
-    private func openOutside(_ url: URL) {
+    func openOutside(_ url: URL) {
         if url.scheme == "https" || url.scheme == "http" { NSWorkspace.shared.open(url) }
     }
 

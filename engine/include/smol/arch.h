@@ -2,6 +2,7 @@
 #pragma once
 
 #include "smol/engine.h"
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -18,6 +19,9 @@ public:
     virtual void save_state(StateSnapshot & out) const = 0;
     virtual void restore_state(const StateSnapshot & in) = 0;
     virtual size_t set_cache_mib(size_t /*mib*/, std::string & err) { err = "not supported by this backend"; return 0; }
+    virtual bool idle_step() { return false; }
+    virtual void set_rest_hook(std::function<void()> /*fn*/) {}
+    virtual bool exact_routing() const { return false; }
     virtual bool save_session(const std::string & /*base*/, std::string & err) { err = "not supported by this backend"; return false; }
     virtual bool load_session(const std::string & /*base*/, std::string & err) { err = "not supported by this backend"; return false; }
     virtual const std::vector<int32_t> & history() const { static const std::vector<int32_t> none; return none; }

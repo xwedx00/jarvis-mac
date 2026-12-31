@@ -13,22 +13,28 @@ final class LocalSpeech {
     private let ear = LocalEar()
     private let mouth = LocalMouth()
     private let turns = LocalTurns()
-    private let earPart: LocalPart
-    private let mouthPart: LocalPart
+    /// The parts by name, for the command line.
+    let earPart: LocalPart
+    let mouthPart: LocalPart
     /// The core says that there is memory to load something big.
     private var hasRoom = true
+    /// Somebody may speak at any moment.
+    private var isEarWanted = false
 
     init() {
         let ear = self.ear, mouth = self.mouth, turns = self.turns
-        earPart = LocalPart(id: "parakeet-v2+silero-6+smart-turn-3.2") { progress in
+        earPart = LocalPart(id: "parakeet-v2+silero-6+smart-turn-3.2", isHere: LocalEar.isHere && LocalTurns.isHere) { progress in
             // The two small ones first: they are 4 % of it.
             try await turns.load { progress($0 * 0.04) }
             try await ear.load { progress(0.04 + $0 * 0.96) }
         }
-        mouthPart = LocalPart(id: "phonon-31m-en-0.10.2") { try await mouth.load($0) }
+        mouthPart = LocalPart(id: "phonon-31m-en-0.10.2", isHere: LocalMouth.isHere) { try await mouth.load($0) }
         mouth.onBroken = { [weak self] in self?.onChange?() }
         for part in [earPart, mouthPart] {
-            part.onChange = { [weak self] in self?.onChange?() }
+            part.onChange = { [weak self] in
+                self?.keepEar()
+                self?.onChange?()
+            }
             part.onProblem = { [weak self] in self?.onProblem?($0) }
         }
     }
@@ -58,9 +64,23 @@ final class LocalSpeech {
     /// The level of the core's `memory` event.
     func memory(_ level: String) {
         hasRoom = level != "tight" && level != "parked"
+        keepEar()
         if hasRoom { return }
         ear.unload()
         mouth.unload()
+    }
+
+    /// While the window is open recognition stays loaded, so that nobody waits for it.
+    func wantEar(_ isWanted: Bool) {
+        isEarWanted = isWanted
+        keepEar()
+    }
+
+    private func keepEar() {
+        let isKept = isEarWanted && hasRoom && earPart.state == .ready
+        if isKept == ear.isKept { return }
+        ear.isKept = isKept
+        if isKept { turns.warm() }
     }
 }
 
@@ -86,10 +106,11 @@ final class LocalPart {
     private let load: Load
 
     /// `id` names exactly these models, so that another choice is downloaded again.
-    init(id: String, load: @escaping Load) {
+    /// `isHere`: its files are where they should be.
+    init(id: String, isHere: Bool, load: @escaping Load) {
         key = "models." + id
         self.load = load
-        state = UserDefaults.standard.bool(forKey: key) ? .ready : .missing
+        state = isHere && UserDefaults.standard.bool(forKey: key) ? .ready : .missing
         done = state == .ready ? 1 : 0
     }
 
@@ -198,14 +219,32 @@ enum Download {
         let files = FileManager.default
         if files.fileExists(atPath: target.path), try hash(target) == sha256 { return progress(1) }
         guard let url = URL(string: address) else { throw Failure(errorDescription: "A wrong address: \(address)") }
-        let (temporary, response) = try await URLSession.shared.download(from: url, delegate: Watcher(progress))
+        try files.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let (temporary, response) = try await fetch(url, rest: target.appendingPathExtension("rest"), watcher: Watcher(progress))
         defer { try? files.removeItem(at: temporary) }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard status == 200 else { throw Failure(errorDescription: "\(url.lastPathComponent) was refused (\(status)).") }
+        guard status == 200 || status == 206 else { throw Failure(errorDescription: "\(url.lastPathComponent) was refused (\(status)).") }
         guard try hash(temporary) == sha256 else { throw Failure(errorDescription: "\(url.lastPathComponent) is not the file it should be.") }
-        try files.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? files.removeItem(at: target)
         try files.moveItem(at: temporary, to: target)
+    }
+
+    /// Goes on where it was interrupted; what is needed for that lies in the file `rest`, also for the next start.
+    private static func fetch(_ url: URL, rest: URL, watcher: Watcher) async throws -> (URL, URLResponse) {
+        var tries = 0
+        while true {
+            tries += 1
+            do {
+                let old = try? Data(contentsOf: rest)
+                try? FileManager.default.removeItem(at: rest)
+                if let old { return try await URLSession.shared.download(resumeFrom: old, delegate: watcher) }
+                return try await URLSession.shared.download(from: url, delegate: watcher)
+            } catch {
+                if let left = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data { try? left.write(to: rest) }
+                if tries == 5 || error is CancellationError { throw error }
+                try await Task.sleep(nanoseconds: 3_000_000_000)
+            }
+        }
     }
 
     private static func hash(_ file: URL) throws -> String {

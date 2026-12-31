@@ -64,6 +64,7 @@ final class Speaker {
     // MARK: Orders
 
     func say(_ text: String, end: Bool) {
+        if queue.isEmpty { Step.voice.begin() }
         queue.add(text, end: end)
         work()
     }
@@ -88,7 +89,11 @@ final class Speaker {
         if isHeld { return }
         isHeld = true
         heldSince = now
+        Step.voice.cancel()
+        guard isSpeaking else { return }
+        Step.hush.begin()
         audio.currentPlayer?.pause()
+        Step.hush.end()
     }
 
     func release() {
@@ -198,6 +203,7 @@ final class Speaker {
         if !isHeld && (isLast || stock >= 0.25) {
             stock = 0
             player.play()
+            Step.voice.end()
         }
     }
 

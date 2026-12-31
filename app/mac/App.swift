@@ -7,12 +7,14 @@ final class App: NSObject, NSApplicationDelegate {
     private let client = CoreClient()
     private let events = EventReader()
     private let page = PageWindow()
-    private let key = HotKey()
+    private let key = HotKey(id: 1)
+    private let muteKey = HotKey(id: 2)
     private lazy var talk = Talk(client: client)
 
     private var statusItem: NSStatusItem?
     private let statusLine = NSMenuItem(title: "Starting", action: nil, keyEquivalent: "")
     private let handsFreeItem = NSMenuItem(title: "Hands-free", action: #selector(App.toggleHandsFree), keyEquivalent: "")
+    private let muteItem = NSMenuItem(title: "Mute Microphone", action: #selector(App.toggleMute), keyEquivalent: "")
     private var engine = ""
     private var seenStarts = 0
     private var lastState: NSDictionary = [:]
@@ -40,7 +42,10 @@ final class App: NSObject, NSApplicationDelegate {
         }
         key.onPress = { [weak self] in self?.talk.press() }
         key.onRelease = { [weak self] in self?.talk.letGo(tapToggles: true) }
-        key.register()
+        key.registerTalk()
+        muteKey.onPress = { [weak self] in self?.toggleMute() }
+        muteKey.registerMute()
+        page.onOpen = { [weak self] in self?.talk.windowIsOpen($0) }
 
         page.show()
         keeper.check()
@@ -59,7 +64,7 @@ final class App: NSObject, NSApplicationDelegate {
     /// Also when the user logs out: the engine stores its conversations first.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if keeper.state == .stopping { return .terminateLater }
-        talk.setHandsFree(false)
+        talk.setMuted(true)
         events.stop()
         talk.coreIsGone()
         keeper.stop {
@@ -111,6 +116,16 @@ final class App: NSObject, NSApplicationDelegate {
             if on ?? true { talk.press() } else { talk.letGo(tapToggles: false) }
         case "stopTalking":
             talk.letGo(tapToggles: false)
+        case "wake":
+            talk.wake()
+        case "microphone":
+            if let on { talk.setTurn(on) } else { talk.toggleTurn() }
+        case "mute":
+            talk.setMuted(on ?? !talk.isMuted)
+        case "cancel":
+            talk.cancel()
+        case "standby":
+            talk.setStandby(on ?? false)
         case "handsFree":
             talk.setHandsFree(on ?? !talk.isHandsFree)
         case "voices":
@@ -122,7 +137,12 @@ final class App: NSObject, NSApplicationDelegate {
         case "openVoiceSettings":
             openSettings(message["pane"] as? String ?? "voices")
         case "chooseWorkspace":
-            page.chooseFolder { [weak self] path in self?.page.send(["type": "workspace", "workspace": path]) }
+            page.choose(folder: true) { [weak self] path in self?.page.send(["type": "workspace", "workspace": path]) }
+        case "chooseFile":
+            let purpose = message["for"] as? String ?? ""
+            page.choose(folder: false) { [weak self] path in self?.page.send(["type": "file", "file": path, "for": purpose]) }
+        case "openLink":
+            if let url = (message["url"] as? String).flatMap({ URL(string: $0) }) { page.openOutside(url) }
         case "state":
             sendState(always: true)
         default:
@@ -133,6 +153,7 @@ final class App: NSObject, NSApplicationDelegate {
     private func sendState(always: Bool) {
         var state = talk.state
         state["key"] = key.name
+        state["muteKey"] = muteKey.name
         let new = state as NSDictionary
         if !always && new == lastState { return }
         lastState = new
@@ -187,6 +208,7 @@ final class App: NSObject, NSApplicationDelegate {
             item("Select All", #selector(NSText.selectAll(_:)), "a"),
         ])
         add("View", [
+            item("Mute Microphone", #selector(toggleMute), "m", [.command, .shift], own: true),
             item("Reload", #selector(reloadPage), "r", own: true),
             item("Full Screen", #selector(toggleFullScreen), "f", [.command, .control], own: true),
         ])
@@ -204,13 +226,14 @@ final class App: NSObject, NSApplicationDelegate {
         menu.autoenablesItems = false
         statusLine.isEnabled = false
         handsFreeItem.target = self
+        muteItem.target = self
         let show = NSMenuItem(title: "Show Jarvis", action: #selector(showWindow), keyEquivalent: "")
         show.target = self
         let hush = NSMenuItem(title: "Be Quiet", action: #selector(stopSpeaking), keyEquivalent: "")
         hush.target = self
         let quit = NSMenuItem(title: "Quit Jarvis", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         quit.target = NSApp
-        let entries: [NSMenuItem] = [statusLine, .separator(), show, handsFreeItem, hush, .separator(), quit]
+        let entries: [NSMenuItem] = [statusLine, .separator(), show, handsFreeItem, muteItem, hush, .separator(), quit]
         for entry in entries { menu.addItem(entry) }
         item.menu = menu
         statusItem = item
@@ -220,6 +243,7 @@ final class App: NSObject, NSApplicationDelegate {
         let (line, symbol) = stateLine()
         statusLine.title = line
         handsFreeItem.state = talk.isHandsFree ? .on : .off
+        muteItem.state = talk.isMuted ? .on : .off
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: line)
         image?.isTemplate = true
         statusItem?.button?.image = image
@@ -238,11 +262,13 @@ final class App: NSObject, NSApplicationDelegate {
         if talk.isSpeaking { return ("Speaking", "speaker.wave.2.fill") }
         if engine == "reading" || engine == "writing" { return ("Thinking", "ellipsis.circle") }
         if engine == "parked" { return ("The model is parked to free memory", "pause.circle") }
+        if talk.isMuted { return ("The microphone is muted", "mic.slash.fill") }
         if talk.isHandsFree { return ("Waiting for your voice", "mic") }
         return (key.name.isEmpty ? "Ready" : "Ready, hold \(key.name) to talk", "circle.circle")
     }
 
     @objc private func toggleHandsFree() { talk.setHandsFree(!talk.isHandsFree) }
+    @objc private func toggleMute() { talk.setMuted(!talk.isMuted) }
     @objc private func stopSpeaking() { talk.stopSpeaking() }
     @objc private func showWindow() { page.show() }
     @objc private func reloadPage() { page.reload() }

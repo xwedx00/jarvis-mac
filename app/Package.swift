@@ -19,7 +19,7 @@ let package = Package(
                 .product(name: "ptts", package: "xn-ptts"),
             ],
             path: ".",
-            exclude: ["tests", "BRIDGE.md", "build.sh", "icon.swift", "Info.plist", "Jarvis.entitlements"],
+            exclude: ["tests", "BRIDGE.md", "LATENCY.md", "build.sh", "icon.swift", "Info.plist", "Jarvis.entitlements"],
             sources: ["logic", "mac"],
             swiftSettings: [.swiftLanguageMode(.v5)],
             linkerSettings: [

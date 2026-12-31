@@ -12,3 +12,4 @@ else
     LD_LIBRARY_PATH=$local/lib "$local/bin/swiftc" -swift-version 5 "$here"/../logic/*.swift "$here/main.swift" -o "$out/tests"
     LD_LIBRARY_PATH=$local/lib/swift/linux "$out/tests"
 fi
+if command -v node >/dev/null; then node "$here/double-space.js"; fi

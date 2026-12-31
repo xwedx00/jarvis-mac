@@ -58,12 +58,15 @@ bool Engine::init(const Options & opt, std::string & err) {
 }
 
 void Engine::reset() { if (p->backend) p->backend->reset(); }
-void Engine::save_state(StateSnapshot & out) const { if (p->backend) p->backend->save_state(out); }
-void Engine::restore_state(const StateSnapshot & in) { if (p->backend) p->backend->restore_state(in); }
+void Engine::save_state(StateSnapshot & out) const { @autoreleasepool { if (p->backend) p->backend->save_state(out); } }
+void Engine::restore_state(const StateSnapshot & in) { @autoreleasepool { if (p->backend) p->backend->restore_state(in); } }
 size_t Engine::set_cache_mib(size_t mib, std::string & err) {
     if (!p->backend) { err = "engine not initialized"; return 0; }
-    return p->backend->set_cache_mib(mib, err);
+    @autoreleasepool { return p->backend->set_cache_mib(mib, err); }
 }
+bool Engine::idle_step() { @autoreleasepool { return p->backend && p->backend->idle_step(); } }
+bool Engine::exact_routing() const { return p->backend && p->backend->exact_routing(); }
+void Engine::set_rest_hook(std::function<void()> fn) { if (p->backend) p->backend->set_rest_hook(std::move(fn)); }
 bool Engine::save_session(const std::string & base, std::string & err) {
     if (!p->backend) { err = "engine not initialized"; return false; }
     return p->backend->save_session(base, err);
@@ -80,16 +83,16 @@ const float * Engine::eval(const int32_t * tokens, int n, bool want_logits) {
     return p->backend ? p->backend->eval(tokens, n, want_logits) : nullptr;
 }
 const float * Engine::eval_verify(const int32_t * tokens, int T) {
-    return p->backend ? p->backend->eval_verify(tokens, T) : nullptr;
+    @autoreleasepool { return p->backend ? p->backend->eval_verify(tokens, T) : nullptr; } // see bind_banks()
 }
-void Engine::rollback(int n_keep) { if (p->backend) p->backend->rollback(n_keep); }
+void Engine::rollback(int n_keep) { @autoreleasepool { if (p->backend) p->backend->rollback(n_keep); } }
 bool Engine::init_draft(const std::string & path, std::string & err) {
     if (!p->backend) { err = "engine not initialized"; return false; }
     return p->backend->init_draft(path, err);
 }
 bool Engine::has_draft() const { return p->backend ? p->backend->has_draft() : false; }
 std::vector<int32_t> Engine::draft_tokens(int32_t anchor_tok, int max_draft, float p_min) {
-    return p->backend ? p->backend->draft_tokens(anchor_tok, max_draft, p_min) : std::vector<int32_t>{};
+    @autoreleasepool { return p->backend ? p->backend->draft_tokens(anchor_tok, max_draft, p_min) : std::vector<int32_t>{}; }
 }
 std::string Engine::arch_name() const { return p->backend ? p->backend->arch_name() : ""; }
 int Engine::n_vocab() const { return p->backend ? p->backend->n_vocab() : 0; }

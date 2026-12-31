@@ -173,9 +173,11 @@ public:
 private:
     int banks() const { int n = 0; for (const auto & g : groups) n += (g.gu_bank != nil) + (g.up_bank != nil) + (g.dn_bank != nil); return n; }
     static bool bind_banks(MetalRuntime & rt, ExpertGroup & gr) {
+        @autoreleasepool { // or a later resize would wait for a reference that hangs in an outer pool
         gr.gu_bank = rt.front(gr.gu_base, (size_t) gr.n_slots * gr.gu_bytes);
         if (gr.split_gu) gr.up_bank = rt.front(gr.up_base, (size_t) gr.n_slots * gr.up_bytes);
         gr.dn_bank = rt.front(gr.dn_base, (size_t) gr.n_slots * gr.dn_bytes);
+        }
         return gr.gu_bank && gr.dn_bank && (!gr.split_gu || gr.up_bank);
     }
 };

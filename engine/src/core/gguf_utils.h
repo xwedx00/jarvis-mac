@@ -1,9 +1,11 @@
 // Clean GGUF metadata utilities & lazy SSD row reader (token_embd + Qwen4 20.5B Engram/PLE table).
 #pragma once
 
+#include "core/io_pool.h"
 #include "ggml.h"
 #include "gguf.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
@@ -38,8 +40,7 @@ struct GGUFFile {
     ~GGUFFile() {
         if (meta) ggml_free(meta);
         if (ctx)  gguf_free(ctx);
-        if (fd_nocache >= 0) close(fd_nocache);
-        if (fd_cached >= 0)  close(fd_cached);
+        for (const int fd : {fd_nocache, fd_cached}) if (fd >= 0) { FileWatch::get().drop(fd); close(fd); }
     }
 
     bool open(const std::string & path, std::string & err) {
@@ -57,7 +58,10 @@ struct GGUFFile {
 #if defined(F_NOCACHE)
         fcntl(fd_nocache, F_NOCACHE, 1);
 #endif
+        FileWatch::get().add(fd_nocache, path, true);
+        FileWatch::get().add(fd_cached, path, false);
         const int64_t nt = gguf_get_n_tensors(ctx);
+        uint64_t end = 0;
         tensors.reserve((size_t) nt * 2);
         for (int64_t i = 0; i < nt; ++i) {
             const char * name = gguf_get_tensor_name(ctx, i);
@@ -71,6 +75,16 @@ struct GGUFFile {
             ti.nbytes    = ggml_nbytes(t);
             ti.row_bytes = ggml_row_size(t->type, t->ne[0]);
             tensors[ti.name] = ti;
+            end = std::max(end, ti.file_off + ti.nbytes);
+        }
+        if (get_u32("split.count", 1) > 1) {
+            err = path + " is one part of several. Join them first: llama-gguf-split --merge FIRST-PART.gguf WHOLE.gguf";
+            return false;
+        }
+        const off_t size = lseek(fd_cached, 0, SEEK_END);
+        if (size < 0 || (uint64_t) size < end) {
+            err = path + " is cut off: it has " + std::to_string((long long) size) + " bytes and needs " + std::to_string((unsigned long long) end) + ". Download it again.";
+            return false;
         }
         return true;
     }
@@ -92,6 +106,7 @@ struct GGUFFile {
             case GGUF_TYPE_UINT32: return gguf_get_val_u32(ctx, id);
             case GGUF_TYPE_INT32:  return (uint32_t) gguf_get_val_i32(ctx, id);
             case GGUF_TYPE_UINT64: return (uint32_t) gguf_get_val_u64(ctx, id);
+            case GGUF_TYPE_UINT16: return (uint32_t) gguf_get_val_u16(ctx, id);
             default:               return def;
         }
     }
@@ -152,7 +167,7 @@ struct GGUFFile {
             int64_t r = row_ids[i];
             if (r < 0 || r >= ti.ne[1]) r = 0;
             const off_t off = (off_t) (ti.file_off + (uint64_t) r * rb);
-            if (pread(fd_cached, raw.data(), rb, off) != (ssize_t) rb) return false;
+            if (!read_exact(fd_cached, (uint64_t) off, raw.data(), rb)) return false;
             float * out = dst_f32 + (size_t) i * (size_t) row_elems;
             if (ti.type == GGML_TYPE_F32) memcpy(out, raw.data(), rb);
             else if (to_f)                to_f(raw.data(), out, row_elems);

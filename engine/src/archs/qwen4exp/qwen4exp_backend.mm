@@ -2,7 +2,7 @@
 // Reference architecture: ggml-org/llama.cpp src/models/qwen4exp.cpp (PR #33626).
 //   - 40 layers (3:1 ratio = 30 Gated DeltaNet + 10 Qwen Sparse Attention / QSA)
 //   - 4-stream Hyper-Connections (hc_attn_*, hc_ffn_*, hc_head_*)
-//   - 256 routed experts (top-8 softmax, SSD-streamed via ExpertCache + MTLIO->MTLSharedEvent + AMX) + 1 gated shared expert
+//   - 256 routed experts (top-8 softmax, SSD-streamed via ExpertCache + AMX) + 1 gated shared expert
 //   - 20.5B Engram / PLE n-gram hash table at Layer 2 (0 MiB wired RAM, lazy SSD pread per token)
 //   - Q8_0 KV cache on the 10 QSA layers (2 KV heads * 256 head_dim = 512 width -> only ~170 MiB @ 16K ctx!)
 
@@ -18,10 +18,13 @@
 #include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
 #include <algorithm>
+#include <atomic>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <numeric>
 #include <random>
@@ -190,7 +193,6 @@ public:
     int   pf_cap         = getenv("SMOL_PF_CAP")       ? atoi(getenv("SMOL_PF_CAP"))             : 48;
     int   pf_top1_always = getenv("SMOL_PF_TOP1")      ? atoi(getenv("SMOL_PF_TOP1"))            : 1;
     float pf_cache_prior = getenv("SMOL_PF_CACHE_PRIOR") ? (float) atof(getenv("SMOL_PF_CACHE_PRIOR")) : 0.0f;
-    int   pf_io_mode     = getenv("SMOL_PF_IO")        ? atoi(getenv("SMOL_PF_IO"))              : 0;
 
     struct StagedExp { int il, ex; std::vector<uint8_t> gu, up, dn; };
     std::thread pf_thread;
@@ -207,6 +209,9 @@ public:
     id<MTLSharedEvent> ev_cpu_go = nil;
     id<MTLSharedEvent> ev_cpu_done = nil;
     uint64_t           ev_cpu_seq = 0;
+    id<MTLSharedEvent> ev_route_go = nil, ev_route_done = nil; // exact mode, one command buffer
+    uint64_t           ev_route_seq = 0;
+    id<MTLBuffer>      b_router_next = nil; // [n_layer, n_expert] what each layer would choose for the state of the layer before
     float              cpu_lm_frac  = getenv("SMOL_CPU_LM_FRAC")  ? (float) atof(getenv("SMOL_CPU_LM_FRAC"))  : 0.45f;
     int                cpu_moe_k    = getenv("SMOL_CPU_MOE")      ? atoi(getenv("SMOL_CPU_MOE"))              : 0;
     float              cpu_q40_frac = getenv("SMOL_CPU_Q40_FRAC") ? (float) atof(getenv("SMOL_CPU_Q40_FRAC")) : 0.0f;
@@ -254,6 +259,8 @@ public:
     int   opt_min_k     = getenv("SMOL_MIN_K")     ? atoi(getenv("SMOL_MIN_K"))         : 4;
     int   opt_eff_topk  = getenv("SMOL_EFF_TOPK")  ? atoi(getenv("SMOL_EFF_TOPK"))      : 8;
     int   opt_bi_topk   = getenv("SMOL_BI_TOPK")   ? atoi(getenv("SMOL_BI_TOPK"))       : 0;
+    bool  opt_exact_1cb  = env_bool("SMOL_EXACT_1CB",  true);
+    bool  opt_spin       = env_bool("SMOL_SPIN",       false); // exact mode: wait without sleeping (faster, one core busy)
     bool  opt_stage_prof = env_bool("SMOL_STAGE_PROF",  false);
     bool  opt_fast_dense = env_bool("SMOL_FAST_DENSE",  false);
     bool  opt_fast_iq1m  = env_bool("SMOL_FAST_IQ1M",   false);
@@ -272,6 +279,7 @@ public:
     bool               ple_has_job = false;
     std::vector<int32_t> ple_job_rows;
     uint64_t           ple_job_sig = 0;
+    std::atomic<bool>  ple_failed{false};
 
     // Small direct-mapped RAM cache for hot token_embd rows (4096 rows x 2048 FP16 = 16 MiB)
     static constexpr int EMB_CACHE_SZ = 4096;
@@ -297,9 +305,9 @@ public:
                     sig = ple_job_sig;
                     ple_has_job = false;
                 }
-                gguf.read_rows_f32_parallel(io, ple_embd, rids.data(), (int) rids.size(),
-                                            (float *) b_ple_emb.contents, ple_scale, &st.ple_bytes);
-                ev_ple.signaledValue = sig;
+                if (!gguf.read_rows_f32_parallel(io, ple_embd, rids.data(), (int) rids.size(),
+                                                 (float *) b_ple_emb.contents, ple_scale, &st.ple_bytes)) ple_failed = true;
+                ev_ple.signaledValue = sig; // in any case: the graphics chip waits for it
             }
         });
     }
@@ -347,20 +355,7 @@ public:
                     se.gu.resize(gr.gu_bytes);
                     if (gr.split_gu) se.up.resize(gr.up_bytes);
                     se.dn.resize(gr.dn_bytes);
-                    bool ok = ecache.read_expert_from_pack(il, ex, se.gu.data(),
-                                                           gr.split_gu ? se.up.data() : nullptr, se.dn.data());
-                    if (!ok) {
-                        ok = pread(gguf.fd_nocache, se.gu.data(), gr.gu_bytes,
-                                   (off_t) (d.gu_off + (uint64_t) ex * d.gu_bytes)) == (ssize_t) gr.gu_bytes;
-                        if (ok && gr.split_gu) {
-                            ok = pread(gguf.fd_nocache, se.up.data(), gr.up_bytes,
-                                       (off_t) (d.up_off + (uint64_t) ex * d.up_bytes)) == (ssize_t) gr.up_bytes;
-                        }
-                        if (ok) {
-                            ok = pread(gguf.fd_nocache, se.dn.data(), gr.dn_bytes,
-                                       (off_t) (d.dn_off + (uint64_t) ex * d.dn_bytes)) == (ssize_t) gr.dn_bytes;
-                        }
-                    }
+                    const bool ok = ecache.read_to(il, ex, se.gu.data(), se.up.data(), se.dn.data());
                     if (ok) {
                         std::lock_guard<std::mutex> lk(pf_mu);
                         pf_done.push_back(std::move(se));
@@ -383,29 +378,106 @@ public:
         }
     }
 
-    // The routing chosen at the start, for the full cache.
-    struct Routing { int mode; int pf_cap, pf_top1; float cache_prior, pf_cache_prior; } full_routing{};
+    // ---- when something goes wrong
+    // The states of the model are changed in place, so a step that failed halfway cannot be repeated from here.
+    // From then on every step answers with null until reset(), restore_state() or load_session() brings back a
+    // whole state. The caller reads the conversation again (smol_server.mm).
+    bool broken = false;
+    void breaks(const std::string & why) {
+        if (!broken) fprintf(stderr, "smol: this step is lost: %s\n", why.c_str());
+        broken = true;
+    }
+    static bool cb_over(id<MTLCommandBuffer> cb)   { return (NSInteger) cb.status >= 4; } // completed or failed
+    static bool cb_failed(id<MTLCommandBuffer> cb) { return (NSInteger) cb.status == 5; }
+    // Wait for a command buffer and look at how it ended. Under memory pressure and after sleep they can fail.
+    bool finish(id<MTLCommandBuffer> cb) {
+        [cb waitUntilCompleted];
+        st.n_cb++;
+        if (!cb_failed(cb)) return true;
+        breaks(std::string("the graphics chip gave up: ") + (cb.error ? cb.error.localizedDescription.UTF8String : "no reason given"));
+        return false;
+    }
+    // Wait until the graphics chip has come to a point inside cb. False when cb ended without getting there.
+    static bool reached(id<MTLSharedEvent> ev, uint64_t v, id<MTLCommandBuffer> cb, bool spin) {
+        for (uint32_t i = 1; ev.signaledValue < v; ++i) {
+            if (!spin) {
+                if (cb_over(cb)) return ev.signaledValue >= v;
+                if (@available(macOS 12.0, *)) { [ev waitUntilSignaledValue:v timeoutMS:20]; continue; }
+            }
+            if (i % 1024 == 0 && cb_over(cb)) return ev.signaledValue >= v;
+#if defined(__aarch64__)
+            __asm__ __volatile__("yield" ::: "memory");
+#else
+            std::this_thread::yield();
+#endif
+        }
+        return true;
+    }
 
+    // Leave a lost step without anything running behind: the word table's thread writes into a buffer of the next step.
+    const float * step_lost(uint64_t ple_sig) {
+        if (ev_ple && ple_sig > 0) while (ev_ple.signaledValue < ple_sig) usleep(500);
+        ecache.settle();
+        if (kvp) { kvp->poison("a step was lost"); qsa_end(); }
+        broken = true;
+        return nullptr;
+    }
+
+    // The experts of one token, best first, and their weights.
+    void pick_experts(const float * lg, int * ex, float * wt) const {
+        int ord[256];
+        std::iota(ord, ord + hp.n_expert, 0);
+        std::partial_sort(ord, ord + hp.n_expert_used, ord + hp.n_expert, [&](int a, int b) { return lg[a] > lg[b]; });
+        const float mx = lg[ord[0]];
+        float sum = 0.0f;
+        for (int k = 0; k < hp.n_expert_used; ++k) { ex[k] = ord[k]; wt[k] = expf(lg[ord[k]] - mx); sum += wt[k]; }
+        const float inv = hp.exp_w_scale / (sum + 1e-20f);
+        for (int k = 0; k < hp.n_expert_used; ++k) wt[k] *= inv;
+    }
+
+    // ---- fast or exact
+    // The fast mode answers from the experts that are in memory. With few of them that would be wrong answers, so
+    // then every expert the model asks for is read. What counts is what is really in memory, not the size: a cache
+    // that has just grown is still empty. The lower limit is 23% of all experts: 60% of 2,800 MiB with the IQ1_M file.
+    struct Routing { int mode; int pf_cap, pf_top1; float cache_prior, pf_cache_prior; } full_routing{};
+    size_t fast_floor = 0;
+    bool   exact_now = false;
+    void choose_routing() {
+        const bool exact = fast_floor > 0 && ecache.filled_bytes() < fast_floor;
+        if (exact) { gpu_route_mode = 0; pf_cap = 0; pf_top1_always = 1; cache_prior = 0.0f; pf_cache_prior = 0.0f; }
+        else {
+            gpu_route_mode = full_routing.mode; pf_cap = full_routing.pf_cap; pf_top1_always = full_routing.pf_top1;
+            cache_prior = full_routing.cache_prior; pf_cache_prior = full_routing.pf_cache_prior;
+        }
+        if (exact != exact_now && opt.verbose) fprintf(stderr, "smol: %s routing, %.0f MiB of experts in memory\n", exact ? "exact" : "fast", ecache.filled_bytes() / 1048576.0);
+        exact_now = exact;
+    }
+    bool exact_routing() const override { return gpu_route_mode == 0 || (fast_floor > 0 && ecache.filled_bytes() < fast_floor); }
+
+    std::function<void()> rest_hook;
+    void set_rest_hook(std::function<void()> fn) override { rest_hook = std::move(fn); }
+
+    // Nothing may run on the graphics chip: between two steps, or in rest_hook.
     size_t set_cache_mib(size_t mib, std::string & err) override {
-        drain_prefetched();
         {   // forget what the prefetcher still wants; what it is reading now is staged and harmless
             std::lock_guard<std::mutex> lk(pf_mu);
             pf_req.clear();
         }
         const size_t before = ecache.bytes();
-        if (!ecache.resize(rt, mib << 20, err)) return ecache.bytes() >> 20;
-        const double part = (double) ecache.bytes() / (double) std::max<size_t>(1, ecache.max_bytes());
-        if (ecache.bytes() > before) ecache.warm_from_pack(warm_pct, opt.verbose);
-        // The fast mode answers from the experts that are in memory. With few of them that would be wrong answers,
-        // so a small cache routes exactly: every expert the model asks for is read.
-        if (part >= 0.6) {
-            gpu_route_mode = full_routing.mode; pf_cap = full_routing.pf_cap; pf_top1_always = full_routing.pf_top1;
-            cache_prior = full_routing.cache_prior; pf_cache_prior = full_routing.pf_cache_prior;
-        } else {
-            gpu_route_mode = 0; pf_cap = 0; pf_top1_always = 1; cache_prior = 0.0f; pf_cache_prior = 0.0f;
-        }
-        if (opt.verbose) fprintf(stderr, "smol: expert cache %.0f -> %.0f MiB, %s\n", before / 1048576.0, ecache.bytes() / 1048576.0, part >= 0.6 ? "fast routing" : "exact routing");
+        const bool ok = ecache.resize(rt, mib << 20, err);
+        if (!ecache.usable()) breaks("the expert cache has no memory");
+        if (ok && ecache.bytes() > before) ecache.plan_fill(warm_pct); // filled in small pieces by warm() and idle_step()
+        choose_routing();
+        if (opt.verbose) fprintf(stderr, "smol: expert cache %.0f -> %.0f MiB, %s routing\n", before / 1048576.0, ecache.bytes() / 1048576.0, exact_now ? "exact" : "fast");
         return ecache.bytes() >> 20;
+    }
+    // Fill the cache a little while nobody asks for anything. True while there is more to do.
+    bool idle_step() override {
+        if (broken || !ecache.filling()) return false;
+        ecache.fill(32, st);
+        ecache.settle();
+        if (!ecache.filling()) choose_routing();
+        return ecache.filling();
     }
 
     std::string arch_name() const override { return "qwen4exp"; }
@@ -415,8 +487,66 @@ public:
     void set_dump(DumpFn fn) override { dump = std::move(fn); }
     const Stats & stats() const override { return st; }
 
+    struct ResLoadItem {
+        TensorInfo * dst; ggml_type src_type; uint64_t src_off; size_t src_bytes;
+        int64_t n_elems; int conv_mode; // 0=raw, 1=to_f32, 2=to_f16, 3=requant
+    };
+
+    // ---- does this file fit the engine? Fine-tuned files come in all quantisations, some with other shapes. Say it
+    // now, in one sentence, instead of stopping in the middle of an answer.
+    bool check_shape(const std::function<std::string(const std::string &)> & k, std::string & err) const {
+        auto no = [&](const std::string & what) { err = "this is not a Qwen4-35B-A3B as the engine knows it: " + what; return false; };
+        if (hp.n_layer < 1 || hp.n_layer > 512) return no("it has " + std::to_string(hp.n_layer) + " layers");
+        if (hp.n_expert < hp.n_expert_used || hp.n_expert > 256 || hp.n_expert_used < 1 || hp.n_expert_used > 8) {
+            return no(std::to_string(hp.n_expert_used) + " of " + std::to_string(hp.n_expert) + " experts are used at a time, the engine can do up to 8 of 256");
+        }
+        if (hp.n_embd % 256 != 0 || hp.hc < 1 || hp.hc > 4 || hp.n_head_kv < 1 || hp.head_dim < 1 || hp.n_head < 1) return no("unknown sizes of the layers");
+        const auto ple = gguf.get_u32_arr(k("ple.layers"));
+        if (ple.size() > 1) return no("more than one layer reads the word table");
+        if (ple.empty() != (gguf.find("per_layer_token_embd.weight") == nullptr)) return no("the word table (per_layer_token_embd) and its description don't belong together");
+        if (!ple.empty()) {
+            const uint32_t gram = gguf.get_u32(k("ple.ngram_size"), 3), heads = (gram - 1) * gguf.get_u32(k("ple.heads_per_ngram"), 8);
+            if (gram < 2 || gram > 8 || gguf.get_u64_arr(k("ple.layer_multipliers")).size() < gram || gguf.get_u32_arr(k("ple.head_offsets")).size() < heads ||
+                gguf.get_u32_arr(k("ple.head_vocab_sizes")).size() < heads) return no("the description of the word table is incomplete");
+            for (const uint32_t v : gguf.get_u32_arr(k("ple.head_vocab_sizes"))) if (v == 0) return no("the description of the word table is damaged");
+        }
+        return true;
+    }
+    bool check_tensors(const std::vector<ResLoadItem> & items, std::string & err) const {
+        if (!err.empty()) return false; // a missing tensor
+        auto no = [&](const TensorInfo & t, const std::string & why) { err = t.name + " " + why; return false; };
+        static const char * types = " Files in Q2_K to Q6_K, Q4_0, Q8_0, IQ1_S to IQ4_XS and F16 work.";
+        for (const auto & i : items) {
+            if (!MetalRuntime::mv_ok(i.dst->type)) return no(*i.dst, std::string("is stored as ") + ggml_type_name(i.dst->type) + ", which this engine cannot compute." + types);
+            if (i.conv_mode != 0 && i.src_type != GGML_TYPE_F32 && !ggml_get_type_traits(i.src_type)->to_float) return no(*i.dst, std::string("is stored as ") + ggml_type_name(i.src_type) + ", which cannot be converted." + types);
+        }
+        for (const TensorInfo * t : {&tok_embd, &ple_embd}) {
+            if (t->ok() && t->type != GGML_TYPE_F32 && !ggml_get_type_traits(t->type)->to_float) return no(*t, std::string("is stored as ") + ggml_type_name(t->type) + ", which cannot be read." + types);
+        }
+        if (tok_embd.ne[0] != hp.n_embd) return no(tok_embd, "has the wrong width");
+        if (ple_embd.ok() && ple_embd.ne[0] != hp.ple_head_dim) return no(ple_embd, "has the wrong width");
+        for (int il = 0; il < hp.n_layer; ++il) {
+            const std::string p = "blk." + std::to_string(il) + ".";
+            const auto & l = L[(size_t) il];
+            if (!l.ffn_gate_inp.ok() || l.ffn_gate_inp.ne[0] != hp.n_embd || l.ffn_gate_inp.ne[1] != hp.n_expert) { err = p + "ffn_gate_inp is missing or has the wrong size"; return false; }
+            const auto * one = gguf.find(p + "ffn_gate_up_exps.weight");
+            for (const char * n : {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"}) {
+                const bool down = strcmp(n, "ffn_down_exps") == 0;
+                const TensorInfo * t = one && !down ? one : gguf.find(p + n + ".weight");
+                if (!t) { err = p + n + " is missing"; return false; }
+                const int64_t in = down ? hp.n_ff_exp : hp.n_embd, out = down ? hp.n_embd : t == one ? 2 * hp.n_ff_exp : hp.n_ff_exp;
+                if (t->ne[0] != in || t->ne[1] != out || t->ne[2] != hp.n_expert) return no(*t, "has the wrong size");
+                if (!MetalRuntime::mv_ok(t->type) || t->type == GGML_TYPE_BF16 || (t->type != GGML_TYPE_F32 && !ggml_get_type_traits(t->type)->to_float)) {
+                    return no(*t, std::string("is stored as ") + ggml_type_name(t->type) + ", which this engine cannot compute." + types);
+                }
+            }
+        }
+        return true;
+    }
+
     bool init(const Options & o, std::string & err) override {
         opt = o;
+        err.clear();
         UB = std::max(1, opt.ubatch);
         io.start(opt.io_threads);
 
@@ -457,6 +587,7 @@ public:
             hp.is_recr[il] = ((il + 1) % (int) std::max(1u, full_interval) != 0);
         }
 
+        if (!check_shape(k, err)) return false;
         qsa_read_hparams(k);
 
         // PLE / Engram metadata
@@ -482,7 +613,7 @@ public:
             opt.shader_dir + "/qwen4exp.metal",
         };
         if (!opt.kv_dir.empty()) shaders.push_back(opt.shader_dir + "/qsa_paged.metal");
-        if (!rt.init(opt.model, shaders, opt.mlock, opt.verbose, err)) return false;
+        if (!rt.init(shaders, opt.mlock, opt.verbose, err)) return false;
 
         // 3. Classify tensors: resident vs SSD-streamed (MoE experts, token_embd, 20.5B Engram/PLE)
         if (const auto * te = gguf.find("token_embd.weight")) {
@@ -502,7 +633,8 @@ public:
         }
         if (const auto * ps = gguf.find("per_layer_token_embd.scale")) {
             float sc = 1.0f;
-            if (pread(gguf.fd_cached, &sc, sizeof(float), (off_t) ps->file_off) == sizeof(float)) ple_scale = sc;
+            if (!read_exact(gguf.fd_cached, ps->file_off, &sc, sizeof(float))) { err = "cannot read the model file"; return false; }
+            ple_scale = sc;
         }
 
         // Collect resident tensors into a single page-aligned Metal buffer
@@ -565,10 +697,6 @@ public:
             }
         }
 
-        struct ResLoadItem {
-            TensorInfo * dst; ggml_type src_type; uint64_t src_off; size_t src_bytes;
-            int64_t n_elems; int conv_mode; // 0=raw, 1=to_f32, 2=to_f16, 3=requant
-        };
         std::vector<ResLoadItem> res_list;
         size_t res_bytes = 0, raw_res_bytes = 0;
         auto want_res = [&](const std::string & name, TensorInfo & dst, bool req = false, bool force_f32 = false,
@@ -717,6 +845,8 @@ public:
             }
         }
 
+        if (!check_tensors(res_list, err)) return false;
+
         // Load all resident weights into Metal buffer (widening norms to F32 and converting BF16 projections to F16)
         res = rt.buf_vm(res_bytes, true);
         if (!res) { err = "failed to allocate resident weights buffer"; return false; }
@@ -731,7 +861,7 @@ public:
         for (const auto & item : res_list) {
             if (item.conv_mode != 0) {
                 std::vector<uint8_t> raw(item.src_bytes);
-                if (pread(gguf.fd_cached, raw.data(), item.src_bytes, (off_t) item.src_off) != (ssize_t) item.src_bytes) {
+                if (!read_exact(gguf.fd_cached, item.src_off, raw.data(), item.src_bytes)) {
                     err = "failed reading converted tensor: " + item.dst->name;
                     return false;
                 }
@@ -791,69 +921,44 @@ public:
         }
 
         // 4. Initialize generalized RAM+SSD ExpertCache (+ auto-detected .q4pack sequential pre-warm or calib pre-warm!)
-        if (!ecache.init(rt, hp.n_layer, hp.n_expert, exp_descs, opt.cache_mib, opt.verbose, err)) return false;
+        if (!ecache.init(rt, io, gguf.fd_nocache, hp.n_layer, hp.n_expert, exp_descs, opt.cache_mib, opt.verbose, err)) return false;
+        if (const char * v = getenv("SMOL_READ_AHEAD")) ecache.ahead.most = std::clamp(atoi(v), 0, 8);
         bool cache_prewarmed = false;
         const char * pack_env = getenv("SMOL_EXPERT_PACK");
         if (pack_env) {
-            if (*pack_env && strcmp(pack_env, "0") != 0 && strcmp(pack_env, "none") != 0) {
-                if (ecache.attach_pack(pack_env, opt.verbose)) {
-                    cache_prewarmed = ecache.warm_from_pack(warm_pct, opt.verbose);
-                }
-            }
+            if (*pack_env && strcmp(pack_env, "0") != 0 && strcmp(pack_env, "none") != 0) ecache.attach_pack(pack_env, opt.verbose);
         } else {
             // Auto-discover sibling .q4pack beside model GGUF (<stem>-hot128.q4pack or <stem>.q4pack)
             std::string stem = opt.model;
             if (stem.size() > 5 && stem.compare(stem.size() - 5, 5, ".gguf") == 0) {
                 stem.resize(stem.size() - 5);
             }
-            const std::string cands[2] = { stem + "-hot128.q4pack", stem + ".q4pack" };
-            for (const auto & cp : cands) {
-                if (ecache.attach_pack(cp, opt.verbose)) {
-                    cache_prewarmed = ecache.warm_from_pack(warm_pct, opt.verbose);
-                    break;
-                }
+            for (const auto & cp : { stem + "-hot128.q4pack", stem + ".q4pack" }) {
+                if (ecache.attach_pack(cp, opt.verbose)) break;
             }
+        }
+        if (ecache.pack_fd >= 0) {
+            const double tw0 = now_s();
+            const uint64_t b0 = st.bytes_read;
+            ecache.plan_fill(warm_pct);
+            const int n = ecache.fill(INT_MAX, st);
+            ecache.settle();
+            cache_prewarmed = n > 0 && ecache.filled_bytes() > 0;
+            const double dt = now_s() - tw0, mib = (st.bytes_read - b0) / 1048576.0;
+            st.bytes_read = b0;
+            if (opt.verbose) fprintf(stderr, "smol: read %d experts from the pack in %.2f s (%.1f MiB, %.0f MiB/s)\n", n, dt, mib, mib / std::max(dt, 1e-6));
         }
         if (!cache_prewarmed) if (const char * warm_path = getenv("SMOL_WARM_CALIB"); warm_path && *warm_path) {
             FILE * fp = fopen(warm_path, "rb");
             if (fp) {
                 int32_t hdr[2] = {0, 0};
-                if (fread(hdr, sizeof(int32_t), 2, fp) == 2 && hdr[0] == hp.n_layer && hdr[1] == hp.n_expert) {
-                    std::vector<float> mass((size_t) hp.n_layer * hp.n_expert);
-                    if (fread(mass.data(), sizeof(float), mass.size(), fp) == mass.size()) {
-                        const double tw0 = now_s();
-                        std::vector<std::pair<int, int>> warm_pairs;
-                        for (size_t g = 0; g < ecache.groups.size(); ++g) {
-                            const int n_slots = ecache.groups[g].n_slots;
-                            std::vector<std::pair<float, std::pair<int, int>>> cands;
-                            for (int il = 0; il < hp.n_layer; ++il) {
-                                if (ecache.layers[il].group != (int) g) continue;
-                                // Normalize per-layer mass so every layer in the group gets fair coverage
-                                float lsum = 0.0f;
-                                for (int e = 0; e < hp.n_expert; ++e) lsum += mass[(size_t) il * hp.n_expert + e];
-                                const float inv = lsum > 0.0f ? (1.0f / lsum) : 1.0f;
-                                for (int e = 0; e < hp.n_expert; ++e) {
-                                    cands.push_back({mass[(size_t) il * hp.n_expert + e] * inv, {il, e}});
-                                }
-                            }
-                            std::sort(cands.begin(), cands.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
-                            // Reserve headroom for live misses & avoid 8GB unified swap pressure during prefill
-                            const int pct_use = std::clamp(warm_pct, 10, 98);
-                            const int take = std::min((int) cands.size(), std::max(1, (n_slots * pct_use) / 100));
-                            for (int i = 0; i < take; ++i) warm_pairs.push_back(cands[i].second);
-                        }
-                        Stats dummy_st;
-                        ecache.fetch_multi(rt, io, gguf.fd_nocache, warm_pairs, dummy_st);
-                        // Give warmed entries gentle initial LFU score so active prompt experts easily beat cold pre-warmed ones
-                        for (auto & gr : ecache.groups) {
-                            for (float & sc : gr.lfu_score) if (sc > 0.0f) sc = 0.25f;
-                        }
-                        cache_prewarmed = true;
-                        if (opt.verbose) {
-                            fprintf(stderr, "smol: pre-warmed %zu experts from %s in %.2f s (%.1f MiB)\n",
-                                    warm_pairs.size(), warm_path, now_s() - tw0, dummy_st.bytes_read / 1048576.0);
-                        }
-                    }
+                std::vector<float> mass((size_t) hp.n_layer * hp.n_expert);
+                if (fread(hdr, sizeof(int32_t), 2, fp) == 2 && hdr[0] == hp.n_layer && hdr[1] == hp.n_expert &&
+                    fread(mass.data(), sizeof(float), mass.size(), fp) == mass.size()) {
+                    ecache.plan_fill(warm_pct, &mass);
+                    ecache.fill(INT_MAX, st);
+                    ecache.settle();
+                    cache_prewarmed = ecache.filled_bytes() > 0;
                 }
                 fclose(fp);
             }
@@ -868,6 +973,14 @@ public:
         }
 
         full_routing = {gpu_route_mode, pf_cap, pf_top1_always, cache_prior, pf_cache_prior};
+        // Whoever sets SMOL_GPU_ROUTE wants exactly that mode, at any size.
+        if (!getenv("SMOL_GPU_ROUTE")) {
+            const char * v = getenv("SMOL_FAST_MIN_MIB");
+            size_t all_experts = 0;
+            for (const auto & d : ecache.layers) all_experts += (size_t) hp.n_expert * (d.gu_bytes + d.up_bytes + d.dn_bytes);
+            fast_floor = std::max<size_t>(1, std::max((size_t) (0.6 * (double) ecache.max_bytes() * std::min(1.0, warm_pct / 82.0)), v ? (size_t) atol(v) << 20 : (size_t) (0.232 * (double) all_experts)));
+            choose_routing();
+        }
 
         // 5. Allocate DeltaNet recurrent states & Q8_0 KV caches
         const int conv_ch = 2 * hp.ssm_n_group * hp.ssm_d_state + hp.ssm_dt_rank * hp.ssm_d_state;
@@ -935,6 +1048,9 @@ public:
             b_ple_n   = fbuf((size_t) UB * hc_dim);
         }
         b_router  = fbuf((size_t) UB * hp.n_expert);
+        b_router_next = fbuf((size_t) hp.n_layer * hp.n_expert);
+        ev_route_go = [rt.dev newSharedEvent];   ev_route_go.signaledValue = 0;
+        ev_route_done = [rt.dev newSharedEvent]; ev_route_done.signaledValue = 0;
         b_shexp_g = fbuf((size_t) UB * hp.n_ff_shexp);
         b_shexp_u = fbuf((size_t) UB * hp.n_ff_shexp);
         b_shexp_h = fbuf((size_t) UB * hp.n_ff_shexp);
@@ -977,12 +1093,12 @@ public:
             bak_tot += ple_conv_st.length;
         }
         gdn_bak_bytes = bak_tot;
-        if (gpu_route_mode == 3) {
+        if (full_routing.mode == 3) {
             gdn_bak.resize(bak_tot);
             res_hc_bak.resize(hc_dim);
         }
 
-        if (gpu_route_mode > 0) start_prefetcher();
+        if (full_routing.mode > 0) start_prefetcher();
         if (opt_async_ple) {
             start_ple_worker();
             emb_cache_id.assign(EMB_CACHE_SZ, -1);
@@ -1036,6 +1152,7 @@ public:
     }
 
     void reset() override {
+        broken = !ecache.usable();
         n_past = 0;
         tok_history.clear();
         ver_valid = false;
@@ -1088,8 +1205,10 @@ public:
     }
 
     void restore_state(const StateSnapshot & in) override {
-        if (kvp) { qsa_restore(in); return; }
+        if (kvp) { qsa_restore(in); broken = kvp->failed() || !ecache.usable(); return; }
         if (in.arch != "qwen4exp" || in.payload.size() < sizeof(uint32_t)) return;
+        broken = !ecache.usable();
+        ver_valid = false;
         n_past = in.n_past;
         const uint8_t * src = in.payload.data();
         uint32_t hsz = 0;
@@ -1250,8 +1369,8 @@ public:
             ple_cv.notify_one();
             return sig;
         }
-        gguf.read_rows_f32_parallel(io, ple_embd, row_ids.data(), (int) row_ids.size(),
-                                    (float *) b_ple_emb.contents, ple_scale, &st.ple_bytes);
+        if (!gguf.read_rows_f32_parallel(io, ple_embd, row_ids.data(), (int) row_ids.size(),
+                                         (float *) b_ple_emb.contents, ple_scale, &st.ple_bytes)) ple_failed = true;
         if (dump) {
             std::vector<float> rf(row_ids.size());
             for (size_t i = 0; i < row_ids.size(); ++i) rf[i] = (float) row_ids[i];
@@ -1261,8 +1380,16 @@ public:
     }
 
     const float * eval_ubatch(const int32_t * tokens, int T, bool want_logits) {
-        if (kvp && !qsa_begin(T)) return nullptr;
+        if (broken) return nullptr;
+        if (kvp && !qsa_begin(T)) { broken = true; return nullptr; }
         const double t0 = now_s();
+        ple_failed = false;
+        ecache.begin_layer();
+        choose_routing();
+        if (ecache.filling()) { // the cache has just become larger
+            ecache.fill(T > 1 ? 64 : 16, st);
+            if (!exact_now) ecache.settle(); // the fast mode reads the slot table on the graphics chip
+        }
         const int hc_dim = hp.hc * hp.n_embd;
         const bool prof = getenv("SMOL_PROFILE") && atoi(getenv("SMOL_PROFILE")) != 0;
 
@@ -1274,13 +1401,14 @@ public:
             if (emb_cache_id[slot] == tid) {
                 ggml_fp16_to_fp32_row(emb_cache_val.data() + (size_t) slot * hp.n_embd, emb_tmp.data(), hp.n_embd);
             } else {
-                gguf.read_rows_f32(tok_embd, tokens, 1, emb_tmp.data(), 1.0f, &st.bytes_read);
+                if (!gguf.read_rows_f32(tok_embd, tokens, 1, emb_tmp.data(), 1.0f, &st.bytes_read)) breaks("no embedding for the token");
                 ggml_fp32_to_fp16_row(emb_tmp.data(), emb_cache_val.data() + (size_t) slot * hp.n_embd, hp.n_embd);
-                emb_cache_id[slot] = tid;
+                emb_cache_id[slot] = broken ? -1 : tid;
             }
-        } else {
-            gguf.read_rows_f32_parallel(io, tok_embd, tokens, T, emb_tmp.data(), 1.0f, &st.bytes_read);
+        } else if (!gguf.read_rows_f32_parallel(io, tok_embd, tokens, T, emb_tmp.data(), 1.0f, &st.bytes_read)) {
+            breaks("no embeddings for the tokens");
         }
+        if (broken) return nullptr;
         float * r_hc = (float *) b_res_hc.contents;
         for (int t = 0; t < T; ++t) {
             for (int c = 0; c < hp.hc; ++c) {
@@ -1293,6 +1421,7 @@ public:
         // Lazy-read Layer-2 Engram/PLE rows from SSD (async overlapped behind Layers 0 & 1 for BOTH T=1 and prefill!)
         const bool do_async_ple = opt_async_ple && !dump && !opt_skip_ple && hp.ple_layer >= 0 && ple_embd.ok();
         uint64_t ple_sig = load_ple_rows(tokens, T, do_async_ple);
+        const uint64_t ple_sig_all = ple_sig;
         const double t_ple = now_s();
 
         auto bar = [&](id<MTLComputeCommandEncoder> e) {
@@ -1443,6 +1572,16 @@ public:
                 case GGML_TYPE_IQ2_S:   return "q4_moe_mv_ind_iq2_s";
                 case GGML_TYPE_IQ3_S:   return "q4_moe_mv_ind_iq3_s";
                 case GGML_TYPE_IQ3_XXS: return "q4_moe_mv_ind_iq3_xxs";
+                case GGML_TYPE_IQ1_S:   return "q4_moe_mv_ind_iq1_s";
+                case GGML_TYPE_IQ2_XXS: return "q4_moe_mv_ind_iq2_xxs";
+                case GGML_TYPE_IQ2_XS:  return "q4_moe_mv_ind_iq2_xs";
+                case GGML_TYPE_IQ4_NL:  return "q4_moe_mv_ind_iq4_nl";
+                case GGML_TYPE_IQ4_XS:  return "q4_moe_mv_ind_iq4_xs";
+                case GGML_TYPE_Q2_K:    return "q4_moe_mv_ind_q2_K";
+                case GGML_TYPE_Q3_K:    return "q4_moe_mv_ind_q3_K";
+                case GGML_TYPE_Q4_K:    return "q4_moe_mv_ind_q4_K";
+                case GGML_TYPE_Q5_K:    return "q4_moe_mv_ind_q5_K";
+                case GGML_TYPE_Q6_K:    return "q4_moe_mv_ind_q6_K";
                 default: return nullptr;
             }
         };
@@ -1464,7 +1603,11 @@ public:
 
         // Drain any asynchronously prefetched experts into ExpertCache while GPU is idle
         drain_prefetched();
-        const bool fast_1cb   = !dump && can_gpu_route();
+        // Exact mode in ONE command buffer: the graphics chip stops at each router, the CPU picks the experts, reads the
+        // missing ones and lets it go on (serve_routes below). Before, each layer was two command buffers and the chip
+        // stood still while the next one was written. Same kernels, same order of the sums.
+        const bool exact_1cb  = !dump && T == 1 && gpu_route_mode == 0 && opt_exact_1cb && cpu_q40_frac <= 0.0f && can_ind_moe();
+        const bool fast_1cb   = exact_1cb || (!dump && can_gpu_route());
         const bool spec_1cb   = (fast_1cb && gpu_route_mode == 3);
         const bool hybrid_dec = (!dump && !fast_1cb && (gpu_route_mode == 2 || gpu_route_mode == 3) && can_ind_moe());
         std::vector<std::pair<int, int>> hybrid_pf;
@@ -1482,6 +1625,9 @@ public:
             float * y_ptr;
         };
         std::vector<CpuJob> cpu_jobs;
+        struct RouteStop { uint64_t seq; int il, next; }; // next: the layer whose router was tried ahead, or -1
+        std::vector<RouteStop> route_stops;
+        const int read_ahead = exact_1cb ? ecache.ahead.depth() : 0;
 
         auto proj_ind = [&](id<MTLComputeCommandEncoder> e, ggml_type wt, int ne00, int ne01,
                             id<MTLBuffer> wbank, size_t exp_bytes,
@@ -1489,7 +1635,7 @@ public:
                             bool allow_split = false, size_t slots_off = 0, int n_z = -1) {
             if (n_z < 0) n_z = hp.n_expert_used;
             if (n_z <= 0) return;
-            if (opt_fast_iq1m && wt == GGML_TYPE_IQ1_M && (ne00 % 256) == 0) {
+            if (opt_fast_iq1m && !exact_1cb && wt == GGML_TYPE_IQ1_M && (ne00 % 256) == 0) {
                 struct { int32_t ne00, ne01; uint64_t nb01, exp_bytes, src1_stride; } fa = {
                     ne00, ne01, (uint64_t) ggml_row_size(wt, ne00), (uint64_t) exp_bytes, (uint64_t) src1_stride
                 };
@@ -1615,8 +1761,11 @@ public:
             }
             bool xn_precomputed = false;
 
-            for (int il = il0; il < il1; ++il) {
+            for (int il = il0; il < il1 && !broken; ++il) {
             if (skip_layer[il]) continue;
+            if (!fast_1cb && rest_hook) rest_hook(); // nothing runs now: the cache may change its size
+            @autoreleasepool {
+            ecache.begin_layer();
             const auto & l = L[il];
             if (dump && !fast_1cb) {
                 dump("L" + std::to_string(il) + ".in", (const float *) b_res_hc.contents, (size_t) T * hc_dim);
@@ -1906,7 +2055,7 @@ public:
                 proj_dense_het(cb, enc, l.wo, b_q, b_cur);
                 bar(enc);
             }
-            const bool fuse_attn_comb = (fast_1cb && T == 1 && (opt_fuse_comb & 1) && hp.n_embd <= 2048);
+            const bool fuse_attn_comb = (fast_1cb && !exact_1cb && T == 1 && (opt_fuse_comb & 1) && hp.n_embd <= 2048);
             if (fuse_attn_comb) {
                 struct { int32_t n_embd, hc; float eps; } cna = {hp.n_embd, hp.hc, hp.rms_eps};
                 [enc setComputePipelineState:pso_hc_comb_norm];
@@ -1927,6 +2076,9 @@ public:
             }
             const bool do_routed_moe = l.ffn_gate_inp.ok() && !skip_moe_layer[il];
             if (do_routed_moe) proj(enc, l.ffn_gate_inp, b_cur, 0, T, b_router, 0);
+            // The router of the next layer on the state of this one: a cheap guess which experts come next.
+            const bool look_ahead = read_ahead > 0 && il + 1 < hp.n_layer && L[il + 1].ffn_gate_inp.ok() && !skip_layer[il + 1] && !skip_moe_layer[il + 1];
+            if (look_ahead) proj(enc, L[il + 1].ffn_gate_inp, b_cur, 0, 1, b_router_next, (size_t) (il + 1) * hp.n_expert * sizeof(float));
             if (l.has_shexp) {
                 proj(enc, l.ffn_gate_shexp, b_cur, 0, T, b_shexp_g, 0);
                 proj(enc, l.ffn_up_shexp,   b_cur, 0, T, b_shexp_u, 0);
@@ -1961,7 +2113,7 @@ public:
                     run_hc_combine(enc, b_moe);
                 }
                 if (!fast_1cb) {
-                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted]; st.n_cb++;
+                    [enc endEncoding]; [cb commit]; finish(cb);
                 }
                 continue;
             }
@@ -1971,12 +2123,35 @@ public:
                 bar(enc);
                 const size_t sl_off = (size_t) il * hp.n_expert_used * sizeof(int32_t);
                 const size_t wt_off = (size_t) il * hp.n_expert_used * sizeof(float);
+                if (exact_1cb) {
+                    const uint64_t seq = ++ev_route_seq;
+                    route_stops.push_back({seq, il, look_ahead ? il + 1 : -1});
+                    [enc1 endEncoding];
+                    [cb1 encodeSignalEvent:ev_route_go value:seq];
+                    if (l.has_shexp) { // does not need the experts: goes on while the CPU reads
+                        enc1 = new_enc(cb1);
+                        struct { int32_t n; float f0, f1; int32_t i0; } sa = {hp.n_ff_shexp, 0, 0, 0};
+                        [enc1 setComputePipelineState:pso_silu_mul];
+                        [enc1 setBytes:&sa length:sizeof(sa) atIndex:0];
+                        [enc1 setBuffer:b_shexp_g offset:0 atIndex:1];
+                        [enc1 setBuffer:b_shexp_u offset:0 atIndex:2];
+                        [enc1 setBuffer:b_shexp_h offset:0 atIndex:3];
+                        [enc1 dispatchThreads:MTLSizeMake(sa.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        bar(enc1);
+                        proj(enc1, l.ffn_down_shexp, b_shexp_h, 0, 1, b_shexp_o, 0);
+                        [enc1 endEncoding];
+                    }
+                    [cb1 encodeWaitForEvent:ev_route_done value:seq];
+                    enc1 = new_enc(cb1);
+                    enc = enc1;
+                }
                 struct { int32_t ne, topk, il, mh, etop; float dom_r, prior, wsc, top_p; int32_t min_k, eff_topk; } ra = {
                     hp.n_expert, hp.n_expert_used, il, min_hits,
                     spec_1cb ? exact_top : 0, spec_1cb ? dom_ratio : 0.0f,
                     cache_prior, hp.exp_w_scale,
                     opt_top_p, opt_min_k, layer_topk[il]
                 };
+                if (!exact_1cb) {
                 [enc setComputePipelineState:pso_route];
                 [enc setBytes:&ra length:sizeof(ra) atIndex:0];
                 [enc setBuffer:b_router        offset:0 atIndex:1];
@@ -1988,7 +2163,9 @@ public:
                 [enc setBuffer:b_dom_miss_log  offset:0 atIndex:7];
                 [enc setBuffer:b_dom_miss_cnt  offset:0 atIndex:8];
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                if (l.has_shexp) {
+                }
+                const bool shexp_here = l.has_shexp && !exact_1cb;
+                if (shexp_here) {
                     struct { int32_t n; float f0, f1; int32_t i0; } sa = {hp.n_ff_shexp, 0, 0, 0};
                     [enc setComputePipelineState:pso_silu_mul];
                     [enc setBytes:&sa length:sizeof(sa) atIndex:0];
@@ -1998,7 +2175,7 @@ public:
                     [enc dispatchThreads:MTLSizeMake(sa.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
                 const auto & gr = ecache.groups[ecache.layers[il].group];
-                const int do_cpu_k = (cpu_moe_k > 0 && ev_cpu_go && !opt_fused_moe &&
+                const int do_cpu_k = (cpu_moe_k > 0 && ev_cpu_go && !exact_1cb && !opt_fused_moe &&
                                       gr.gu_type == GGML_TYPE_IQ1_M && gr.up_type == GGML_TYPE_IQ1_M && gr.dn_type == GGML_TYPE_IQ1_M)
                                      ? std::min(cpu_moe_k, hp.n_expert_used - 1) : 0;
                 const int gpu_k = hp.n_expert_used - do_cpu_k;
@@ -2013,10 +2190,10 @@ public:
                 } else {
                     bar(enc);
                 }
-                const bool use_gu_v2    = (opt_iq1m_v2 & 1) && gr.gu_type == GGML_TYPE_IQ1_M && gr.up_type == GGML_TYPE_IQ1_M;
-                const bool use_dn_v2    = (opt_iq1m_v2 & 2) && gr.dn_type == GGML_TYPE_IQ1_M && hp.n_ff_exp == 512;
-                const bool use_fused_gu = !use_gu_v2 && opt_fused_moe && gr.gu_type == GGML_TYPE_IQ1_M && gr.up_type == GGML_TYPE_IQ1_M;
-                const bool use_fused_dn = opt_fused_moe && (gr.dn_type == GGML_TYPE_IQ1_M || gr.dn_type == GGML_TYPE_IQ2_S);
+                const bool use_gu_v2    = !exact_1cb && (opt_iq1m_v2 & 1) && gr.gu_type == GGML_TYPE_IQ1_M && gr.up_type == GGML_TYPE_IQ1_M;
+                const bool use_dn_v2    = !exact_1cb && (opt_iq1m_v2 & 2) && gr.dn_type == GGML_TYPE_IQ1_M && hp.n_ff_exp == 512;
+                const bool use_fused_gu = !exact_1cb && !use_gu_v2 && opt_fused_moe && gr.gu_type == GGML_TYPE_IQ1_M && gr.up_type == GGML_TYPE_IQ1_M;
+                const bool use_fused_dn = !exact_1cb && opt_fused_moe && (gr.dn_type == GGML_TYPE_IQ1_M || gr.dn_type == GGML_TYPE_IQ2_S);
                 if (use_gu_v2) {
                     struct { int32_t ne00, ne01; uint64_t nb01, gu_bytes, up_bytes; } fga = {
                         hp.n_embd, hp.n_ff_exp, ggml_row_size(gr.gu_type, hp.n_embd),
@@ -2033,7 +2210,7 @@ public:
                     [enc dispatchThreadgroups:MTLSizeMake((hp.n_ff_exp + 7) / 8, 2, gpu_k)
                         threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
                     st.n_disp++;
-                    if (l.has_shexp) proj(enc, l.ffn_down_shexp, b_shexp_h, 0, 1, b_shexp_o, 0);
+                    if (shexp_here) proj(enc, l.ffn_down_shexp, b_shexp_h, 0, 1, b_shexp_o, 0);
                     bar(enc);
                     {
                         struct { int32_t n; float f0, f1; int32_t i0; } sa = {gpu_k * hp.n_ff_exp, 0, 0, 0};
@@ -2060,12 +2237,12 @@ public:
                     [enc dispatchThreadgroups:MTLSizeMake((hp.n_ff_exp + 7) / 8, 1, gpu_k)
                         threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
                     st.n_disp++;
-                    if (l.has_shexp) proj(enc, l.ffn_down_shexp, b_shexp_h, 0, 1, b_shexp_o, 0);
+                    if (shexp_here) proj(enc, l.ffn_down_shexp, b_shexp_h, 0, 1, b_shexp_o, 0);
                     bar(enc);
                 } else {
                     proj_ind(enc, gr.gu_type, hp.n_embd, hp.n_ff_exp, gr.gu_bank, gr.gu_bytes, b_cur, 0, b_gu, false, sl_off, gpu_k);
                     proj_ind(enc, gr.up_type, hp.n_embd, hp.n_ff_exp, gr.up_bank, gr.up_bytes, b_cur, 0, b_up, false, sl_off, gpu_k);
-                    if (l.has_shexp) proj(enc, l.ffn_down_shexp, b_shexp_h, 0, 1, b_shexp_o, 0);
+                    if (shexp_here) proj(enc, l.ffn_down_shexp, b_shexp_h, 0, 1, b_shexp_o, 0);
                     bar(enc);
                     {
                         struct { int32_t n; float f0, f1; int32_t i0; } sa = {gpu_k * hp.n_ff_exp, 0, 0, 0};
@@ -2115,7 +2292,7 @@ public:
                         st.n_disp++;
                     } else {
                         proj_ind(enc, gr.dn_type, hp.n_ff_exp, hp.n_embd, gr.dn_bank, gr.dn_bytes,
-                                 b_h, (size_t) hp.n_ff_exp * sizeof(float), b_y, opt_split_dn, sl_off, gpu_k);
+                                 b_h, (size_t) hp.n_ff_exp * sizeof(float), b_y, opt_split_dn && !exact_1cb, sl_off, gpu_k);
                     }
                     if (do_cpu_k > 0) {
                         [enc1 endEncoding];
@@ -2127,7 +2304,7 @@ public:
                     }
                     // Determine if next consumer of b_res_hc is a direct RMSNorm (next layer attn or hc_head_norm!)
                     const TensorInfo * next_wn = nullptr;
-                    if ((opt_fuse_comb & 2) && hp.n_embd <= 2048 && !dflash.active) {
+                    if ((opt_fuse_comb & 2) && hp.n_embd <= 2048 && !dflash.active && !exact_1cb) {
                         if (il + 1 < il1) {
                             const bool next_has_ple = (!opt_skip_ple && L[il + 1].is_ple && ple_embd.ok());
                             if (!next_has_ple && !skip_layer[il + 1]) next_wn = &L[il + 1].hc_attn_norm;
@@ -2154,7 +2331,7 @@ public:
                         st.n_disp++;
                         bar(enc);
                         xn_precomputed = true;
-                    } else if (opt_fused_red) {
+                    } else if (opt_fused_red && !exact_1cb) {
                         struct { int32_t n_embd, topk, hc, has_shexp; } rha = {hp.n_embd, hp.n_expert_used, hp.hc, l.has_shexp ? 1 : 0};
                         [enc setComputePipelineState:pso_moe_red_hc];
                         [enc setBytes:&rha length:sizeof(rha) atIndex:0];
@@ -2188,8 +2365,7 @@ public:
             const double t_c1 = prof ? now_s() : 0.0;
             [enc endEncoding];
             [cb commit];
-            [cb waitUntilCompleted];
-            st.n_cb++;
+            if (!finish(cb)) break;
             if (prof) pf_cb1 += now_s() - t_c1;
             if (dump) {
                 dump("L" + std::to_string(il) + ".mid", (const float *) b_res_hc.contents, (size_t) T * hc_dim);
@@ -2199,7 +2375,7 @@ public:
             }
 
             if (hybrid_dec && l.ffn_gate_inp.ok()) {
-                // Ratio-gated hybrid decode: top-3 + dominant misses ALWAYS exact via MTLIO->MTLSharedEvent;
+                // Ratio-gated hybrid decode: top-3 + dominant misses are ALWAYS read;
                 // only low-weight tail misses (rank >= exact_top && w < dom_ratio * w_max) are dropped & prefetched!
                 const float * lg = (const float *) b_router.contents;
                 const int32_t * smp = ecache.slot_map_ptr() + (size_t) il * hp.n_expert;
@@ -2227,7 +2403,7 @@ public:
                     const int sl = smp[ex];
                     if (sl >= 0) {
                         sel_sl[k] = sl;
-                        ecache.touch_hit(il, ex);
+                        ecache.hold(il, ex);
                         st.hits++;
                     } else if (k < exact_top || p[k] >= dom_ratio * p_max) {
                         need_ex[n_need] = ex;
@@ -2241,12 +2417,10 @@ public:
                     }
                 }
 
-                uint64_t io_ev = 0;
-                id<MTLIOCommandBuffer> io_cb = nil;
                 const double t_i0 = prof ? now_s() : 0.0;
                 if (n_need > 0) {
                     int32_t fetched_sl[16];
-                    ecache.fetch(rt, io, gguf.fd_nocache, il, need_ex, n_need, fetched_sl, st, &io_ev, &io_cb);
+                    if (!ecache.need(il, need_ex, n_need, fetched_sl, st)) { breaks(ecache.error); break; }
                     for (int j = 0; j < n_need; ++j) sel_sl[need_k[j]] = fetched_sl[j];
                     pf_need += n_need;
                 }
@@ -2258,7 +2432,6 @@ public:
                 for (int k = 0; k < hp.n_expert_used; ++k) sel_wt[k] = (sel_sl[k] >= 0) ? (p[k] * inv) : 0.0f;
 
                 id<MTLCommandBuffer> cb2 = [rt.queue commandBuffer];
-                if (io_ev > 0 && rt.ev_io) [cb2 encodeWaitForEvent:rt.ev_io value:io_ev];
                 id<MTLComputeCommandEncoder> enc2 = new_enc(cb2);
                 const auto & gr = ecache.groups[ecache.layers[il].group];
                 proj_ind(enc2, gr.gu_type, hp.n_embd, hp.n_ff_exp, gr.gu_bank, gr.gu_bytes, b_cur, 0, b_gu);
@@ -2302,13 +2475,12 @@ public:
                 const double t_c2 = prof ? now_s() : 0.0;
                 [enc2 endEncoding];
                 [cb2 commit];
-                [cb2 waitUntilCompleted];
-                st.n_cb++;
+                if (!finish(cb2)) break;
                 if (prof) pf_cb2 += now_s() - t_c2;
                 continue;
             }
 
-            // CPU top-8 softmax routing + SSD ExpertCache fetch (MTLIO->MTLSharedEvent or sorted IOPool)
+            // CPU top-8 softmax routing + SSD ExpertCache
             if (l.ffn_gate_inp.ok()) {
                 const float * r_all = (const float *) b_router.contents;
                 float * wts_p = (float *) b_wts.contents;
@@ -2500,9 +2672,6 @@ public:
                 // 2-Wave GPU/SSD overlap during prefill (T >= 16): run Wave 1 (hits + first 45% of misses + shared expert)
                 // on GPU CONCURRENTLY while IOPool reads Wave 2 from SSD -> hides GPU compute behind NVMe reads!
                 std::vector<int32_t> slots(uniq.size(), -1);
-                uint64_t io_ev = 0;
-                id<MTLIOCommandBuffer> io_cb = nil;
-                const int pf_fd = (pf_io_mode == 2) ? gguf.fd_cached : gguf.fd_nocache;
                 int n_miss_u = 0;
                 {
                     const int32_t * smp_chk = ecache.slot_map_ptr() + (size_t) il * hp.n_expert;
@@ -2510,11 +2679,68 @@ public:
                 }
                 // Only split into 2 GPU waves when there are heavy cold-cache SSD misses (>=24/layer);
                 // for small miss counts (<=23), a single GPU CB + 4-thread AMX offload is dramatically faster!
-                const bool use_2wave = (T >= 16 && gr.split_gu && uniq.size() >= 16 && n_miss_u >= 24 && pf_io_mode != 1);
+                // More experts than the cache holds at once: read and compute them in portions, those in memory first.
+                const size_t portion = (size_t) std::max(8, gr.n_slots - 16);
+                const bool in_portions = uniq.size() > portion;
+                const bool use_2wave = !in_portions && (T >= 16 && gr.split_gu && uniq.size() >= 16 && n_miss_u >= 24);
 
                 id<MTLCommandBuffer> cb_w1 = nil;
                 std::vector<char> in_w1(uniq.size(), 0);
-                if (use_2wave) {
+                if (in_portions) {
+                    const int32_t * smp = ecache.slot_map_ptr() + (size_t) il * hp.n_expert;
+                    std::vector<size_t> order;
+                    for (size_t i = 0; i < uniq.size(); ++i) if (smp[uniq[i]] >= 0) order.push_back(i);
+                    for (size_t i = 0; i < uniq.size(); ++i) if (smp[uniq[i]] < 0)  order.push_back(i);
+                    for (size_t at = 0; at < order.size() && !broken; at += portion) {
+                        const size_t n = std::min(portion, order.size() - at);
+                        std::vector<int> px(n);
+                        std::vector<int32_t> ps(n);
+                        for (size_t k = 0; k < n; ++k) px[k] = uniq[order[at + k]];
+                        const double t_i0 = prof ? now_s() : 0.0;
+                        ecache.begin_layer(); // the portion before is computed
+                        if (!ecache.need(il, px.data(), (int) n, ps.data(), st)) { breaks(ecache.error); break; }
+                        if (prof) pf_io += now_s() - t_i0;
+                        id<MTLCommandBuffer> pcb = [rt.queue commandBuffer];
+                        id<MTLComputeCommandEncoder> pe = new_enc(pcb);
+                        const size_t nx = (size_t) hp.n_embd * 4, nf = (size_t) hp.n_ff_exp * 4;
+                        for (size_t k = 0; k < n; ++k) {
+                            const size_t r0 = (size_t) start[px[k]], sl = (size_t) ps[k];
+                            const int ne = (int) by[px[k]].size();
+                            if (gr.split_gu) {
+                                proj_bank(pe, gr.gu_type, hp.n_embd, hp.n_ff_exp, gr.gu_bank, sl * gr.gu_bytes, b_xg, r0 * nx, ne, b_gu, r0 * nf);
+                                proj_bank(pe, gr.up_type, hp.n_embd, hp.n_ff_exp, gr.up_bank, sl * gr.up_bytes, b_xg, r0 * nx, ne, b_up, r0 * nf);
+                            } else {
+                                proj_bank(pe, gr.gu_type, hp.n_embd, 2 * hp.n_ff_exp, gr.gu_bank, sl * gr.gu_bytes, b_xg, r0 * nx, ne, b_gu, r0 * 2 * nf);
+                            }
+                        }
+                        bar(pe);
+                        for (size_t k = 0; k < n; ++k) {
+                            const size_t r0 = (size_t) start[px[k]];
+                            const int ne = (int) by[px[k]].size();
+                            for (int r = 0; r < (gr.split_gu ? 1 : ne); ++r) { // fused rows are [gate | up]
+                                struct { int32_t n; float f0, f1; int32_t i0; } sa = {gr.split_gu ? ne * hp.n_ff_exp : hp.n_ff_exp, 0, 0, 0};
+                                const size_t row = r0 + (size_t) r;
+                                [pe setComputePipelineState:pso_silu_mul];
+                                [pe setBytes:&sa length:sizeof(sa) atIndex:0];
+                                [pe setBuffer:b_gu offset:(gr.split_gu ? row * nf : row * 2 * nf) atIndex:1];
+                                [pe setBuffer:(gr.split_gu ? b_up : b_gu) offset:(gr.split_gu ? row * nf : (row * 2 + 1) * nf) atIndex:2];
+                                [pe setBuffer:b_h offset:row * nf atIndex:3];
+                                [pe dispatchThreads:MTLSizeMake(sa.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            }
+                        }
+                        bar(pe);
+                        for (size_t k = 0; k < n; ++k) {
+                            const size_t r0 = (size_t) start[px[k]];
+                            proj_bank(pe, gr.dn_type, hp.n_ff_exp, hp.n_embd, gr.dn_bank, (size_t) ps[k] * gr.dn_bytes,
+                                      b_h, r0 * nf, (int) by[px[k]].size(), b_y, r0 * nx);
+                            in_w1[order[at + k]] = 1; // done
+                        }
+                        [pe endEncoding];
+                        [pcb commit];
+                        finish(pcb);
+                    }
+                    if (broken) break;
+                } else if (use_2wave) {
                     const int32_t * smp = ecache.slot_map_ptr() + (size_t) il * hp.n_expert;
                     std::vector<size_t> w1_idx, w2_idx, miss_idx;
                     for (size_t i = 0; i < uniq.size(); ++i) {
@@ -2532,7 +2758,7 @@ public:
                         for (size_t k = 0; k < w1_idx.size(); ++k) { w1_ex[k] = uniq[w1_idx[k]]; in_w1[w1_idx[k]] = 1; }
                         const uint64_t m_b = st.misses;
                         const double t_i0 = prof ? now_s() : 0.0;
-                        ecache.fetch(rt, io, pf_fd, il, w1_ex.data(), (int) w1_ex.size(), w1_sl.data(), st);
+                        if (!ecache.need(il, w1_ex.data(), (int) w1_ex.size(), w1_sl.data(), st)) { breaks(ecache.error); break; }
                         if (prof) { pf_io += now_s() - t_i0; pf_misses += (int) (st.misses - m_b); }
                         for (size_t k = 0; k < w1_idx.size(); ++k) slots[w1_idx[k]] = w1_sl[k];
 
@@ -2576,7 +2802,6 @@ public:
                         }
                         [enc_w1 endEncoding];
                         [cb_w1 commit];
-                        st.n_cb++;
                     }
 
                     // Fetch Wave 2 from SSD while GPU executes Wave 1!
@@ -2586,15 +2811,16 @@ public:
                         for (size_t k = 0; k < w2_idx.size(); ++k) w2_ex[k] = uniq[w2_idx[k]];
                         const uint64_t m_b = st.misses;
                         const double t_i0 = prof ? now_s() : 0.0;
-                        ecache.fetch(rt, io, pf_fd, il, w2_ex.data(), (int) w2_ex.size(), w2_sl.data(), st);
+                        if (!ecache.need(il, w2_ex.data(), (int) w2_ex.size(), w2_sl.data(), st)) breaks(ecache.error); // wave 1 still runs
                         if (prof) { pf_io += now_s() - t_i0; pf_misses += (int) (st.misses - m_b); }
                         for (size_t k = 0; k < w2_idx.size(); ++k) slots[w2_idx[k]] = w2_sl[k];
                     }
-                    if (cb_w1) [cb_w1 waitUntilCompleted];
+                    if (cb_w1) finish(cb_w1);
+                    if (broken) break;
                 } else {
                     const uint64_t m_before = st.misses;
                     const double t_i0 = prof ? now_s() : 0.0;
-                    ecache.fetch(rt, io, pf_fd, il, uniq.data(), (int) uniq.size(), slots.data(), st, &io_ev, &io_cb);
+                    if (!ecache.need(il, uniq.data(), (int) uniq.size(), slots.data(), st)) { breaks(ecache.error); break; }
                     if (prof) { pf_io += now_s() - t_i0; pf_misses += (int) (st.misses - m_before); }
                 }
 
@@ -2624,7 +2850,6 @@ public:
                 const bool use_amx = !amx_list.empty();
 
                 id<MTLCommandBuffer> cb2 = [rt.queue commandBuffer];
-                if (io_ev > 0 && rt.ev_io) [cb2 encodeWaitForEvent:rt.ev_io value:io_ev];
                 id<MTLComputeCommandEncoder> enc2 = new_enc(cb2);
                 for (size_t i = 0; i < uniq.size(); ++i) {
                     if (in_w1[i] || is_amx[i]) continue;
@@ -2714,14 +2939,7 @@ public:
                     run_hc_combine(enc2, b_moe);
                     [enc2 endEncoding];
                     [cb2 commit];
-                    st.n_cb++;
-
-                    const double t_a0 = prof ? now_s() : 0.0;
-                    if (io_ev > 0 && rt.ev_io) {
-                        while (rt.ev_io.signaledValue < io_ev) std::this_thread::yield();
-                    }
                     const double t_a1 = prof ? now_s() : 0.0;
-                    if (prof) pf_io += t_a1 - t_a0;
                     const auto gu_to_f = ggml_get_type_traits(gr.gu_type)->to_float;
                     const auto up_to_f = ggml_get_type_traits(gr.up_type)->to_float;
                     const auto dn_to_f = ggml_get_type_traits(gr.dn_type)->to_float;
@@ -2763,7 +2981,7 @@ public:
                     ev_amx.signaledValue = amx_sig;
                     if (prof) pf_amx += now_s() - t_a1;
                     const double t_w0 = prof ? now_s() : 0.0;
-                    [cb2 waitUntilCompleted];
+                    if (!finish(cb2)) break;
                     if (prof) pf_cb2 += now_s() - t_w0;
                     if (dump) {
                         dump("L" + std::to_string(il) + ".out", (const float *) b_res_hc.contents, (size_t) T * hc_dim);
@@ -2787,14 +3005,15 @@ public:
                 const double t_c2b = prof ? now_s() : 0.0;
                 [enc2 endEncoding];
                 [cb2 commit];
-                [cb2 waitUntilCompleted];
-                st.n_cb++;
+                if (!finish(cb2)) break;
                 if (prof) pf_cb2 += now_s() - t_c2b;
                 if (dump) {
                     dump("L" + std::to_string(il) + ".out", (const float *) b_res_hc.contents, (size_t) T * hc_dim);
                 }
             }
+            } // autorelease pool of the layer
         }
+        if (broken) break;
 
         // 3. Finalize this chunk's CB (plus final HC head + LM head on the last chunk)
         if (fast_1cb) {
@@ -2824,6 +3043,29 @@ public:
             const double t_c1 = prof ? now_s() : 0.0;
             [enc1 endEncoding];
             [cb1 commit];
+            double last_done = 0;
+            for (const auto & rs : route_stops) {
+                const double t_w = now_s();
+                if (!reached(ev_route_go, rs.seq, cb1, opt_spin)) break; // it failed; finish() below says why
+                const double t_go = now_s();
+                st.t_route_wait += t_go - t_w;
+                if (last_done > 0) ecache.ahead.learn_gpu(t_go - last_done);
+                int ex[16];
+                int32_t * sl = (int32_t *) b_sel_slots.contents + (size_t) rs.il * hp.n_expert_used;
+                float   * wt = (float *)   b_sel_wts.contents   + (size_t) rs.il * hp.n_expert_used;
+                pick_experts((const float *) b_router.contents, ex, wt);
+                ecache.begin_layer(); // the layer before is over: its slots are free again
+                if (!broken && !ecache.need(rs.il, ex, hp.n_expert_used, sl, st)) breaks(ecache.error);
+                if (broken) for (int k = 0; k < hp.n_expert_used; ++k) { sl[k] = -1; wt[k] = 0.0f; } // let the chip run out
+                ev_route_done.signaledValue = rs.seq;
+                last_done = now_s();
+                if (prof) pf_io += last_done - t_go;
+                if (rs.next >= 0 && !broken) {
+                    float w[16];
+                    pick_experts((const float *) b_router_next.contents + (size_t) rs.next * hp.n_expert, ex, w);
+                    ecache.guess(rs.next, ex, read_ahead, st);
+                }
+            }
             if (!cpu_jobs.empty() || do_cpu_lm) {
                 cpu_pool.begin_active();
                 const int32_t * all_slots = (const int32_t *) b_sel_slots.contents;
@@ -2831,13 +3073,7 @@ public:
                 const size_t iq1m_rb_e = ggml_row_size(GGML_TYPE_IQ1_M, hp.n_embd);
                 const size_t iq1m_rb_f = ggml_row_size(GGML_TYPE_IQ1_M, hp.n_ff_exp);
                 for (const auto & job : cpu_jobs) {
-                    while (ev_cpu_go.signaledValue < job.seq) {
-#if defined(__aarch64__)
-                        __asm__ __volatile__("yield" ::: "memory");
-#else
-                        std::this_thread::yield();
-#endif
-                    }
+                    if (!reached(ev_cpu_go, job.seq, cb1, true)) break;
                     if (job.kind == 0) {
                         const auto & gr = ecache.groups[ecache.layers[job.il].group];
                         const int32_t * lslots = all_slots + (size_t) job.il * job.topk;
@@ -2865,15 +3101,8 @@ public:
                     ev_cpu_done.signaledValue = job.seq;
                 }
                 if (do_cpu_lm) {
-                    while (ev_lm.signaledValue < lm_ev) {
-#if defined(__aarch64__)
-                        __asm__ __volatile__("yield" ::: "memory");
-#else
-                        std::this_thread::yield();
-#endif
-                    }
-                    const bool skip_cpu_lm = spec_1cb && attempt < max_attempts &&
-                                             (*(volatile int32_t *) b_dom_miss_cnt.contents > 0);
+                    const bool skip_cpu_lm = !reached(ev_lm, lm_ev, cb1, true) || (spec_1cb && attempt < max_attempts &&
+                                             (*(volatile int32_t *) b_dom_miss_cnt.contents > 0));
                     if (!skip_cpu_lm) {
                         cpu_pool.run_q3k_lm_slice(
                             (const uint8_t *) res.contents + output.buf_off,
@@ -2883,9 +3112,9 @@ public:
                 }
                 cpu_pool.end_active();
             }
-            [cb1 waitUntilCompleted];
-            st.n_cb++;
+            const bool cb1_ok = finish(cb1);
             if (prof) pf_cb1 += now_s() - t_c1;
+            if (!cb1_ok || exact_1cb) break; // the logs below belong to the fast mode
 
             const int32_t n_dom = spec_1cb ? *(const int32_t *) b_dom_miss_cnt.contents : 0;
             const int32_t * hl = (const int32_t *) b_hit_log.contents;
@@ -2907,7 +3136,9 @@ public:
                     }
                 }
                 const double t_i0 = prof ? now_s() : 0.0;
-                ecache.fetch_multi(rt, io, gguf.fd_nocache, dom_batch, st);
+                std::vector<int32_t> dom_slots(dom_batch.size());
+                ecache.begin_layer();
+                if (!ecache.need(dom_batch, dom_slots.data(), st)) { breaks(ecache.error); break; }
                 if (prof) pf_io += now_s() - t_i0;
                 pf_need += (int) dom_batch.size();
                 pf_retries++;
@@ -2932,7 +3163,10 @@ public:
             break;
         }
         } // end attempt loop
+        if (broken) break;
         } // end chunk loop
+        ecache.settle();
+        if (broken) return step_lost(ple_sig_all);
 
         if (fast_1cb && !all_next_pf.empty()) {
             {
@@ -2966,14 +3200,12 @@ public:
             [enc endEncoding];
             [cb commit];
             if (do_cpu_lm) {
-                while (ev_lm.signaledValue < lm_ev) std::this_thread::yield();
-                cpu_pool.run_q3k_lm_slice(
+                if (reached(ev_lm, lm_ev, cb, true)) cpu_pool.run_q3k_lm_slice(
                     (const uint8_t *) res.contents + output.buf_off,
                     output.row_bytes, hp.n_embd, r_split, hp.n_vocab,
                     (const float *) b_cur.contents, 0.0f, (float *) b_logits.contents, true);
             }
-            [cb waitUntilCompleted];
-            st.n_cb++;
+            if (!finish(cb)) return step_lost(ple_sig_all);
             if (prof) pf_lm += now_s() - t_lm0;
             if (hybrid_dec && !hybrid_pf.empty()) {
                 {
@@ -2990,7 +3222,8 @@ public:
         tok_history.insert(tok_history.end(), tokens, tokens + T);
         n_past += T;
         st.tokens += (uint64_t) T;
-        if (kvp && !qsa_end()) return nullptr;
+        if (ple_failed) { breaks("the word table could not be read"); return step_lost(ple_sig_all); }
+        if (kvp && !qsa_end()) { broken = true; return nullptr; }
         const double t_end = now_s();
         st.t_total += t_end - t0;
         if (prof && T > 1) {
@@ -3013,7 +3246,7 @@ public:
             @autoreleasepool { // a long prompt makes hundreds of thousands of command encoders
                 out = eval_ubatch(tokens + off, chunk, want_logits && (off + chunk == n));
             }
-            if (kvp && kvp->failed()) return nullptr;
+            if (broken || (kvp && kvp->failed())) return nullptr;
         }
         return out;
     }
@@ -3032,20 +3265,48 @@ public:
             if (emb_cache_id[slot] == anchor_tok) {
                 ggml_fp16_to_fp32_row(emb_cache_val.data() + (size_t) slot * hp.n_embd, aemb.data(), hp.n_embd);
             } else {
-                gguf.read_rows_f32(tok_embd, &anchor_tok, 1, aemb.data(), 1.0f, &st.bytes_read);
+                if (!gguf.read_rows_f32(tok_embd, &anchor_tok, 1, aemb.data(), 1.0f, &st.bytes_read)) return {};
                 ggml_fp32_to_fp16_row(aemb.data(), emb_cache_val.data() + (size_t) slot * hp.n_embd, hp.n_embd);
                 emb_cache_id[slot] = anchor_tok;
             }
         } else {
-            gguf.read_rows_f32(tok_embd, &anchor_tok, 1, aemb.data(), 1.0f, &st.bytes_read);
+            if (!gguf.read_rows_f32(tok_embd, &anchor_tok, 1, aemb.data(), 1.0f, &st.bytes_read)) return {};
         }
         return dflash.draft(rt, res, output, b_logits, hp.n_vocab, hp.n_vocab_pad,
                             aemb.data(), anchor_tok, n_past, max_draft, p_min);
     }
 
+    // The same promise as eval_verify() without its kernels: one token after the other, all logits, and a rollback.
+    bool                 ver_steps = false;
+    std::vector<uint8_t> ver_copy;
+    std::vector<int32_t> ver_tokens;
+    std::vector<float>   ver_logits;
+    const float * verify_by_steps(const int32_t * tokens, int T) {
+        const int n0 = n_past;
+        ver_copy.resize(gdn_bak_bytes);
+        for (const auto & sl : gdn_bak_slices) memcpy(ver_copy.data() + sl.off, sl.buf.contents, sl.len);
+        ver_logits.resize((size_t) T * hp.n_vocab_pad);
+        for (int t = 0; t < T; ++t) @autoreleasepool {
+            const float * lg = eval_ubatch(tokens + t, 1, true);
+            if (!lg) return nullptr;
+            memcpy(ver_logits.data() + (size_t) t * hp.n_vocab_pad, lg, (size_t) hp.n_vocab_pad * sizeof(float));
+        }
+        ver_tokens.assign(tokens, tokens + T);
+        ver_n_past0 = n0; ver_T = T; ver_valid = true; ver_steps = true;
+        return ver_logits.data();
+    }
+    void rollback_steps(int n_keep) {
+        for (const auto & sl : gdn_bak_slices) memcpy(sl.buf.contents, ver_copy.data() + sl.off, sl.len);
+        n_past = ver_n_past0;
+        if (kvp) kvp->truncate(n_past);
+        tok_history.resize((size_t) n_past);
+        for (int t = 0; t < n_keep; ++t) @autoreleasepool { eval_ubatch(&ver_tokens[(size_t) t], 1, false); }
+    }
+
     // 1-CB Batched Speculative Verification (T=2..8) with GPU-blit state snapshot & batched Q3_K LM head!
     const float * eval_verify(const int32_t * tokens, int T) override {
-        if (T <= 0) return nullptr;
+        if (T <= 0 || broken) return nullptr;
+        ver_steps = false;
         if (T == 1) {
             ver_n_past0 = n_past;
             ver_T = 1;
@@ -3084,10 +3345,12 @@ public:
                 break;
             }
         }
-        if (!ok_batch) {
-            // Safe fallback: step-by-step (unlikely on Qwen4 IQ1_M)
-            return eval_ubatch(tokens, T, true);
-        }
+        // The batch kernels below choose from the experts in memory. In exact mode that would be other answers.
+        choose_routing();
+        if (!ok_batch || gpu_route_mode == 0) return verify_by_steps(tokens, T);
+        ecache.settle();
+        ecache.begin_layer();
+        ple_failed = false;
 
         const double t0 = now_s();
         const int hc_dim  = hp.hc * hp.n_embd;
@@ -3101,7 +3364,7 @@ public:
             b_ver_gdn_ba  = rt.buf((size_t) std::max(1, n_recr) * MAX_VERIFY_T * 2 * hp.ssm_dt_rank * sizeof(float));
         }
 
-        if (kvp && !qsa_begin(T)) return nullptr;
+        if (kvp && !qsa_begin(T)) { broken = true; return nullptr; }
         drain_prefetched();
         ver_n_past0 = n_past;
         ver_T       = T;
@@ -3125,8 +3388,8 @@ public:
             }
             if (!miss_toks.empty()) {
                 std::vector<float> mbuf(miss_toks.size() * hp.n_embd);
-                gguf.read_rows_f32_parallel(io, tok_embd, miss_toks.data(), (int) miss_toks.size(),
-                                            mbuf.data(), 1.0f, &st.bytes_read);
+                if (!gguf.read_rows_f32_parallel(io, tok_embd, miss_toks.data(), (int) miss_toks.size(),
+                                                 mbuf.data(), 1.0f, &st.bytes_read)) { breaks("no embeddings for the tokens"); return nullptr; }
                 for (size_t i = 0; i < miss_toks.size(); ++i) {
                     const int t = miss_pos[i];
                     const int32_t tid = miss_toks[i];
@@ -3136,8 +3399,9 @@ public:
                     emb_cache_id[slot] = tid;
                 }
             }
-        } else {
-            gguf.read_rows_f32_parallel(io, tok_embd, tokens, T, emb_tmp.data(), 1.0f, &st.bytes_read);
+        } else if (!gguf.read_rows_f32_parallel(io, tok_embd, tokens, T, emb_tmp.data(), 1.0f, &st.bytes_read)) {
+            breaks("no embeddings for the tokens");
+            return nullptr;
         }
         float * r_hc = (float *) b_res_hc.contents;
         for (int t = 0; t < T; ++t) {
@@ -3151,6 +3415,7 @@ public:
         // 2. Load T*16 Layer-2 PLE rows (async overlapped behind Layers 0 & 1 when SMOL_ASYNC_PLE=1!)
         const bool do_async_ple = opt_async_ple && !opt_skip_ple && hp.ple_layer >= 0 && ple_embd.ok();
         uint64_t ple_sig = load_ple_rows(tokens, T, do_async_ple);
+        const uint64_t ple_sig_all = ple_sig;
 
         auto bar = [&](id<MTLComputeCommandEncoder> e) {
             if (rt.use_concurrent) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -3616,22 +3881,14 @@ public:
         [cb commit];
         if (do_cpu_lm) {
             cpu_pool.begin_active();
-            while (ev_lm.signaledValue < lm_ev) {
-#if defined(__aarch64__)
-                __asm__ __volatile__("yield" ::: "memory");
-#else
-                std::this_thread::yield();
-#endif
-            }
-            cpu_pool.run_q3k_lm_batch(
+            if (reached(ev_lm, lm_ev, cb, true)) cpu_pool.run_q3k_lm_batch(
                 (const uint8_t *) res.contents + output.buf_off,
                 output.row_bytes, hp.n_embd, T, hp.n_vocab_pad,
                 r_split, hp.n_vocab, (const float *) b_cur.contents,
                 0.0f, (float *) b_logits.contents);
             cpu_pool.end_active();
         }
-        [cb waitUntilCompleted];
-        st.n_cb++;
+        if (!finish(cb)) return step_lost(ple_sig_all);
 
         // 5. Update LFU hits & enqueue background prefetch for misses
         const int32_t * hl = (const int32_t *) b_hit_log.contents;
@@ -3666,7 +3923,8 @@ public:
         tok_history.insert(tok_history.end(), tokens, tokens + T);
         n_past += T;
         st.tokens += (uint64_t) T;
-        if (kvp && !qsa_end()) return nullptr;
+        if (ple_failed) { breaks("the word table could not be read"); return step_lost(ple_sig_all); }
+        if (kvp && !qsa_end()) { broken = true; return nullptr; }
         const double t_end = now_s();
         st.t_total += t_end - t0;
         if (prof) {
@@ -3683,6 +3941,7 @@ public:
         ver_valid = false;
         if (n_keep < 0) n_keep = 0;
         if (n_keep > ver_T) n_keep = ver_T;
+        if (ver_steps) { if (n_keep < ver_T) rollback_steps(n_keep); return; }
         // Defer DFlash2 KV injection of accepted tokens [0..n_keep-1] into next draft CB!
         if (dflash.active && n_keep > 0) {
             dflash.defer_inject(n_keep, ver_n_past0);
@@ -3780,8 +4039,7 @@ public:
             [enc endEncoding];
         }
         [cb commit];
-        [cb waitUntilCompleted];
-        st.n_cb++;
+        finish(cb);
 
         n_past = ver_n_past0 + n_keep;
         if (kvp) kvp->truncate(n_past);

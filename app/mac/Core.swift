@@ -35,23 +35,14 @@ struct CoreAddress: Equatable {
     }
 }
 
-/// Sends to the core. Everything but the loudness arrives in the order it was sent. Main thread only.
+/// Sends to the core, in the order of `Outbox`. Main thread only.
 final class CoreClient {
     var address: CoreAddress?
     /// Words of the user that did not arrive.
     var onLost: (() -> Void)?
 
-    private struct Post {
-        let path: String
-        let body: [String: Any]
-        var then: (() -> Void)?
-        var tries = 0
-        var isPartial: Bool { path == "/heard" && body["final"] as? Bool == false }
-    }
-
     private let session: URLSession
-    private var waiting: [Post] = []
-    private var isSending = false
+    private var box = Outbox()
     private var isSendingLevel = false
 
     init() {
@@ -62,10 +53,11 @@ final class CoreClient {
 
     /// `then` is called once the core has taken it.
     func post(_ path: String, _ body: [String: Any] = [:], then: (() -> Void)? = nil) {
-        let post = Post(path: path, body: body, then: then)
-        // Of the words still being spoken only the newest matter.
-        if let last = waiting.last, last.isPartial, path == "/heard" { waiting.removeLast() }
-        waiting.append(post)
+        if let now = box.add(Outbox.Post(path, body, then: then)), let request = request(now.path, now.body) {
+            session.dataTask(with: request) { _, response, _ in
+                if let status = (response as? HTTPURLResponse)?.statusCode, (200..<300).contains(status) { now.then?() }
+            }.resume()
+        }
         sendNext()
     }
 
@@ -86,33 +78,25 @@ final class CoreClient {
     }
 
     private func sendNext() {
-        guard !isSending, !waiting.isEmpty else { return }
-        var post = waiting.removeFirst()
-        guard let request = request(post.path, post.body) else {
-            finished(post, arrived: false)
-            return
-        }
-        isSending = true
+        guard let post = box.next() else { return }
+        guard let request = request(post.path, post.body) else { return finished(post, arrived: false) }
         session.dataTask(with: request) { [weak self] _, response, error in
             guard let self else { return }
             // Only a refused connection is sure not to have reached the core.
-            if let error = error as? URLError, error.code == .cannotConnectToHost, post.tries < 5, post.path == "/say" {
-                post.tries += 1
-                let again = post
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-                    self.isSending = false
-                    self.waiting.insert(again, at: 0)
-                    self.sendNext()
+            if (error as? URLError)?.code == .cannotConnectToHost, post.tries < 5, post.path == "/say" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                    self?.box.again()
+                    self?.sendNext()
                 }
                 return
             }
-            self.isSending = false
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             self.finished(post, arrived: (200..<300).contains(status))
         }.resume()
     }
 
-    private func finished(_ post: Post, arrived: Bool) {
+    private func finished(_ post: Outbox.Post, arrived: Bool) {
+        box.finished()
         if arrived { post.then?() } else if post.path == "/say" { onLost?() }
         sendNext()
     }

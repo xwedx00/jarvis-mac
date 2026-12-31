@@ -12,12 +12,18 @@ The app accepts messages only from the main frame of `http://127.0.0.1:<port>`. 
 |---|---|
 | `{do: "talk", on: true}` (or without `on`) | like pressing the talk key: Jarvis falls silent, the microphone opens |
 | `{do: "talk", on: false}` or `{do: "stopTalking"}` | like letting go: what was said is sent. Under 0.3 s it is thrown away, so a tap on the ball can send `handsFree` afterwards |
+| `{do: "microphone", on?}` | `true` opens the microphone for one sentence; a pause ends it, sends it and closes the microphone. `false`: finished now, send it. Without `on` it toggles. Space pressed twice does this by itself |
+| `{do: "mute", on?}` | the microphone is off at once, and what was said until then is sent. Hands-free goes on when it is unmuted. Without `on` it toggles |
+| `{do: "cancel"}` | forgets what was just said and closes the microphone; Jarvis goes on speaking if it was interrupted. Good for Escape |
+| `{do: "standby", on}` | the microphone always runs, so that not even a word spoken together with the key is cut. Only the last half second is kept, in memory. Off by default, because macOS shows its orange dot then |
 | `{do: "handsFree", on: true \| false}` | the microphone stays open, a pause of 0.9 s ends a sentence. Without `on` it toggles |
 | `{do: "voices"}` | answers with `voices` |
 | `{do: "setVoice", id?, rate?, sample?}` | `id` from the list, `""` for the best one. `rate` 0.5 to 2, 1 is normal; without effect while `canChangeRate` is false. What is left out stays. `sample`: a sentence to try it with. Kept between starts |
 | `{do: "getModels"}` | downloads our own speech models (about 580 MB) and prepares them, which takes some minutes. What is there already is skipped. Watch `models`; a failure arrives as `problem`, and `getModels` tries again |
 | `{do: "openVoiceSettings", pane?}` | opens System Settings. `pane`: `"voices"` (default), `"microphone"`, `"speech"`, `"dictation"` |
 | `{do: "chooseWorkspace"}` | shows the folder dialog, answers with `workspace`. Nothing comes back when it is cancelled |
+| `{do: "chooseFile", for?}` | shows the file dialog, for example for a model file, answers with `file` |
+| `{do: "openLink", url}` | opens an `http` or `https` address in the browser. Ordinary links do that by themselves |
 | `{do: "state"}` | answers with `native` |
 
 ## App to page
@@ -29,8 +35,10 @@ The app calls `window.jarvisNative(event)`. Define it before the `load` event; r
 
 ```js
 { type: "native",
-  listening: false,        // it hears somebody now: the key is held, or hands-free noticed speech
-  handsFree: false,        // the microphone is open all the time
+  listening: false,        // it is the user's turn: the key is held, the microphone was opened, or hands-free noticed speech
+  handsFree: false,        // the microphone is open all the time, unless muted
+  muted: false,
+  standby: false,
   speaking: false,         // sentences are playing or about to
   voice: "phonon.Easton",  // the id in use, also when it was chosen by itself. "" when there is none
   voiceName: "Easton",
@@ -39,7 +47,8 @@ The app calls `window.jarvisNative(event)`. Define it before the `load` event; r
   canChangeRate: false,    // our own voices have one speed, those of the Mac can change it
   models: { speechIn: "ready", speechOut: "loading", progress: 0.42 },
   engines: { speechIn: "parakeet", speechOut: "apple" },   // who works right now
-  key: "⌥Space",           // the global key, "" when no key could be had
+  key: "⌥Space",           // the global keys, "" when a key could not be had
+  muteKey: "⌃⌥M",
   permission: { microphone: "unknown", speech: "unknown" },
   problem: null }          // or { text: "The microphone is not allowed.", pane: "microphone" }
 ```
@@ -61,8 +70,17 @@ again by itself when that changes. Joke voices are left out.
 
 **`workspace`**: `{ type: "workspace", workspace: "/Users/me/code" }`. The page sends it on with `POST /settings`; the app doesn't.
 
+**`file`**: `{ type: "file", file: "/Users/me/model.gguf", for: "" }`, with the `for` of the question.
+
+## Space
+
+The app listens for Space in the page before the page does. Twice within 350 ms opens the microphone, unless there is text in the field
+with the cursor or a button has the focus; blanks typed on the way are taken out again. The page never sees the second press. **It must
+not do anything at a short first press**, such as switching hands-free. Holding Space may still send `talk`.
+
 ## What the page does not have to do
 
+- `POST /mic`: the app tells the core when to stand still and when to go on.
 - `/heard`, `/say` after speaking, `/level` and the stop when the user speaks over Jarvis (`POST /stop`) come from the app.
   The page sees them as events like everybody else.
 - The window has no title bar, but its three buttons lie over the page: keep the top left 80 x 28 px empty. The top 28 px of the

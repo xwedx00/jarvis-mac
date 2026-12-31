@@ -57,16 +57,23 @@ public:
     void save_state(StateSnapshot & out) const;
     void restore_state(const StateSnapshot & in);
 
-    // Conversations on disk (qwen4exp with Options::kv_dir): BASE.kv and BASE.state.
-    // Give memory back, or take it again, while the engine runs (qwen4exp). Below about half of the starting size the
-    // engine stops skipping experts, so that answers stay right and only become slower. Returns the MiB in use now.
+    // Give memory back, or take it again, while the engine runs (qwen4exp). While few experts are in memory the engine
+    // reads every one that the model asks for ("exact"), so answers stay right and only become slower. Returns the MiB
+    // it takes now. A cache that has grown is filled little by little: by the next steps, and by idle_step().
     size_t set_cache_mib(size_t mib, std::string & err);
+    bool   idle_step();               // when nobody asks for anything: about 20 ms of filling. True: there is more to do.
+    bool   exact_routing() const;
+    // Called between two layers of a long prompt, when nothing runs on the graphics chip. set_cache_mib() is allowed there.
+    void   set_rest_hook(std::function<void()> fn);
 
+    // Conversations on disk (qwen4exp with Options::kv_dir): BASE.kv and BASE.state.
     bool save_session(const std::string & base, std::string & err);
     bool load_session(const std::string & base, std::string & err);
     const std::vector<int32_t> & history() const; // the tokens the engine holds now
 
     // Evaluate n tokens from current position; returns last token logits [n_vocab_pad] when want_logits is true.
+    // When the SSD or the graphics chip failed, pos() does not reach the end and every later call returns null too, until
+    // reset(), restore_state() or load_session().
     const float * eval(const int32_t * tokens, int n, bool want_logits);
     const float * step(int32_t token, bool want_logits) { return eval(&token, 1, want_logits); }
 

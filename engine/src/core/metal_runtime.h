@@ -156,6 +156,16 @@ struct MetalRuntime {
 
     struct MVParams { int nsg, nr0; size_t smem; bool row_grid; const char * suffix; };
 
+    // Every type that mv_params() knows. A file with another one is refused when it is opened.
+    static bool mv_ok(ggml_type t) {
+        switch (t) {
+            case GGML_TYPE_F32: case GGML_TYPE_F16: case GGML_TYPE_BF16: case GGML_TYPE_Q8_0: case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1:
+            case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_Q2_0: case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K:
+            case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K: case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ1_M: case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS:
+            case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS: return true;
+            default: return false;
+        }
+    }
     static MVParams mv_params(ggml_type t, int64_t ne00) {
         switch (t) {
             case GGML_TYPE_F32:     return {std::min(4, (int) (ne00 + 127) / 128), 2, 32 * 4 * 2, true,  (ne00 % 4 == 0) ? "_4" : ""};
