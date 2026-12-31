@@ -21,6 +21,47 @@ engine/  smol-metal with --kv-dir: Qwen 4, experts and context on the SSD, conve
 4. **Append only.** A conversation is only ever extended, byte for byte, so the engine reuses what it has read.
 5. **Never freeze the Mac.** When memory gets short the model gives way, not the computer.
 
+## The base (decided 31 December, 10:50)
+
+`core/ocb/` is a copy of the engine folder of [ocb](https://github.com/DanielOu1208/ocb) (MIT, commit e74da80), the port of OpenCode to Blood:
+sessions, tools, permissions, undo, subagents, compaction, skills, own commands, MCP, OpenCode's plugins, `opencode.json`. It is called inside the
+process with OpenCode's paths (`engine.serve(setup, calls, out, bell)`), without its terminal screen. Our own parts lie beside it in `core/src/`:
+HTTP and events, scheduler and freezing, journal and jobs, guard, engine keeper, models, memory of the assistant, speech, settings. Changes inside
+`core/ocb/` are kept small and listed in `core/ocb/CHANGES.md`, so that newer versions can be taken over.
+
+What must differ from OpenCode: a system text and tool descriptions under 900 tokens together (a profile of our own, the original stays selectable), no
+titles or summaries asked from the model on the side, one model call at a time through our scheduler, and everything stands still when somebody speaks.
+
+**Plugins.** Everything beyond the base is a plugin of one of four kinds, all in `~/.jarvis/plugins/<name>/` with a `plugin.json` (name, version, what it adds, what it may
+do): a skill (text), an MCP server, an OpenCode plugin (JavaScript, runs only when Bun or Node is there), or a program that speaks one JSON line per call.
+They start with the first use, stop after 5 idle minutes and can be switched on and off in the settings while running.
+
+## Two models
+
+| | Qwen 4 35B-A3B | Dory 2.0 4B |
+|---|---|---|
+| Engine | `engine/` (smol-metal, ours) | llama.cpp, branch of NVIDIA's pull request 32766, pinned at c7a2009 |
+| File | IQ1_M, 21.8 GB, experts from the SSD | LoopSafe V3, 2.0 or 2.8 GiB, entirely in memory |
+| Good at | everything hard, knowledge, long tasks | small tasks, tools, sums, talking while the Mac is busy; English only |
+| Costs | about 5 GB, much reading from the SSD | about 2.5 to 3.3 GB, no SSD |
+
+- Only one of them is loaded at a time. A change costs saving the talk, unloading, loading and reading a hand-over of at most 1,500 tokens that the program writes
+  (task, state, last messages, open calls), not the model.
+- **When Dory takes over** (each a setting): the guard wants Qwen's memory for builds; Qwen is asleep and something small is asked; the user chooses it. **When not:** a task that
+  failed once with Dory, other languages, long texts over 8,000 tokens, or a job marked as hard. Qwen checks Dory's changes to files when it is back.
+- **Loops** are chosen when Dory is loaded: 2 as the default, 1 when the processor or the battery is short, 4 for a single hard question. Measured by NVIDIA: from one to
+  four loops SWE-bench Verified goes from 47.1 to 65.5, and answers get 34 to 44 % shorter.
+- The screen always says which model speaks.
+- **Models are data:** `~/.jarvis/models.json` lists what is there: name, family (`qwen4moe`, `dory2`, `gguf`), file, source, checksum, engine, options. `jarvis models add|list|use|remove|check|prompt`
+  and the same in the app. Any GGUF of the Qwen 4 35B-A3B shape runs in our engine, everything else that llama.cpp can read runs there.
+
+## Speaking stops the world
+
+`POST /mic {open}` from the app. On open, within 50 ms: the scheduler gives no more turns, Qwen's engine holds after the present token (`/v1/memory {"hold": true}`; it must
+not be stopped with a signal, because the graphics chip waits for one of its threads), llama.cpp and all tools of agents get `SIGSTOP` by process group. On close or mute: `SIGCONT`
+and `hold: false` in reverse order, and what was said becomes the next turn. After 120 s of silence with an open microphone the work goes on by itself.
+Dev servers the user is looking at are not stopped (setting).
+
 ## The conversation
 
 The user has one conversation, with `main` (Jarvis). It has no sessions to choose from. What Jarvis knows about the user and

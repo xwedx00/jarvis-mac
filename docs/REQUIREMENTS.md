@@ -28,3 +28,17 @@ The machine is fixed: a 13-inch MacBook Pro with M1 and 8 GB. The language model
 11. **Levers for the owners.** A settings page where they can trade speed against quality and tokens, set the thresholds, decide whether the model
     slows down or stops while builds run, and optionally let a small model of about 4B answer small tasks.
 12. **The screen has to be redone.** The first version looks generic. Study good designs first.
+
+## Added on 31 December, 10:40
+
+13. **A small second model, on by default:** NVIDIA Nemotron Labs Dory 2.0 4B (22 December 2026), which runs a shared block of layers one to four times per token. It
+    takes over when Qwen 4 is put to sleep and answers small things. It comes with the installer. The assistant has to know when to use it, with how many
+    loops, and when not. It can be switched off. (This replaces "one language model only".)
+14. **One installer** that checks the Mac, fetches, builds and sets up everything, and checks itself. Large models are chosen: by family, by Hugging Face address, by file, or by
+    a text to give to a coding agent. Fine-tuned versions of Qwen 4 must work as well. A finished Mac package if possible.
+15. **Everything the command line can do, the app can do.** All parameters of the engines and of the harness on settings pages, each with a "?" that leads to its explanation.
+16. **Documented so that Claude or Qwen can change it:** where a thing is, why it is there, why it was built like this.
+17. **Speaking comes first.** Space twice, or the hot key: at that moment the models and all running work stand still, the voice models get the Mac, and there is no noticeable
+    delay. When the person has finished or mutes the microphone, everything goes on where it was.
+18. **OpenCode's harness in Blood is the base,** and plugins as in DeepSeek Harness are the way to extend it.
+19. The look: a unique voice assistant, not a fantasy film. Useful first, beautiful at the same time.
