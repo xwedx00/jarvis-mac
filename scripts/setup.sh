@@ -1,76 +1,92 @@
 #!/usr/bin/env bash
-# Installs everything into ~/.jarvis and ~/Applications/Jarvis.app. Safe to run again: finished steps are skipped,
-# an interrupted download goes on where it stopped. One step alone: scripts/setup.sh engine
+# Installs everything into ~/.jarvis and ~/Applications/Jarvis.app. Safe to run again: what is there and right is skipped,
+# downloads go on where they stopped. Single steps:  scripts/setup.sh engine core
+# Written for the bash 3.2 and the BSD tools of macOS.
 set -euo pipefail
-cd "$(dirname "$0")/.."; ROOT=$PWD; . scripts/versions.sh
-H=${JARVIS_HOME:-$HOME/.jarvis}; M=$H/models; B=$H/bin
-say() { printf '\n== %s\n' "$*"; }
-die() { printf 'STOP: %s\n' "$*" >&2; exit 1; }
+cd "$(dirname "$0")/.."; . scripts/versions.sh
+H=${JARVIS_HOME:-$HOME/.jarvis}; B=$H/bin; A=$HOME/Applications/Jarvis.app; LOG=$H/logs/setup.log
+YES=0; BIG=; SMALL=dory; VOICE=1; SOURCE=0; STEPS=
+while [ $# -gt 0 ]; do case $1 in
+  --yes|-y) YES=1;; --big) BIG=$2; shift;; --small) SMALL=$2; shift;; --no-voice) VOICE=0;; --from-source) SOURCE=1;;
+  -h|--help) sed -n '2,4p' "$0"; exit 0;; -*) echo "Unknown option $1" >&2; exit 2;; *) STEPS="$STEPS $1";; esac; shift; done
+mkdir -p "$B" "$H/models" "$H/logs"; chmod 700 "$H"
+say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
+die() { printf '\nSTOP: %s\n' "$*" >&2; exit 1; }
+# Runs a long step quietly; its whole output is in the log, the end of it is shown when it fails.
+quiet() { local name=$1; shift; printf '  %s ... ' "$name"; local t=$SECONDS
+  if "$@" >>"$LOG" 2>&1; then echo "done ($((SECONDS - t)) s)"; else echo "failed"; tail -25 "$LOG" >&2; die "$name failed. The whole log: $LOG"; fi; }
+# Puts a new folder or file in place in one step; what was there before goes to ~/.jarvis/bin/old until the next time.
+place() { local from=$1 to=$2 old; old=$B/old/$(basename "$to"); mkdir -p "$B/old"
+  rm -rf "${old:?}" "${to:?}.new"; cp -R "$from" "$to.new"; [ ! -e "$to" ] || mv "$to" "$old"; mv "$to.new" "$to"; }
 
 check() {
-  say "Checking this Mac"
+  say "1. Checking this Mac"
+  local os free ram; os=$(sw_vers -productVersion); ram=$(( $(sysctl -n hw.memsize) / 1073741824 ))
   [ "$(uname -sm)" = "Darwin arm64" ] || die "this needs a Mac with Apple Silicon"
-  [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 15 ] || die "macOS 15 or newer is needed, this is $(sw_vers -productVersion)"
-  xcode-select -p >/dev/null 2>&1 || die "the command line tools are missing: run  xcode-select --install  and start again"
-  command -v cmake >/dev/null || { command -v brew >/dev/null && brew install cmake; } || die "cmake is missing: brew install cmake"
-  mkdir -p "$M" "$B"; chmod 700 "$H"
-  local need=30 have; [ -f "$M/$MODEL_FILE" ] && need=8
-  have=$(df -g "$H" | awk 'NR==2{print $4}')
-  [ "$have" -ge "$need" ] || die "$need GB of free disk space are needed, $have GB are free"
-  echo "$(sysctl -n machdep.cpu.brand_string), $(( $(sysctl -n hw.memsize) / 1073741824 )) GB, macOS $(sw_vers -productVersion), $have GB free"
-}
-
-model() {
-  say "Model: $MODEL_FILE (21.8 GB)"
-  local f="$M/$MODEL_FILE" u="https://huggingface.co/$MODEL_REPO/resolve/main/$MODEL_FILE"
-  if [ ! -f "$f" ]; then
-    for try in 1 2 3 4 5 6 7 8; do
-      curl -fL --retry 5 --connect-timeout 20 -C - -o "$f.part" "$u" && break
-      [ "$(stat -f %z "$f.part" 2>/dev/null || echo 0)" = "$MODEL_BYTES" ] && break
-      [ "$try" = 8 ] && die "the download failed eight times; run this again, it goes on where it stopped"
-      sleep 10
-    done
-    echo "Checking the file"
-    [ "$(shasum -a 256 "$f.part" | cut -d' ' -f1)" = "$MODEL_SHA256" ] || { mv "$f.part" "$f.bad"; die "the file is damaged (kept as $f.bad); delete it and run this again"; }
-    mv "$f.part" "$f"
+  [ "${os%%.*}" -ge 15 ] || die "macOS 15 or newer is needed, this is $os"
+  xcode-select -p >/dev/null 2>&1 || die "Apple's command line tools are missing. Run  xcode-select --install  and start this again"
+  free=$(df -g "$H" | awk 'NR==2{print $4}')
+  [ "$free" -ge 12 ] || die "12 GB of free disk space are needed without a large model, $free GB are free"
+  echo "  $(sysctl -n machdep.cpu.brand_string), $ram GB of memory, macOS $os, $free GB of disk space free"
+  if ! command -v cmake >/dev/null; then
+    if command -v brew >/dev/null; then quiet "Installing cmake" brew install cmake
+    else quiet "Fetching cmake" scripts/get_cmake.sh; fi
   fi
-  tmutil addexclusion "$M" 2>/dev/null || true   # Time Machine need not copy it
-  echo "$f"
+}
+PATH=$PWD/.tools/cmake/bin:$PATH
+
+# A finished build from GitHub saves about 15 minutes of compiling. It is only used when its checksum is right.
+ready() {
+  [ "$SOURCE" = 0 ] && [ -f scripts/release.txt ] || return 1
+  local url sum f=$H/logs/ready.tar.gz; read -r url sum < scripts/release.txt
+  if curl -fsSL --retry 3 -o "$f" "$url" && [ "$(shasum -a 256 "$f" | cut -d' ' -f1)" = "$sum" ]; then
+    mkdir -p build/dist; tar -xzf "$f" -C build/dist; rm -f "$f"; return 0; fi
+  echo "  no finished build could be fetched, building here instead"; return 1
 }
 
-engine() {
-  say "Engine"
-  scripts/build_engine.sh
-  rm -rf "$B/engine.new"; cp -R build/dist/engine "$B/engine.new"; rm -rf "$B/engine"; mv "$B/engine.new" "$B/engine"
-}
-
-pack() {
-  # The experts that are used most, side by side in one file: faster start and faster reading.
-  say "Expert pack"
-  local f="$M/$MODEL_FILE" p; p="${f%.gguf}-hot128.q4pack"
-  [ -f "$p" ] && { echo "$p"; return; }
-  [ -f "$f" ] || die "the model is missing: scripts/setup.sh model"
-  echo "Measuring which experts are used, then writing them. Close large programs; this takes some minutes."
-  "$B/engine/bin/smol-bench" "$f" --mode calib --calib-out "$M/calib.bin" --cache-mib 2800
-  "$B/engine/bin/smol-repack" "$f" --calib "$M/calib.bin" --top-k 128 --out "$p.part"
-  mv "$p.part" "$p"
-}
-
+engine() { [ -n "${READY:-}" ] || quiet "Building the engine for Qwen 4 (about 5 min)" scripts/build_engine.sh; place build/dist/engine "$B/engine"; }
+dory()   { [ -n "${READY:-}" ] || quiet "Building the engine for the small model (about 6 min)" scripts/build_dory.sh; place build/dist/dory "$B/dory"; }
 core() {
-  say "Core"
-  scripts/get_blood.sh >/dev/null
-  scripts/build_core.sh
-  mkdir -p "$B"; cp build/dist/jarvis-core "$B/jarvis-core.new"; mv -f "$B/jarvis-core.new" "$B/jarvis-core"
-  rm -rf "$B/screen.new"; cp -R screen "$B/screen.new"; rm -rf "$B/screen"; mv "$B/screen.new" "$B/screen"
+  if [ -z "${READY:-}" ]; then
+    quiet "Fetching the Blood compiler (150 MB)" scripts/get_blood.sh
+    quiet "Building the core" scripts/build_core.sh
+  fi
+  place build/dist/jarvis-core "$B/jarvis-core"; place screen "$B/screen"; ln -sf jarvis-core "$B/jarvis"
+  mkdir -p "$HOME/.local/bin"; ln -sf "$B/jarvis" "$HOME/.local/bin/jarvis"
 }
+app() { [ -n "${READY:-}" ] || quiet "Building the app (about 4 min)" app/build.sh; mkdir -p "$HOME/Applications"; place build/dist/Jarvis.app "$A"; }
+programs() { say "2. Programs"; if ready; then READY=1; echo "  finished build fetched and checked"; fi; engine; dory; core; app; }
 
-app() {
-  say "App"
-  app/build.sh
-  mkdir -p "$HOME/Applications"; rm -rf "$HOME/Applications/Jarvis.app.new"
-  cp -R build/dist/Jarvis.app "$HOME/Applications/Jarvis.app.new"
-  rm -rf "$HOME/Applications/Jarvis.app"; mv "$HOME/Applications/Jarvis.app.new" "$HOME/Applications/Jarvis.app"
+voice() {
+  [ "$VOICE" = 1 ] || return 0
+  say "3. Voice models (about 580 MB)"; "$A/Contents/MacOS/Jarvis" --get-models || die "the voice models are not complete; run  scripts/setup.sh voice  again"
 }
+small() {
+  [ "$SMALL" != none ] || return 0
+  [ "$SMALL" != dory ] || SMALL=$SMALL_MODEL
+  say "4. Small model: NVIDIA Dory 2.0 4B (2.2 GB)"; "$B/jarvis" models add "$SMALL" --as small
+}
+big() {
+  say "5. Large model"
+  if [ -z "$BIG" ] && [ "$YES" = 0 ]; then
+    cat <<'T'
+  1  Qwen 4 35B-A3B, 21.8 GB: the choice for 8 GB
+  2  another file from Hugging Face, for example a fine-tuned Qwen 4 (repo:file.gguf)
+  3  a file that is on this Mac already
+  4  show a text for a coding agent that fetches a model for me
+  5  none now (Jarvis starts with the small model; add one later in the app or with: jarvis models add)
+T
+    printf '  Your choice [1]: '; read -r c; case ${c:-1} in
+      1) BIG=qwen4;; 2|3) printf '  Address or file: '; read -r BIG;; 4) "$B/jarvis" models prompt; BIG=none;; *) BIG=none;; esac
+  fi
+  case ${BIG:-none} in none) echo "  none"; return 0;; qwen4) BIG=$BIG_MODEL;; esac
+  "$B/jarvis" models add "$BIG" --as big
+  pack
+}
+# The experts that are used most, side by side in one file: faster start and reading. Needs the large model once.
+pack() { quiet "Preparing the large model (some minutes, please close large programs)" "$B/jarvis" models prepare; }
+selftest() { say "6. Checking everything"; scripts/doctor.sh --deep; }
 
-if [ $# -gt 0 ]; then for s in "$@"; do case $s in check|model|engine|pack|core|app) "$s";; *) die "unknown step $s";; esac; done
-else check; engine; core; app; model; pack; scripts/doctor.sh; echo; echo "Ready: open ~/Applications/Jarvis.app and press Option-Space."; fi
+if [ -n "$STEPS" ]; then for s in $STEPS; do case $s in check|programs|engine|dory|core|app|voice|small|big|pack|selftest) $s;; *) die "unknown step $s";; esac; done; exit 0; fi
+check; programs; voice; small; big; selftest
+say "Ready."; echo "  Open ~/Applications/Jarvis.app and press space twice, or Option-Space anywhere. In the terminal: jarvis --help"

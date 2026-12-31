@@ -1,0 +1,21 @@
+# Started by a tag v*: builds everything on a Mac and publishes one archive that install.sh uses instead of compiling.
+name: release
+on: {push: {tags: ["v*"]}}
+permissions: {contents: write}
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/build_engine.sh
+      - run: scripts/build_dory.sh
+      - run: scripts/get_blood.sh && scripts/build_core.sh
+      - run: app/build.sh
+      - name: Pack and publish
+        env: {GH_TOKEN: "${{ github.token }}", TAG: "${{ github.ref_name }}"}
+        run: |
+          F=jarvis-$TAG-macos-arm64.tar.gz
+          tar -czf "$F" -C build/dist engine dory jarvis-core Jarvis.app
+          S=$(shasum -a 256 "$F" | cut -d' ' -f1)
+          gh release create "$TAG" "$F" --title "Jarvis $TAG" --notes "For scripts/release.txt: https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$F $S"
