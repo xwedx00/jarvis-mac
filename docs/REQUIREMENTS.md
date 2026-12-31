@@ -42,3 +42,9 @@ The machine is fixed: a 13-inch MacBook Pro with M1 and 8 GB. The language model
     delay. When the person has finished or mutes the microphone, everything goes on where it was.
 18. **OpenCode's harness in Blood is the base,** and plugins as in DeepSeek Harness are the way to extend it.
 19. The look: a unique voice assistant, not a fantasy film. Useful first, beautiful at the same time.
+
+## Added on 31 December, 12:00
+
+20. **Character:** a very sophisticated joker. Witty, puns, plain words, always respectful and loyal. Reacts to everything with a little something, sometimes only a laugh.
+    Finds a way instead of saying no.
+21. **Voice:** the kind of voice that a film butler of a machine has: calm, British, dry. A licensed voice, not a copy of a real actor.
