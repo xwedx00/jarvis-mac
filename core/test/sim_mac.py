@@ -152,8 +152,8 @@ def test_models(program):
         h = subprocess.Popen([sys.executable, __file__, "hub"], stdout=subprocess.PIPE, text=True)
         try:
             url = f"http://127.0.0.1:{h.stdout.readline().strip()}"
-            env = {**os.environ, "JARVIS_HOME": home, "JARVIS_HF": url}
-            env.pop("HF_TOKEN", None)
+            env = {**os.environ, "JARVIS_HOME": home, "JARVIS_HF": url, "HOME": top}
+            env.pop("HF_TOKEN", None), env.pop("HF_HOME", None)
             done = [0]
 
             def run(code, *args, has="", more={}):
@@ -178,13 +178,15 @@ def test_models(program):
             run(1, "models", "add", "o/q:nope.gguf", has="o/q:m-Q8.gguf")
             run(1, "models", "add", "o/split", has="split")
             run(1, "models", "add", "o/none", has="-GGUF")
-            run(1, "models", "add", "o/gone", has="doesn't exist")
+            run(1, "models", "add", "o/gone", has="I can't find o/gone on Hugging Face")
             run(1, "models", "add", "o/bad", has="damaged")
             assert there("models/x.gguf.bad") and not there("models/x.gguf")
             run(1, "models", "add", "o/shape", has="another size")
             assert not there("models/w.gguf") and not there("models/w.gguf.part")
             run(1, "models", "add", "o/login", has="HF_TOKEN")
-            run(0, "models", "add", "o/login", has="To use it", more={"HF_TOKEN": "abc"})
+            os.makedirs(top + "/user/.cache/huggingface")
+            with open(top + "/user/.cache/huggingface/token", "w") as f: f.write("abc\n")
+            run(0, "models", "add", "o/login", has="To use it", more={"HOME": top + "/user"})
             run(0, "models", "add", "o/large")
             run(0, "models", "add", url + "/o/q/m-Q8.gguf")
             run(1, "models", "use", "m-Q8", "--as", "small", has="only be the large")

@@ -109,10 +109,31 @@ priv fn Core.patience(c: Core, i: u64) -> u64 { if c.patience_ms > 0 { c.patienc
 
 priv fn writes(p: str, words: Vec<str>) -> bool {
     if p is "rm" | "rmdir" | "unlink" | "mv" | "cp" | "touch" | "mkdir" | "tee" | "dd" | "truncate" | "ln" | "chmod" | "chown" | "install" | "rsync" | "patch" | "shred" | "unzip" | "sponge" | "mkfifo" { return true }
-    if p is "sed" | "perl" | "ruby" { return words.any({ w => w.starts_with("-i") || w.starts_with("-pi") || w.starts_with("--in-place") }) }
-    if p == "tar" { return words.any({ w => w.starts_with("x") || w.starts_with("-x") || w.contains("extract") }) }
-    if p == "git" { return words.any({ w => w is "commit" | "checkout" | "reset" | "apply" | "stash" | "merge" | "rebase" | "pull" | "add" | "clean" | "restore" | "switch" | "rm" | "mv" | "cherry-pick" | "revert" | "init" | "am" }) }
+    if p is "gzip" | "gunzip" | "bzip2" | "bunzip2" | "xz" | "unxz" | "wget" | "mktemp" | "ditto" | "split" { return true }
+    if p is "sed" | "perl" | "ruby" { return words.any({ w => (w.starts_with("-") && !w.starts_with("--") && w.contains("i")) || w.starts_with("--in-place") }) }
+    if p == "tar" { return words.any({ w => (w.starts_with("-") && !w.starts_with("--") && w.contains("x")) || w.contains("extract") }) || (words.len() > 1 && words[1].contains("x") && !words[1].contains(".") && !words[1].contains("/")) }
+    if p == "curl" { return words.any({ w => (w.starts_with("-") && !w.starts_with("--") && (w.contains("o") || w.contains("O"))) || w.starts_with("--output") || w.starts_with("--remote-name") }) }
+    if p == "sort" { return words.any({ w => w.starts_with("-o") || w.starts_with("--output") }) }
+    // Programs that put text into another form.
+    if words.any({ w => w is "--write" | "--fix" | "-w" }) && !(p is "grep" | "rg" | "diff" | "wc") { return true }
+    if p == "git" { return words.any({ w => w is "commit" | "checkout" | "reset" | "apply" | "stash" | "merge" | "rebase" | "pull" | "add" | "clean" | "restore" | "switch" | "rm" | "mv" | "cherry-pick" | "revert" | "init" | "am" | "config" | "fetch" | "worktree" | "update-ref" | "gc" | "prune" | "-D" | "-d" | "--delete" }) || (words.len() > 2 && words.contains("tag")) }
     if p is "npm" | "pnpm" | "yarn" | "bun" | "pip" | "pip3" | "brew" | "cargo" { return words.any({ w => w is "install" | "i" | "ci" | "add" | "remove" | "uninstall" | "update" | "upgrade" | "init" | "fmt" | "fix" }) }
+    false
+}
+
+priv fn leads_out(t: str, workspace: str) -> bool {
+    if t.starts_with("/dev/") || t.starts_with("/tmp/") || t.starts_with("/private/tmp/") { return t.contains("/../") }
+    (t.starts_with("/") && !is_inside(t, workspace)) || t.starts_with("~") || t.starts_with("$$") || t.starts_with("../") || t.contains("/../") || t == ".."
+}
+
+/// Whether a command openly writes outside the workspace. Where there is a fence it stops all of that; without one this is
+/// a net for mistakes.
+pub fn writes_outside(command: str, workspace: str) -> bool {
+    for s in read_line(command).parts {
+        for t in s.targets { if leads_out(t.text, workspace) { return true } }
+        let words = [w.text.clone() for w in unwrapped(s)]
+        if words.len() > 1 && writes(leaf(words[0]), words) && words.slice(1, words.len()).any({ w => leads_out(w, workspace) }) { return true }
+    }
     false
 }
 
@@ -121,13 +142,20 @@ priv fn writes(p: str, words: Vec<str>) -> bool {
 pub fn changes_something(command: str) -> str {
     let line = read_line(command)
     for s in line.parts {
-        for t in s.targets { if !(t.text.starts_with("/dev/") || t.text.starts_with("/tmp/") || t.text.starts_with("/private/tmp/")) { return "it writes to ${t.text}" } }
-        let words = [w.text.clone() for w in s.words]
-        while words.len() > 1 && is_starter(leaf(words[0])) { let _ = words.remove(0) ?? ""; while words.len() > 1 && (words[0].starts_with("-") || words[0].contains("=")) { let _ = words.remove(0) ?? "" } }
+        for t in s.targets { if t.text.contains("..") || !(t.text.starts_with("/dev/") || t.text.starts_with("/tmp/") || t.text.starts_with("/private/tmp/")) { return "it writes to ${t.text}" } }
+        let all = unwrapped(s)
+        let words = [w.text.clone() for w in all]
         if words.is_empty() { continue }
         let p = leaf(words[0])
         if writes(p, words) { return "`$p` changes files" }
-        if is_shell(p) { for k in 1..words.len() { if words[k - 1] == "-c" && words[k] != command { let inner = changes_something(words[k]); if !inner.is_empty() { return inner } } } }
+        let told = if is_shell(p) { told_to_run(all) } else if p == "eval" { std.text.join(words.slice(1, words.len()), " ") } else { "" }
+        if !told.is_empty() && told != command { let inner = changes_something(told); if !inner.is_empty() { return inner } }
+        if p == "find" {
+            if words.any({ w => w.starts_with("-fprint") || w == "-delete" }) { return "`find` changes files" }
+            if words.find_index({ w => w is "-exec" | "-execdir" | "-ok" | "-okdir" }) is .Some(k) && k + 1 < words.len() { let inner = words.slice(k + 1, words.len()); if writes(leaf(inner[0]), inner) { return "`${inner[0]}` changes files" } }
+        }
     }
+    // What stands in `"$(...)"` or behind `<<` isn't among the parts.
+    if line.hidden { for w in names_in(command) { if w is "rm" | "mv" | "cp" | "touch" | "mkdir" | "tee" | "dd" | "truncate" | "ln" | "chmod" { return "`$w` changes files" } } }
     ""
 }

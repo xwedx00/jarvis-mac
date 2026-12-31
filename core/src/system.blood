@@ -14,6 +14,10 @@ shareable extern service Kernel {
     @target(os: "macos")
     fn usage(pid: i32, flavor: i32, @ptr mut into: [u8]) -> i32 = "proc_pid_rusage";
     @target(os: "macos")
+    fn descriptors(pid: i32, flavor: i32, arg: u64, @ptr mut into: [u8], size: i32) -> i32 = "proc_pidinfo";
+    @target(os: "macos")
+    fn descriptor(pid: i32, fd: i32, flavor: i32, @ptr mut into: [u8], size: i32) -> i32 = "proc_pidfdinfo";
+    @target(os: "macos")
     fn timebase(@ptr mut into: [u8]) -> i32 = "mach_timebase_info";
     @target(os: "macos")
     fn notify_open(name: std.ffi.CStr, mut token: i32) -> u32 = "notify_register_check";
@@ -386,6 +390,57 @@ priv fn Sensor.read_linux(mut s: Sensor, mut r: Readings) needs { World } {
         if l.starts_with("full") && stalled > 20.0 { r.pressure = .Critical } else if l.starts_with("some") && stalled > 10.0 && r.pressure == .Normal { r.pressure = .Warning }
     }
     for d in std.sys.Fs.list("/sys/class/power_supply") ?? [] { if read_or_empty("/sys/class/power_supply/${d.name}/status").trim() == "Discharging" { r.battery = true } }
+}
+
+/// Whether a process of this group waits for connections at a port of this computer. So nothing is ever said to a program
+/// that only happens to sit where the engine was expected.
+pub fn group_listens(group: i32, port: u64) -> bool needs { World } {
+    if group <= 1 { return false }
+    let pids = (Sensor {}).pids(group, if std.os.macos() { [] } else { linux_groups() })
+    if std.os.target() is .MacOs { return pids.any({ pid => mac_listens(pid, port) }) }
+    let inodes = [i.clone() for i in linux_listeners(port)]
+    !inodes.is_empty() && pids.any({ pid => (std.sys.Fs.list("/proc/$pid/fd") ?? []).any({ e => inodes.contains(std.sys.Fs.read_link("/proc/$pid/fd/${e.name}") ?? "") }) })
+}
+
+/// Offsets from `struct proc_fdinfo` and `struct socket_fdinfo` in Apple's sys/proc_info.h, computed by a compiler for arm64
+/// macOS: the kind of socket at 256 (2 is TCP), the port in network order at 268, the state at 344 (1 is listening).
+priv fn mac_listens(pid: i32, port: u64) -> bool needs { World } {
+    if !(std.os.target() is .MacOs) { return false }
+    let list: Vec<u8> = Vec.filled(65_536, 0)
+    let size = Kernel.descriptors(pid, 1, 0, mut list, 65_536)
+    let i: u64 = 0
+    while size > 0 && (i + 1) * 8 <= size.to_u64() {
+        let (fd, kind) = (std.bytes.load_u32_le(list, i * 8).to_i32(), std.bytes.load_u32_le(list, i * 8 + 4))
+        i += 1
+        if kind != 2 { continue }
+        let info: [u8; 792] = [0; 792]
+        if Kernel.descriptor(pid, fd, 3, mut info, 792) < 792 || std.bytes.load_u32_le(info, 256) != 2 || std.bytes.load_u32_le(info, 344) != 1 { continue }
+        if info[268].to_u64() * 256 + info[269].to_u64() == port { return true }
+    }
+    false
+}
+
+/// The sockets that listen at a port, in the words of /proc/PID/fd.
+priv fn linux_listeners(port: u64) -> Vec<str> needs { World } {
+    let out: Vec<str> = []
+    let hex = std.text.ascii_lower_str(std.text.to_hex([(port / 256).to_u8(), (port % 256).to_u8()]))
+    for file in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        for l in read_or_empty(file).split("\n") {
+            let w = [x.clone() for x in l.split(" ") if !x.is_empty()]
+            if w.len() > 9 && w[3] == "0A" && std.text.ascii_lower_str(w[1]).ends_with(":$hex") { out.push("socket:[${w[9]}]") }
+        }
+    }
+    out
+}
+
+/// Whether nobody listens at a port of this computer. Without `reuse` a port that was in use a moment ago doesn't count as free.
+pub fn port_is_free(port: u64, reuse: bool) -> bool needs { std.sys.Net } {
+    let here = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port.to_u16())
+    match move (try std.sys.Net.listen(here, std.sys.ListenOptions { reuse_addr: reuse, backlog: 1 })) {
+        .Ok(fd) => { std.sys.Net.close_quiet(move fd); true },
+        // Only "in use" counts. A port that we may not use at all is the engine's own complaint.
+        .Err(e) => !(e.kind is .Other { code } && code == std.os.EADDRINUSE),
+    }
 }
 
 /// Words in front of the command of a build, so that it gives way when every core is busy. On a Mac the class "utility":

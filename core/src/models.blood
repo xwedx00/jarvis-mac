@@ -366,7 +366,12 @@ priv fn best(all: Vec<Remote>) -> Option<Remote> {
 const FRONT: u64 = 16_777_216
 
 /// Bytes in the words of a shop: 21.8 GB.
-priv fn size_words(b: u64) -> str { if b >= 1_000_000_000 { "${b / 1_000_000_000}.${b % 1_000_000_000 / 100_000_000} GB" } else if b >= 1_000_000 { "${b / 1_000_000}.${b % 1_000_000 / 100_000} MB" } else { "${b / 1000} KB" } }
+priv fn size_words(b: u64) -> str {
+    let (unit, name): (u64, str) = if b >= 1_000_000_000 { (1_000_000_000, "GB") } else if b >= 1_000_000 { (1_000_000, "MB") } else { return "${(b + 500) / 1000} KB" }
+    // Rounded, as everybody writes these sizes.
+    let tenths = (b + unit / 20) / (unit / 10)
+    "${tenths / 10}.${tenths % 10} $name"
+}
 
 priv fn time_words(s: u64) -> str { if s >= 5400 { "${s / 3600} h ${s % 3600 / 60} min" } else if s >= 90 { "${s / 60} min" } else { "$s s" } }
 
@@ -391,10 +396,23 @@ priv fn curl_words(url: str) -> Vec<str> {
     ["-fL", "-sS", "--proto", ways.clone(), "--proto-redir", ways, "--connect-timeout", "20", "-A", "jarvis-models"]
 }
 
+/// The user's token for Hugging Face: from the environment, or where Hugging Face's own programs keep it.
+priv fn hub_token() -> str needs { World } {
+    let given = (std.sys.Env.var("HF_TOKEN") ?? "").trim()
+    if !given.is_empty() { return given }
+    let own = std.sys.Env.var("HF_HOME") ?? ""
+    read_or_empty(if own.is_empty() { "${std.sys.Env.var("HOME") ?? ""}/.cache/huggingface/token" } else { "$own/token" }).trim()
+}
+
+/// Whether curl's complaint means that something isn't there. Hugging Face says 401 for what doesn't exist, too.
+priv fn is_missing(said: str) -> bool { said.contains("401") || said.contains("403") || said.contains("404") }
+
+priv fn not_found(repo: str) -> str { "I can't find $repo on Hugging Face. Is it spelled right? If it is private or has terms to accept: accept them there and set HF_TOKEN" }
+
 /// Runs curl and calls `watch` once a second. The user's token for Hugging Face goes through its input, because everybody
 /// on the Mac can read the command lines of others. The answer is its exit code and what it complained about.
 priv fn run_curl(args: Vec<str>, hf: bool, watch: () -> ()) -> (i32, str) needs { World } {
-    let token = if hf { std.sys.Env.var("HF_TOKEN") ?? "" } else { "" }
+    let token = if hf { hub_token() } else { "" }
     let cmd = std.sys.command("curl")
     if !token.is_empty() { std.sys.arg(mut cmd, "-K"); std.sys.arg(mut cmd, "-") }
     for a in args { std.sys.arg(mut cmd, a) }
@@ -406,14 +424,14 @@ priv fn run_curl(args: Vec<str>, hf: bool, watch: () -> ()) -> (i32, str) needs 
 }
 
 /// Fetches a small answer as text.
-priv fn fetch_text(dir: str, url: str) -> Result<str, str> needs { World } {
+priv fn fetch_text(dir: str, url: str, repo: str) -> Result<str, str> needs { World } {
     let into = "$dir/models/.answer"
     let args = curl_words(url)
     for a in ["--max-time", "60", "-o", into.clone(), url.clone()] { args.push(a.clone()) }
     let (code, said) = run_curl(args, true) { () }
     let text = read_or_empty(into)
     std.sys.Fs.remove(into) ?? ()
-    if code == 0 { .Ok(text) } else { .Err(if said.contains("401") || said.contains("403") { "$url wants a login. Accept the model's terms on its page, then set HF_TOKEN to your token of Hugging Face" } else if said.contains("404") { "$url doesn't exist" } else { said }) }
+    if code == 0 { .Ok(text) } else { .Err(if is_missing(said) { not_found(repo) } else { "Hugging Face can't be reached: $said" }) }
 }
 
 /// Prints how far a download is: one line that is written over in a terminal, otherwise a line every two seconds.
@@ -450,7 +468,7 @@ priv fn download(url: str, file: str, bytes: u64, hf: bool) -> Result<(), str> n
         let after = length_of(part)
         if code == 0 && (bytes == 0 || after == bytes) { break }
         if code == 0 { return .Err("the server sent ${size_words(after)} instead of ${size_words(bytes)}; delete $part and try again") }
-        if said.contains("401") || said.contains("403") || said.contains("404") { return .Err("$url: $said") }
+        if is_missing(said) { return .Err(if hf { not_found(url.replace("${hub()}/", "").split("/resolve/")[0]) } else { "$url: $said" }) }
         // It may break as often as it likes as long as something arrives each time.
         idle = if after > before { 0 } else { idle + 1 }
         if idle >= 6 { return .Err("the download stopped at ${size_words(after)}: $said. Run the same command again, it goes on there") }
@@ -543,7 +561,7 @@ priv fn add_model(dir: str, typed: str) -> Result<Model, str> needs { World } {
             let found: Option<Remote> = .None
             if known().find_index({ k => k.repo == repo && k.file == file && rev == "main" }) is .Some(i) { let k = known()[i].clone(); found = .Some(Remote { path: k.file, bytes: k.bytes, sha256: k.sha256 }) }
             else {
-                let raw = match fetch_text(dir, "${hub()}/api/models/$repo/tree/$rev?recursive=true") { .Ok(t) => t.clone(), .Err(e) => { return .Err(e) } }
+                let raw = match fetch_text(dir, "${hub()}/api/models/$repo/tree/$rev?recursive=true", repo) { .Ok(t) => t.clone(), .Err(e) => { return .Err(e) } }
                 let files = try { read_tree(raw)? } catch { std.json.Bad { .. } => return .Err("I don't understand what Hugging Face says about $repo") }
                 if file.is_empty() { found = best(files) } else { for f in files { if f.path == file || f.path.ends_with("/$file") { found = .Some(f.clone()); break } } }
                 if found.is_none() {

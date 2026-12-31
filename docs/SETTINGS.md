@@ -68,7 +68,7 @@ Whether a command or a change to a file waits for a yes. It also decides whether
 
 - **When:** Use `auto` for work in a folder that is under version control, while you are not at the Mac.
 - `ask`: every command that was not allowed for good asks.
-- `auto`: everything runs at once, except what `never_free` in `core/src/base.blood` names: `sudo`, deleting outside the workspace, `git push`, writing below `~/.ssh` and `~/.jarvis`.
+- `auto`: everything runs at once, except what `never_free` in `core/src/base.blood` names: `sudo`, `git push`, writing or deleting outside the workspace, and what leads to `~/.ssh`, `~/.jarvis`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, the keychains or the data of browsers. Other files outside the workspace may be read. Commands that nobody was asked about run inside a fence of the system (`core/src/fence.blood`): they see nothing of those folders, write only in the workspace, temporary folders and the caches of tools, and in the workspace not to `.git/hooks` and `.git/config`.
 - **Where:** `core/src/base.blood`, `c.set.text("mode") == "auto"`
 - **Why this value:** `ask`, because a language model makes mistakes and a deleted file does not come back. Source: chosen by us: docs/DESIGN.md, "Tools of an agent".
 

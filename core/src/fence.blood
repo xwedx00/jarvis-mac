@@ -10,10 +10,21 @@ namespace jarvis
 const TOOL_CACHES: [str; 18] = ["Library/Caches", "Library/Logs", "Library/Developer/Xcode/DerivedData", "Library/pnpm/store", ".cache", ".npm", ".pnpm-store", ".local/share/pnpm/store", ".yarn/berry", ".bun/install/cache",
     ".cargo/registry", ".cargo/git", ".cargo/.package-cache", ".cargo/.package-cache-mutate", ".cargo/.global-cache", ".gradle/caches", ".m2/repository", "go/pkg"]
 
+/// What nobody reads or writes without a yes, below the home folder: keys, logins, and what browsers know. The same list
+/// counts for `read` and for the words of commands.
+pub const HIDDEN_AT_HOME: [str; 17] = [".ssh", ".jarvis", ".aws", ".gnupg", ".config/gh", "Library/Keychains", "Library/Cookies", "Library/Safari", "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Firefox", "Library/Application Support/BraveSoftware", "Library/Application Support/Microsoft Edge", "Library/Application Support/Arc", ".mozilla", ".config/google-chrome", ".config/chromium", ".config/BraveSoftware"]
+
+/// Whether a path leads into one of them, without regard to capitals.
+pub fn is_hidden_at_home(path: str, home: str) -> bool { let p = std.text.lower(path); HIDDEN_AT_HOME.any({ h => is_inside(p, std.text.lower("$home/$h")) }) }
+
 /// Programs that put a fence of their own around what they start. macOS allows no fence in a fence.
 fn brings_its_own(command: str) -> bool {
     let line = read_line(command)
-    std.os.macos() && !line.hidden && line.parts.len() == 1 && (leaf(line.parts[0].program()) is "swift" | "xcodebuild" | "xcrun" | "sandbox-exec")
+    if !std.os.macos() || line.hidden || line.parts.len() != 1 || !line.parts[0].targets.is_empty() { return false }
+    // By its bare name only: a file `./swift` in the workspace is anything, and `xcrun` starts whatever it is given.
+    let words = [w.text.clone() for w in line.parts[0].words]
+    words.len() > 0 && (words[0] == "xcodebuild" || (words[0] == "swift" && words.len() > 1 && words[1] is "build" | "test" | "run" | "package"))
 }
 
 /// What a command may touch. All paths are without links, because the system judges those.
@@ -23,14 +34,25 @@ pub fn command_plan(dir: str, home: str, workspace: str, may_write: bool) -> Fen
     // Of Jarvis's folder only this can be read: skills come with programs, and outputs were made for the model.
     let code: Vec<str> = ["$dir/skills", "$dir/plugins", "$dir/ocb/${engine.KEPT_OUTPUTS}", "$dir/ocb/running"]
     if !may_write { code.push(workspace.clone()) }
-    FencePlan { own: if may_write { workspace.clone() } else { "$dir/scratch" }, code, writes, hidden: ["$home/.ssh", dir.clone()], net: true, home: home.clone(), cwd: workspace.clone() }
+    let hidden: Vec<str> = [dir.clone()]
+    for h in HIDDEN_AT_HOME { hidden.push("$home/$h") }
+    FencePlan { own: if may_write { workspace.clone() } else { "$dir/scratch" }, code, writes, hidden, net: true, home: home.clone(), cwd: workspace.clone() }
 }
 
 /// The words in front of a command. Unlike plugins, commands keep the numbers of their processes, because the guard and
 /// `kill` need them.
 pub fn command_fence(kind: PluginFence, f: FencePlan) -> Vec<str> needs { World } {
     let words = f.words(kind)
+    // Git runs what these name, at the next command that has a yes and so no fence.
+    let git = "${f.own}/.git"
+    if (kind is .Mac) && words.len() == 3 { words[2] = "${sandbox_rules(words[2], "deny file-write*", ["$git/hooks", "$git/config"])}(deny file-write* (literal ${sandbox_text(git)}))\n" }
     if !(kind is .Linux) { return words }
+    if words.find_index({ w => w == "--" }) is .Some(end) {
+        let rest = words.slice(end, words.len())
+        words = words.slice(0, end)
+        for x in ["$git/hooks", "$git/config"] { words.append_cloned(["--ro-bind-try", x.clone(), x.clone()]) }
+        words.append_move(rest)
+    }
     let out: Vec<str> = []
     let skip: u64 = 0
     for w in words {
@@ -57,11 +79,20 @@ pub fn working_fence(dir: str, home: str) -> PluginFence needs { World } {
 }
 
 /// The fence for a command of this session. Nothing when the user has just said yes to it.
-pub fn Core.fence_for(mut c: Core, sid: str, command: str) -> Vec<str> needs { World } {
+pub fn Core.fence_for(mut c: Core, sid: str, command: str, cwd: str = "") -> Vec<str> needs { World } {
     if c.approved.find_index({ a => a.0 == sid && a.1 == command }) is .Some(k) { let _ = c.approved.remove(k) ?? ("", ""); return [] }
     if (c.fence is .None) || brings_its_own(command) { return [] }
     let (workspace, may_write) = if c.agent_of(sid) is .Some(i) { (c.agents[i].workspace.clone(), c.agents[i].may_write) } else { (c.set.text("workspace"), true) }
-    command_fence(c.fence, command_plan(link_free(c.dir), link_free(c.home), link_free(workspace), may_write))
+    c.fence_in(workspace, may_write, command, cwd)
+}
+
+/// The same for a command that no agent runs, such as the check of a job.
+pub fn Core.fence_in(c: Core, workspace: str, may_write: bool, command: str, cwd: str) -> Vec<str> needs { World } {
+    if (c.fence is .None) || brings_its_own(command) { return [] }
+    let plan = command_plan(link_free(c.dir), link_free(c.home), link_free(workspace), may_write)
+    // Where it was meant to run. In the workspace instead, `rm x` would hit another file.
+    if !cwd.is_empty() { plan.cwd = link_free(cwd) }
+    command_fence(c.fence, plan)
 }
 
 /// Whether a command brings a program along in its own words: `python3 -c`, `node -e`, or one that reads it from its input.

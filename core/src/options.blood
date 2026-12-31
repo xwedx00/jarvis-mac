@@ -46,10 +46,17 @@ pub fn read_options(args: Vec<str>) -> Result<Options, str> {
     .Ok(o)
 }
 
+/// The folder in front of a sub-command, and the words from there on.
+pub fn home_first(args: Vec<str>) -> (str, Vec<str>) {
+    if args.len() > 1 && args[0] == "--home" { return (args[1].clone(), args.slice(2, args.len())) }
+    if !args.is_empty() && args[0].starts_with("--home=") { return (args[0][7..].clone(), args.slice(1, args.len())) }
+    ("", args.clone())
+}
+
 const HELP: str = "jarvis [command] [options]
 
   --port N            where the screen is served, 4747 unless given
-  --home DIR          instead of ~/.jarvis
+  --home DIR          instead of ~/.jarvis; stands in front of a command
   --workspace DIR     where agents work
   --engine-url URL    use an engine that already runs, and never start or stop one
   --screen DIR        the folder with the interface
@@ -60,6 +67,7 @@ const HELP: str = "jarvis [command] [options]
   check               ask each installed model one question; Jarvis must not run meanwhile
   models ...          add, choose and remove models
   settings ...        read and change settings
+  plugins ...         add, switch and remove plugins
   memory ...          search, list and forget what Jarvis knows"
 
 /// `http://127.0.0.1:8080` as an address. Only this computer's own names, because the conversation goes there.

@@ -111,6 +111,15 @@ def test_two_questions_in_one_message():
     r.close()
 
 
+def test_the_first_call_of_a_message_counts():
+    """The engine starts them at the same time, so this has to hold every time."""
+    for _ in range(6):
+        r = with_helper([H(when="Job", calls=[call("finish", ok=True, note="first"), *[call("finish", ok=True, note=f"late {k}") for k in range(5)], call("ask", to="user", text="Late?")]), HANDS_IN, OK], check="sleep 0.2")
+        r.when(lambda: states(r) == ["returned"])
+        assert jobs(r)[0]["note"] == "first" and not [e for e in r.events if e["type"] == "ask"], jobs(r)
+        r.close()
+
+
 def test_an_answer_in_words_does_not_leave_a_helper_waiting():
     r = with_helper([H(when="Job", calls=[call("ask", to="main", text="Which wall?")]), M(when="asks you", text="The left one."), HANDS_IN, OK], write=True)
     a = r.events[r.of("ask", r.mark)]
@@ -155,7 +164,7 @@ def test_yes_is_said_in_many_ways():
 def test_wrong_ids_and_missing_words():
     r = Run([M(when="^go", calls=[call("helper", job="read", id="logs")]), M(when="There is no job", calls=[call("helper", task="read the logs", id=None, write="true")]), M(when="given to a helper", calls=[call("helper", id="1")]), HANDS_IN, OK], {"mode": "auto"})
     r.say("go")
-    r.when(lambda: states(r) == ["returned"])
+    r.when(lambda: states(r) == ["returned"] and len([x for x in r.results() if x]) == 3)
     said = r.results()
     assert "Leave `id` out" in said[0] and "`job` is missing" in said[2] and jobs(r)[0]["write"], said
     r.close()
@@ -178,7 +187,7 @@ def test_the_same_call_id_makes_another_job():
 
 
 def test_letters_are_short():
-    r = Run([M(when="^go", calls=[call("helper", job="one"), call("helper", job="two", write=True), call("helper", job="three")]), M(when="given to a helper", text="Started."),
+    r = Run([M(when="^go", calls=[call("helper", job=n, write=True) for n in ("one", "two", "three")]), M(when="given to a helper", text="Started."),
              H(when="Job j1", calls=[call("ask", to="main", text="Which of these lines is right? " + "some line of the log 12345\n" * 1500)]),
              H(when="Job j2", calls=[call("write", path=f"a/long/folder/name/file{i}.txt", content="x") for i in range(60)]),
              H(when="Job j3", calls=[call("finish", ok=True, note="QUJD" * 6000)]), HANDS_IN, M(when="asks you", calls=[call("helper", id="j1", job="The first")]), OK], {"mode": "auto"})
@@ -186,12 +195,14 @@ def test_letters_are_short():
     r.when(lambda: states(r) == ["returned"] * 3, 20)
     r.when(lambda: sum(x.count("is handed in") for x in heard(r)) == 3)
     for x in heard(r): assert tokens(x) < 700 * max(1, x.count("[jobs]")), (tokens(x), x[:200])
-    assert any("file7.txt" in x and "more" in x and "file59" not in x for x in heard(r)), [x[-300:] for x in heard(r)]
+    assert any("and 52 more" in x and x.count("/file") == 8 for x in heard(r)), [x[-300:] for x in heard(r)]
     r.close()
 
 
 def test_a_stopped_helper_goes_on():
     r = with_helper([H(when="Job", text="word " * 300, slow=0.02), HANDS_IN, M(when="carry on", calls=[call("helper", id="j1", job="Go on")]), OK])
+    # The stand-in picks its answer by the last words, so `main` has to be done with the ones before.
+    r.until(lambda e: e["type"] == "say" and e["text"] == "Started.", r.mark)
     r.until(lambda e: e["type"] == "text" and e["id"] == "a1", r.mark)
     r.post("/stop")
     r.until(lambda e: e["type"] == "agent" and e["id"] == "a1" and e["state"] == "frozen", r.mark)

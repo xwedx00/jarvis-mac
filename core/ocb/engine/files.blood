@@ -362,7 +362,7 @@ pub fn io_fault(doing: str, asked: str, kind: std.sys.IoKind) -> ToolFault {
 
 /// A person who allowed one change has not allowed another.
 pub fn check_shown(given: Option<Gate>, p: ToolPath, now: str) fails { ToolFault } {
-    if given is .Some(g) && !g.action.is_empty() && g.metadata != now {
+    if given is .Some(g) && g.action == "edit" && g.metadata != now {
         fail ToolFault { text: "${p.asked} changed after this edit was allowed, so nothing was written. Read it again and retry." }
     }
 }

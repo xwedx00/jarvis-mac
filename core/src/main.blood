@@ -3,16 +3,24 @@ namespace jarvis
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, Kernel, std.tasks.PoolTasks } {
         let args = std.os.args()
-        if !args.is_empty() && args[0] == "settings" { return settings_command(home_dir(""), args.slice(1, args.len())) }
-        if !args.is_empty() && args[0] == "memory" { return memory_command(args.slice(1, args.len()), "${home_dir("")}/memory", wall_ms()) }
-        if !args.is_empty() && args[0] == "plugins" { return plugins_command(home_dir(""), args.slice(1, args.len())) }
-        if !args.is_empty() && args[0] == "models" { return models_command(home_dir(""), args.slice(1, args.len())) }
+        // `--home DIR` may stand in front of a sub-command.
+        let (home, rest) = home_first(args)
+        if !rest.is_empty() {
+            let more = rest.slice(1, rest.len())
+            match rest[0] {
+                "settings" => { return settings_command(home_dir(home), more) },
+                "memory" => { return memory_command(more, "${home_dir(home)}/memory", wall_ms()) },
+                "plugins" => { return plugins_command(home_dir(home), more) },
+                "models" => { return models_command(home_dir(home), more) },
+                _ => {},
+            }
+        }
         let options = match read_options(args) {
             .Ok(o) => o.clone(),
             .Err(e) => { std.sys.Stdio.eprintln("jarvis: $e\n\n$HELP"); return 2 },
         }
         if options.version { out_line("jarvis $VERSION"); return 0 }
-        if options.help { std.sys.Stdio.eprintln(HELP); return 0 }
+        if options.help { out_line(HELP); return 0 }
         std.sys.Process.ignore_sigpipe()
         match prepare(options) {
             .Err(e) => { std.sys.Stdio.eprintln("jarvis: $e"); 1 },
@@ -51,8 +59,9 @@ fn prepare(o: Options) -> Result<Prepared, str> needs { World } {
         let set = load_settings(dir, mut wrong)
         for w in wrong { std.sys.Stdio.eprintln("jarvis: settings.json: $w") }
         let workspace = if !o.workspace.is_empty() { o.workspace.clone() } else if !set.text("workspace").is_empty() { set.text("workspace") } else { "$home/Jarvis" }
-        std.sys.Fs.make_dir_all(workspace)?
-        let _ = set.merge("{\"workspace\":${q(std.sys.Fs.resolve(workspace)?)}}")
+        // Whoever only looks makes no folder.
+        if !o.doctor && !o.check { std.sys.Fs.make_dir_all(workspace)? }
+        let _ = set.merge("{\"workspace\":${q(std.sys.Fs.resolve(workspace) ?? workspace)}}")
         .Ok(Prepared { dir: dir.clone(), home: std.sys.Fs.resolve(home)?, token: read_or_empty("$dir/token").trim(), screen: find_screen(o.screen), set, config: read_or_empty("$dir/config.json") })
     } catch { std.sys.IoError { kind, path } => .Err(io_words(if path.is_empty() { dir } else { path }, kind)) }
 }
@@ -82,7 +91,7 @@ fn keeper_of(o: Options, p: Prepared) -> Result<Keeper, str> {
     let own = field_raw(p.config, "engine") ?? "{}"
     let named = if !o.engine_url.is_empty() { o.engine_url.clone() } else { field_text(own, "url") }
     let own_port = field_number(own, "port")
-    let url = if named.is_empty() { "http://127.0.0.1:${if own_port == 0 { 8080 } else { own_port }}" } else { named.clone() }
+    let url = if named.is_empty() { "http://127.0.0.1:${if own_port == 0 { 47480 } else { own_port }}" } else { named.clone() }
     let addr = match engine_address(url) { .Ok(a) => a, .Err(e) => { return .Err(e) } }
     let port: u64 = match addr { .V4 { port, .. } => port.to_u64(), .V6 { port, .. } => port.to_u64() }
     let command = if o.engine_url.is_empty() { words_of(own, "command") } else { [] }

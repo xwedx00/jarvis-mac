@@ -29,7 +29,7 @@ pub fn text_in(v: std.json.Value, key: str) -> str { ocb.text_at(v, key) }
 /// Why a command needs a yes in every mode, or "". The engine asks this before it looks at what was allowed for good.
 pub fn never_free(command: str, workspace: str, home: str) -> str needs { std.sys.Fs } {
     let root = std.sys.Fs.resolve(workspace) ?? workspace.clone()
-    let g = Ground { workspace: root.clone(), guarded: ["$home/.ssh", "$home/.jarvis"] }
+    let g = Ground { workspace: root.clone(), guarded: ["$home/$h" for h in HIDDEN_AT_HOME] }
     let outside = match deleted_paths(command) {
         .None => true,
         .Some(paths) => paths.any({ p =>
@@ -38,7 +38,34 @@ pub fn never_free(command: str, workspace: str, home: str) -> str needs { std.sy
             !is_inside(real, root) || real == root
         }),
     }
-    g.always_asks(command, outside)
+    let why = g.always_asks(command, outside)
+    if !why.is_empty() { return why }
+    // A link in the workspace can lead there, and a folder above holds it.
+    let kept = [std.text.lower(std.sys.Fs.resolve(f) ?? f.clone()) for f in g.guarded]
+    for s in read_line(command).parts {
+        let words = [w.text.clone() for w in s.words]
+        for t in s.targets { words.push(t.text.clone()) }
+        for w in words {
+            let path = if w == "~" || w.starts_with("~/") { "$home${w[1..]}" } else if w.starts_with("$$HOME") { "$home${w[5..]}" } else if w.starts_with("$${HOME}") { "$home${w[7..]}" } else { w.clone() }
+            let real = std.sys.Fs.resolve(if path.starts_with("/") { path } else { "$root/$path" }) ?? continue
+            let low = std.text.lower(real)
+            if kept.any({ f => is_inside(low, f) || (is_inside(f, low) && !is_inside(f, std.text.lower(root)) && !(s.program() is "echo" | "printf" | "cd")) }) { return "Needs your yes every time: it leads to a protected folder" }
+        }
+    }
+    ""
+}
+
+/// The command of a question, begun in the folder where it runs: `rm x` in another folder deletes there.
+pub fn command_asked(meta: std.json.Value) -> str {
+    let (command, dir) = (text_in(meta, "command"), text_in(meta, "workdir"))
+    if command.is_empty() || dir.is_empty() { command } else { "cd '${dir.replace("'", "'\\''")}'; $command" }
+}
+
+/// Whether a lasting yes can cover what is asked for. A question about a file is always about a protected one.
+pub fn may_last(action: str, command: str, workspace: str) -> bool needs { std.sys.Fs } {
+    if action is "edit" | "read" | "external_directory" { return false }
+    if !(action is "shell" | "bash") { return true }
+    Ground { workspace: std.sys.Fs.resolve(workspace) ?? workspace.clone() }.may_last(command)
 }
 
 /// Takes in all that the engine has sent.
@@ -298,12 +325,19 @@ priv fn Core.on_permission(mut c: Core, d: std.json.Value) needs { World } {
     let i = c.agent_of(sid) ?? return
     let things = std.text.join(ocb.texts_at(d, "resources"), "\n")
     let low = std.text.lower(things)
-    let command = if d.get_view("metadata") is .Some(m) { text_in(m, "command") } else { "" }
-    let guarded = low.contains("/.ssh") || low.contains("/.jarvis") || low.contains(std.text.lower(c.dir))
-    let strict = if action is "shell" | "bash" { never_free(if command.is_empty() { things } else { command }, c.agents[i].workspace, c.home) } else if guarded { "Needs your yes every time: a protected folder" } else { "" }
+    let command = if d.get_view("metadata") is .Some(m) { command_asked(m.to_owned()) } else { "" }
+    // As the fence knows it.
+    let bare = if d.get_view("metadata") is .Some(m) { text_in(m, "command") } else { "" }
+    let guarded = low.contains("/.ssh") || low.contains("/.jarvis") || low.contains(std.text.lower(c.dir)) || things.split("\n").any({ t => is_hidden_at_home(t, c.home) })
+    let strict = if action is "shell" | "bash" { never_free(if command.is_empty() { things } else { command }, c.agents[i].workspace, c.home) } else if guarded { "Needs your yes every time: a protected folder" } else if action == "edit" && low.split("\n").any({ t => "/$t/".contains("/.git/") }) { "Needs your yes every time: Git runs what lies there" } else { "" }
     if action is "shell" | "bash" && strict.is_empty() {
-        if c.helm.was_fenced(sid, command) { strict = "The fence stopped this. Let it run without one?" }
+        if c.helm.was_fenced(sid, bare) { strict = "The fence stopped this. Let it run without one?" }
         else if (c.fence is .None) && c.set.text("mode") == "auto" && has_inline_code(command) { strict = "Needs your yes: it brings its own program, and there is no fence here" }
+    }
+    // In `auto` everything may be read but what is protected, and nothing outside the workspace is written without a yes.
+    if strict.is_empty() && c.set.text("mode") == "auto" {
+        if action == "external_directory" && c.agents[i].runs.any({ r => r.name is "write" | "edit" }) { strict = "Needs your yes every time: it writes outside the workspace" }
+        else if action is "shell" | "bash" && (c.fence is .None) && writes_outside(command, c.agents[i].workspace) { strict = "Needs your yes every time: it writes outside the workspace" }
     }
     // A helper that may only look isn't let change anything, and nobody has to be asked about that.
     if action is "shell" | "bash" && !c.agents[i].may_write {
@@ -312,13 +346,13 @@ priv fn Core.on_permission(mut c: Core, d: std.json.Value) needs { World } {
     }
     if c.set.text("mode") == "auto" && strict.is_empty() { c.call("post", "/api/session/$sid/permission/$request/reply", "{\"decision\":\"once\"}", .Nothing); return }
     let save = ocb.texts_at(d, "save")
-    let always = if strict.is_empty() && !save.is_empty() && !(action == "external_directory") { "${std.text.join(["`$s`" for s in save], ", ")} in ${c.agents[i].workspace}" } else { "" }
+    let always = if strict.is_empty() && !save.is_empty() && may_last(action, if command.is_empty() { things } else { command }, c.agents[i].workspace) { "${std.text.join(["`$s`" for s in save], ", ")} in ${c.agents[i].workspace}" } else { "" }
     if action == "external_directory" { c.agents[i].outside = true }
     let title = if !strict.is_empty() { strict } else { match action { "shell" | "bash" => "Run a command", "edit" => "Change a file", "read" => "Read a file", "external_directory" => "Go outside the workspace", _ => "Use $action" } }
     let options: Vec<Choice> = [Choice { key: "yes", text: "Yes" }, Choice { key: "no", text: "No" }]
     if !always.is_empty() { options.push(Choice { key: "always", text: "Always", why: always.clone() }) }
     c.agents[i].doing = .Asking
-    if action is "shell" | "bash" { c.approving.push((request.clone(), command.clone())); if c.approving.len() > 50 { let _ = c.approving.remove(0) ?? return } }
+    if action is "shell" | "bash" { c.approving.push((request.clone(), bare.clone())); if c.approving.len() > 50 { let _ = c.approving.remove(0) ?? return } }
     c.open_ask(Ask { n: 0, agent: c.agents[i].id.clone(), call: request, kind: .Allow, title, detail: head(if command.is_empty() { things } else { command }, 4000), options, always })
 }
 
@@ -348,7 +382,7 @@ pub fn Core.answer(mut c: Core, n: u64, d: Decision) -> bool needs { World } {
         return true
     }
     if a.call.starts_with("forget:") { if c.agent_at(a.agent) is .Some(i) { c.agents[i].doing = .Tool; c.forget_now(i, a.call[7..].clone(), d.yes) }; return true }
-    if a.call.starts_with("check:") { let id = a.call[6..].clone(); if d.yes { c.run_check(id) } else { c.end_check(id, false, "", "The user didn't let the check run.") }; return true }
+    if a.call.starts_with("check:") { let id = a.call[6..].clone(); if d.yes { c.run_check(id, false) } else { c.end_check(id, false, "", "The user didn't let the check run.") }; return true }
     let i = c.agent_at(a.agent) ?? return true
     let sid = c.agents[i].sid.clone()
     if c.agents[i].doing == .Asking { c.agents[i].doing = .Tool }

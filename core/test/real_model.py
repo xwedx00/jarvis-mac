@@ -7,7 +7,8 @@ Development only; needs Python, and Node for three of the tasks.
 
 The engine has to run already. Each task gets a fresh home and the same workspace path, so an engine that reuses what it
 has read reads the system text only once. Commands that Jarvis wants to run are allowed, unless the task says otherwise.
-A task that isn't finished in time has failed. One pass is one sample: models throw dice, so repeat before believing a
+A task that isn't finished in time has failed: without a graphics chip give --seconds 300 and ask one question first, because
+the first reading of the system text alone takes minutes. One pass is one sample: models throw dice, so repeat before believing a
 difference of one or two tasks.
 """
 import argparse, datetime, http.client, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
@@ -360,6 +361,8 @@ def run(t, binary, engine, root, seconds, settings, longest=0):
         if not ended:
             fault = f"not finished after {limit} s; {fault}"
             j.post("/stop")
+        errors = [e["text"] for e in j.events if e["type"] == "error"]
+        if fault and errors: fault += f"; the program says: {errors[-1][:200]}"
         turns = [e for e in j.events if e["type"] == "turn"]
         ends = [e for e in j.events if e["type"] == "tool" and e["phase"] == "end"]
         return {
@@ -368,7 +371,7 @@ def run(t, binary, engine, root, seconds, settings, longest=0):
             "read_ms": sum(e["read_ms"] for e in turns), "write_ms": sum(e["write_ms"] for e in turns),
             "thought": sum(len(e["delta"]) for e in j.events if e["type"] == "text" and e.get("think")),
             "tools": [{"name": e["name"], "args": e["args"]} for e in j.tools()], "bad_calls": [e["note"] for e in ends if not e["ok"]],
-            "errors": [e["text"] for e in j.events if e["type"] == "error"], "said": j.text(),
+            "errors": errors, "said": j.text(),
         }
     finally: j.stop()
 

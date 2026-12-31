@@ -31,8 +31,10 @@ priv struct Target { load: Load = .None, loops: u64 = 0, lean: bool = false }
 pub struct Keeper {
     pub dir: str = ""
     pub addr: std.sys.SocketAddr
-    pub url: str = "http://127.0.0.1:8080"
-    pub port: u64 = 8080
+    /// Where the engine is. Unless somebody else runs it or `command` names a port, it is a new one at each start, so look
+    /// again after each `News.Ready`.
+    pub url: str = "http://127.0.0.1:47480"
+    pub port: u64 = 47480
     /// Somebody else runs the engine: it is only asked, never started or stopped.
     pub outside: bool = false
     /// A command from config.json that is used instead of the list of models.
@@ -75,6 +77,8 @@ pub struct Keeper {
     /// When it died, to notice that starting it again doesn't help.
     deaths: Vec<u64> = []
     not_before: u64 = 0
+    /// Since when a port that was named is in use by somebody else.
+    blocked: u64 = 0
     /// Models that can't be started.
     broken: Vec<Load> = []
 }
@@ -83,6 +87,11 @@ pub struct Keeper {
 priv struct Orders { cache: u64 = 0, rest: u64 = 0, hold: bool = false }
 
 const PROBE_MS: u64 = 250
+/// Ports for our engines: far from those that dev servers like, and below those that systems give out by themselves.
+const FIRST_PORT: u64 = 47480
+const PORTS: u64 = 200
+/// How long a named port may be in use by somebody else before that is a failure.
+const BLOCKED_MS: u64 = 5_000
 /// An engine that hasn't said anything for so long about its memory is asked again.
 const LINK_MS: u64 = 3_000
 const STORE_MS: u64 = 60_000
@@ -155,11 +164,13 @@ pub fn Keeper.tend(mut k: Keeper, mut poll: std.sys.Poller, s: Settings) -> Vec<
     if k.link.is_some() && now.saturating_sub(k.asked) >= LINK_MS && !(k.part == .Starting) { k.drop_link(mut poll) }
     if k.part == .Starting {
         if now.saturating_sub(k.since) >= k.ready_timeout_ms {
-            let late = "the model didn't answer within ${k.ready_timeout_ms / 1000} s"
+            let late = "the model didn't answer within ${k.ready_timeout_ms / 1000} s${if k.outside || port_is_free(k.port, true) || group_listens(k.pid, k.port) { "" } else { "; another program is using port ${k.port}" }}"
             if k.outside { k.since = now; news.push(.Failed(late)) } else { k.give_up(late, mut news); k.end(mut poll, now) }
         }
         else if k.link.is_none() && now >= k.next_ask {
             k.next_ask = now + PROBE_MS
+            // Nothing is said to a port before our own process listens there. Somebody else may have taken it meanwhile.
+            if !k.outside && !group_listens(k.pid, k.port) { return news }
             // llama.cpp answers /v1/models before it has loaded anything; /health says when it is ready.
             k.ask(mut poll, "GET", if k.is_ours() { "/v1/models" } else { "/health" }, "", false)
         } else if k.link.is_some() && now.saturating_sub(k.asked) >= LINK_MS { k.drop_link(mut poll) }
@@ -218,6 +229,13 @@ priv fn Keeper.begin(mut k: Keeper, s: Settings, now: u64, mut news: Vec<News>) 
         }
         if !(std.sys.Fs.exists(m.file) ?? false) { k.give_up("the file of ${m.name} is missing: ${m.file}", mut news); return }
         k.ready_timeout_ms = std.num.max(10, s.number("engine.ready_s")) * 1000
+        // A new port each time: the old one may still be blocked, or a dev server has taken it.
+        let port = FIRST_PORT
+        while port < FIRST_PORT + PORTS && !port_is_free(port, false) { port += 1 }
+        if port == FIRST_PORT + PORTS { k.give_up("no port from $FIRST_PORT to ${port - 1} is free for the model", mut news); return }
+        k.port = port
+        k.url = "http://127.0.0.1:$port"
+        k.addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port.to_u16())
         argv = m.command(k.dir, s, k.port, StartAs { loops: k.want.loops, lean: k.want.lean, cache: k.wish.cache })
         env = m.environment(s)
         k.routing = s.text("engine.routing")
@@ -225,6 +243,15 @@ priv fn Keeper.begin(mut k: Keeper, s: Settings, now: u64, mut news: Vec<News>) 
         k.model = m.name.clone()
         if m.engine == "smol" { std.sys.Fs.make_dir_all("${k.dir}/kv/${m.name}") ?? () }
     }
+    else if !port_is_free(k.port, true) {
+        // An engine that a crash has left behind may need a moment to go.
+        k.blocked = if k.blocked == 0 { now } else { k.blocked }
+        if now.saturating_sub(k.blocked) < BLOCKED_MS { k.not_before = now + PROBE_MS; return }
+        k.blocked = 0
+        k.give_up("port ${k.port} is in use by another program. End it, or name another port for the engine in ${k.dir}/config.json", mut news)
+        return
+    }
+    k.blocked = 0
     let child = start(Start { argv: argv.clone(), env, log: "${k.dir}/engine.log" }) catch { std.os.Errno { code } => { k.give_up("${argv[0]} can't be started: ${std.sys.io_of(code, "").kind.message()}", mut news); return } }
     k.pid = child.pid
     k.have = k.want

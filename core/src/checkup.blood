@@ -7,6 +7,11 @@ const QUESTION: str = "{\"stream\":true,\"stream_options\":{\"include_usage\":tr
 const ANSWER_MS: u64 = 300_000
 
 pub fn ask_models(p: Prepared, move k: Keeper) -> u8 needs { World } {
+    // A second engine beside the running one would not fit into the memory.
+    append_private("${p.dir}/.running.lock", "") ?? ()
+    let lock = std.sys.Fs.try_lock_path("${p.dir}/running") ?? .None
+    let .Some(held) = move lock else { std.sys.Stdio.eprintln("jarvis: Jarvis is running. End it first, because a second model doesn't fit into the memory."); return 1 }
+    defer std.sys.Fs.Lock.release(move held)
     let set = p.set.clone()
     let loads: Vec<(Load, str)> = []
     if k.outside || !k.command.is_empty() { loads.push((.Big, "the engine")) }

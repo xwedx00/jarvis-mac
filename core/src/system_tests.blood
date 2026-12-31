@@ -17,6 +17,22 @@ test "readings of this computer" {
     }
 }
 
+test "who listens at a port" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, Kernel } {
+        let port: u64 = 30_000 + now_ms() % 20_000
+        while !port_is_free(port, false) { port += 1 }
+        let child = start(Start { argv: ["/usr/bin/env", "python3", "-c", "import socket,time\ns=socket.create_server(('127.0.0.1',$port))\nprint('x',flush=True)\ntime.sleep(20)"] })?
+        let until = now_ms() + 8000
+        while port_is_free(port, true) && now_ms() < until { std.sys.Clock.sleep(std.time.millis(20)) }
+        let other = start(Start { argv: ["/bin/sleep", "9"] })?
+        let (its, not_its, elsewhere) = (group_listens(child.pid, port), group_listens(other.pid, port), group_listens(child.pid, port + 1))
+        let _ = signal_group(child.pid, KILL)
+        let _ = signal_group(other.pid, KILL)
+        for fd in [child.out, other.out] { std.sys.close_raw(fd) }
+        assert its && !not_its && !elsewhere
+    }
+}
+
 test "the room until macOS warns" {
     // docs/LOAD.md, "Where it tips over": 8,192 MB, 1,300 wired, 1,850 in use by macOS and the assistant, and Qwen with 2,800 or
     // 388 MiB of cache, or nothing. What tools may take until the warning.

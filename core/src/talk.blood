@@ -6,6 +6,8 @@ namespace jarvis
 pub struct Talk {
     /// What `main` said last, and the words that this was taken from.
     pub floor: Floor = Floor {}
+    /// The question that was put to the user last, by its number.
+    pub put: u64 = 0
     pub seen: str = ""
     /// Since the user's last words: how often results of helpers came, and how many jobs were given.
     pub rounds: u64 = 0
@@ -15,6 +17,9 @@ pub struct Talk {
     pub on_way_sid: str = ""
     /// Questions of helpers that `main` was reminded of.
     pub reminded: Vec<str> = []
+    /// Calls of `ask` and `finish` that have come, and those that came before an earlier one of their message.
+    pub came: Vec<str> = []
+    pub early: Vec<Early> = []
     /// Commands that `main` started in a conversation that is over.
     pub left: Vec<Left> = []
     /// Sentences that the user should hear as soon as nobody speaks.
@@ -24,6 +29,8 @@ pub struct Talk {
     pub blocked: bool = false
     pub next_try: u64 = 0
 }
+
+pub struct Early { pub x: engine.HelmCall, pub since: u64 }
 
 /// A command whose end is reported to a session that nobody reads any more.
 pub struct Left { pub shell: str, pub sid: str, pub text: str, pub tries: u64 = 0, pub next: u64 = 0 }
@@ -160,6 +167,12 @@ pub fn Core.say_to(mut c: Core, id: str, words: str) -> Result<(), str> needs { 
     if id == "main" { c.talk.rounds = 0; c.talk.made = 0 }
     match heard {
         .Answer { at, d } => {
+            let maybe = doubles([c.asks[k].clone() for k in near], at, text)
+            if d.yes && maybe.len() > 1 {
+                c.hush()
+                c.say_beside(which_one([c.asks[near[k]].clone() for k in maybe]))
+                return .Ok(())
+            }
             let n = c.asks[near[at]].n
             // Nobody needs to hear the rest of the question.
             if now_ms() < c.asks[near[at]].spoken + c.asks[near[at]].takes { c.hush() }
@@ -307,6 +320,8 @@ priv fn ends_with_question(text: str) -> bool {
 priv fn Core.put_question(mut c: Core, k: u64) needs { World } {
     let words = c.asks[k].aloud()
     c.asks[k].shown = now_ms()
+    c.talk.put = c.asks[k].n
+    c.tell("put", "\"ask\":${c.asks[k].n}")
     if !c.set.flag("voice") { c.tell("ask", c.asks[k].fields()); return }
     c.asks[k].spoken = now_ms()
     c.asks[k].takes = words.len() * 60

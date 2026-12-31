@@ -333,6 +333,7 @@ fn Hub.leave_command(h: Hub, id: str) -> bool {
 /// What a command left, as the model gets it, with what is said about it for the screen. `kept` is whether the file stays.
 priv fn command_outcome(c: Command, kept: bool, join: str) -> Outcome needs { std.sys.Fs } {
     let (shown, cut) = show_output(c.path, size_of(c.path), c.room) ?? ("Shell command output is no longer available.", false)
+    shown = jarvis.without_marks("the command", shown)
     let note = ending_note(c.end, c.exit, c.limit_ms)
     if c.fenced && !note.is_empty() && is_refusal(shown) { note = "$note\n$FENCE_NOTE" }
     let text = if shown.is_empty() { no_output(c.exit) } else { shown }

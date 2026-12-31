@@ -78,3 +78,13 @@ test "what is said while a helper waits" {
     assert who(judge(two, "Red", 1100, true, Floor {})) == "0 yes Red" && who(judge(two, "Large", 1100, true, Floor {})) == "1 yes Large"
     assert judge([], "yes", 1, true, Floor {}) == .New
 }
+
+test "a yes that could be for two questions is asked back" {
+    let a = Ask { n: 1, agent: "a1", call: "x", kind: .Allow, title: "Run a command", detail: "npm test", shown: 1000, spoken: 1000, takes: 100 }
+    let b = Ask { n: 2, agent: "a2", call: "y", kind: .Allow, title: "Run a command", detail: "cargo build", shown: 5000, spoken: 5000, takes: 100 }
+    let two: Vec<Ask> = [a.clone(), b.clone()]
+    assert doubles(two, 1, "yes") == [0, 1] && doubles(two, 1, "okay") == [0, 1]
+    assert doubles(two, 0, "yes, run npm test") == [0] && who(judge(two, "yes, run npm test", 20_000, true, Floor {})) == "0 yes"
+    assert doubles([b.clone()], 0, "yes") == [0]
+    assert which_one(two).starts_with("Which one? npm test, or: cargo build.")
+}

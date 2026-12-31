@@ -79,3 +79,18 @@ pub fn seconds(ms: u64) -> str {
     std.text.push_u64_pad_start(mut s, ms % 1000, 3, std.text.Char('0'))
     s
 }
+
+/// A text that others wrote, such as the output of a command or the note of a helper: no line of it can pass for one of this
+/// program's own notes.
+pub fn without_marks(from: str, text: str) -> str {
+    let out = ""
+    let first = true
+    for line in text.split("\n") {
+        if !first { out.push("\n") }
+        first = false
+        let bare = std.text.lower(line.trim())
+        if OUR_MARKS.any({ m => bare.starts_with(std.text.lower(m)) }) { out.push("($from says) ") }
+        out.push(line)
+    }
+    out
+}

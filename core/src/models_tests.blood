@@ -86,6 +86,10 @@ test "Dory's template and command" {
     assert loops_for(s, Readings {}, false) == 2 && loops_for(s, Readings { battery: true }, false) == 1 && loops_for(s, Readings {}, true) == 4
 }
 
+test "sizes are rounded" {
+    for (b, w) in [(21_796_426_016u64, "21.8 GB"), (2_184_753_088, "2.2 GB"), (999_999_999, "1000.0 MB"), (1_500, "2 KB"), (0, "0 KB")] { assert size_words(b) == w }
+}
+
 test "the list survives being written" {
     let m = Model { name: "a \"b\"", family: "dory2", file: "/x y", source: "o/n:f", sha256: "ab", bytes: 7, engine: "llama", args: ["--x", "ü"], kv_bytes: 1, kv_more: 2, context: 3 }
     let back = read_models("{\"models\":[${m.json()},{\"name\":\"\"}]}")?

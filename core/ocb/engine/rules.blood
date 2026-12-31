@@ -541,7 +541,7 @@ pub fn site_of(url: str) -> Vec<str> {
 /// The question for something that a built-in tool wants. For a change it shows the change.
 pub fn gate_asked_by_rule(w: Want, name: str, args: std.json.Value, place: Place) -> Gate needs { std.sys.Fs } {
     let g = gate_for_want(w)
-    if w.action == "shell" { g.metadata = "{\"command\":${ocb.quote(arg_text(args, "command") ?? "")}}" }
+    if w.action == "shell" { g.metadata = "{\"command\":${ocb.quote(arg_text(args, "command") ?? "")}${if arg_text(args, "workdir") is .Some(dir) { ",\"workdir\":${ocb.quote(dir)}" } else { "" }}}" }
     if w.action != "edit" { return g }
     let p = locate_path(arg_text(args, "path") ?? "", place) ?? return g
     g.metadata = change_preview(name, args, p, place)

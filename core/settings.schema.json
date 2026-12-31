@@ -5,7 +5,7 @@
       "key": "mode",
       "group": "You and me",
       "title": "Before I run or change something",
-      "help": "Deleting outside the folder, sudo and git push always ask, whatever stands here.",
+      "help": "Writing or deleting outside the folder, sudo, git push and anything about keys, logins and browser data always ask, whatever stands here. Other files outside may be read.",
       "type": "choice",
       "default": "ask",
       "choices": [

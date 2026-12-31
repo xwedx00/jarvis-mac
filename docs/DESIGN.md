@@ -153,8 +153,13 @@ text. Everything else is a command line program, a skill or an MCP server.
 - `run` with `keep: true` starts something that stays (a dev server); it gets a name, its output goes to a file, and it ends with Jarvis.
 - `recall {words}`, and `recall {learn: {subject, relation, value}}` for something the user wants kept.
 - **Permission:** reading inside the workspace is free. Writing outside the workspace and every `run` ask first, unless the user
-  chose "always" for that program in that workspace, or the mode is `auto`. Never free, not even in `auto`: `sudo`, `rm` outside the
-  workspace, `git push`, anything that writes under `~/.ssh` or `~/.jarvis`.
+  chose "always" for that program in that workspace, or the mode is `auto`. Never free, not even in `auto`: `sudo`, `git
+  push`, writing or deleting outside the workspace, and reading or writing `~/.ssh`, `~/.jarvis`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, the
+  keychains and the data of browsers. In `auto` everything else outside may be read.
+- **Fence:** a command that nobody was asked about runs inside `sandbox-exec` (macOS) or `bwrap` (Linux): it doesn't see those folders,
+  and writes only in the workspace (not to `.git/hooks` and `.git/config`), in temporary folders and in the caches of tools. For a job
+  without `write` the workspace is read-only. The network stays open. What a yes has allowed runs without it. A command that the fence
+  stopped is asked about when it comes again. Where there is no fence, `auto` asks for programs in the command line (`python3 -c`).
 
 ## HTTP
 

@@ -5,7 +5,8 @@ namespace jarvis
 pub fn Core.on_news(mut c: Core, news: Vec<News>) needs { World } {
     for n in news {
         match n {
-            .Ready(name) => { c.model_changed(name); c.loaded = ""; c.tell("guard", "\"level\":\"free\",\"action\":\"ready\",\"why\":${q("$name is ready")}") },
+            // The engine may have another port than before.
+            .Ready(name) => { c.write_base(); c.model_changed(name); c.loaded = ""; c.tell("guard", "\"level\":\"free\",\"action\":\"ready\",\"why\":${q("$name is ready")}") },
             .Down(why) => { c.loaded = ""; c.log(why) },
             .Failed(why) => c.engine_failed(why),
             .Gone => { c.loaded = "" },

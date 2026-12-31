@@ -130,7 +130,8 @@ pub fn Core.tell_agents(mut c: Core) needs { World } {
 pub fn Core.hello(c: Core) -> str {
     let agents = ["{${a.fields()}}" for a in c.agents if !a.bare]
     let asks = ["{${a.fields()}}" for a in c.asks]
-    "\"version\":\"$VERSION\",\"model\":${q(c.keeper.model)},\"workspace\":${q(c.set.text("workspace"))},\"settings\":${c.set.json()},\"agents\":[${std.text.join(agents, ",")}],\"engine\":{${c.engine_told}},\"memory\":{${c.memory_told}},\"voice\":{\"speechIn\":${c.speech_in},\"speechOut\":${c.speech_out}},\"mic\":{\"open\":${c.mic.open},\"still\":${c.mic.still}},\"jobs\":[${std.text.join(["{${x.fields()}}" for x in c.jobs_shown()], ",")}],\"cards\":[${std.text.join(["{\"at\":${seconds(k.at)},${k.fields}}" for k in c.cards], ",")}],\"asks\":[${std.text.join(asks, ",")}]"
+    let put = if c.asks.any({ a => a.n == c.talk.put }) { c.talk.put } else { 0 }
+    "\"version\":\"$VERSION\",\"put\":$put,\"model\":${q(c.keeper.model)},\"workspace\":${q(c.set.text("workspace"))},\"settings\":${c.set.json()},\"agents\":[${std.text.join(agents, ",")}],\"engine\":{${c.engine_told}},\"memory\":{${c.memory_told}},\"voice\":{\"speechIn\":${c.speech_in},\"speechOut\":${c.speech_out}},\"mic\":{\"open\":${c.mic.open},\"still\":${c.mic.still}},\"jobs\":[${std.text.join(["{${x.fields()}}" for x in c.jobs_shown()], ",")}],\"cards\":[${std.text.join(["{\"at\":${seconds(k.at)},${k.fields}}" for k in c.cards], ",")}],\"asks\":[${std.text.join(asks, ",")}]"
 }
 
 /// The jobs that are open, and the newest of those that are over.

@@ -41,7 +41,7 @@ build/dist/jarvis-core --engine-url http://127.0.0.1:8080 --home /tmp/jarvis --s
 | `engines` | the keeper's news, choosing a model, the hand-over between two models |
 | `connected` | news of the plugins |
 | `awake`, `checkup` | keeping the Mac awake; `jarvis check` |
-| `prompt` | the system text and the tools, under 1,100 tokens |
+| `prompt` | the system text and the tools, under 1,200 tokens |
 | `rules`, `shell_words` | what asks every time |
 | `fence` | the fence of the system around commands that nobody was asked about |
 | `character`, `manner`, `manner_lines` | what Jarvis says by itself, at work and as pure rules |

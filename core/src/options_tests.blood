@@ -1,5 +1,10 @@
 namespace jarvis
 
+test "a folder in front of a sub-command" {
+    assert home_first(["--home", "/x", "models", "list"]) == ("/x", ["models", "list"]) && home_first(["--home=/x", "models"]) == ("/x", ["models"])
+    assert home_first(["models", "--home", "/x"]) == ("", ["models", "--home", "/x"])
+}
+
 test "options" {
     let good = read_options(["--port", "5000", "--home=/tmp/x", "--print-url"])
     assert good is .Ok(o) && o.port == 5000 && o.home == "/tmp/x" && o.print_url

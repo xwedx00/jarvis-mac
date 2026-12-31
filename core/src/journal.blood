@@ -314,7 +314,7 @@ priv fn Journal.end(mut j: Journal, id: str, passed: bool, evidence: str, fault:
     let x = j.jobs[i]
     let note = if said.is_empty() { x.note.clone() } else { said.clone() }
     let how = if !fault.is_empty() { "NOT done. $fault" } else if passed { "done, and its check passed" } else { "handed in, unchecked" }
-    let text = "[jobs] $id is $how. Job: ${one_line(x.text, 100)}\nNote: ${if note.is_empty() { "none" } else { cut_to(note, NOTE_IN_LETTER) }}${if evidence.is_empty() { "" } else { "\nCheck: ${cut_to(evidence, EVIDENCE_IN_LETTER)}" }}"
+    let text = "[jobs] $id is $how. Job: ${one_line(x.text, 100)}\nNote: ${if note.is_empty() { "none" } else { without_marks("$id", cut_to(note, NOTE_IN_LETTER)) }}${if evidence.is_empty() { "" } else { "\nCheck: ${without_marks("the check", cut_to(evidence, EVIDENCE_IN_LETTER))}" }}"
     let state = if fault.is_empty() { "returned" } else { "failed" }
     j.put("end", "\"job\":${q(id)},\"state\":\"$state\",\"checked\":$passed,\"note\":${q(note)},\"key\":${q(key)},\"evidence\":${q(evidence)},\"letter\":\"jm${j.last_letter + 1}\",\"text\":${q(text)}")
 }
@@ -332,7 +332,7 @@ pub fn Journal.ask(mut j: Journal, id: str, attempt: u64, to: str, text: str, op
     if j.jobs[i].state == .Checking { return .Err("Your work is being checked already, so this wasn't asked.") }
     if j.jobs[i].asked >= MOST_ASKED { return .Err("You have asked $MOST_ASKED times. Go on with what you know, or call `finish` with ok=false.") }
     j.put("ask", "\"job\":${q(id)},\"attempt\":$attempt,\"to\":${q(to)},\"text\":${q(cut_to(text, ASK_BYTES))},\"options\":${q_list(options)}")
-    if to == "main" { j.put("letter", "\"job\":${q(id)},\"letter\":\"jm${j.last_letter + 1}\",\"text\":${q("[jobs] $id asks you: ${cut_to(text, ASK_IN_LETTER)}${if options.is_empty() { "" } else { " (${std.text.join(options, " / ")})" }}\nAnswer with `helper`, id: \"$id\" and the answer as job. If only the user knows, ask them.")}") }
+    if to == "main" { j.put("letter", "\"job\":${q(id)},\"letter\":\"jm${j.last_letter + 1}\",\"text\":${q("[jobs] $id asks you: ${without_marks("$id", cut_to(text, ASK_IN_LETTER))}${if options.is_empty() { "" } else { " (${std.text.join(options, " / ")})" }}\nAnswer with `helper`, id: \"$id\" and the answer as job. If only the user knows, ask them.")}") }
     .Ok(())
 }
 

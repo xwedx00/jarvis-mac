@@ -92,6 +92,8 @@ pub fn read_line(command: str) -> Line {
             // `2>&1` and `>&2` only join streams.
             if i + 1 < n && command.byte(i + 1) == '&' {
                 i += 2
+                // `>&name` is a file, too.
+                if i < n && !(std.text.is_ascii_digit(command.byte(i)) || command.byte(i) == '-') { drop_number(mut now); into_target = true; continue }
                 while i < n && (std.text.is_ascii_digit(command.byte(i)) || command.byte(i) == '-') { i += 1 }
                 drop_number(mut now)
                 continue
@@ -149,6 +151,35 @@ pub fn loose_words(command: str) -> Vec<str> {
         from = i + 1
     }
     out
+}
+
+/// The names in a command in small letters, as written and as they are without quotes and `\`: `r''m` is `rm`, and the Mac
+/// starts `rm` for `RM` as well.
+pub fn names_in(command: str) -> Vec<str> {
+    let out = [std.text.lower(leaf(w)) for w in loose_words(command)]
+    out.push("")
+    out.append_move([std.text.lower(leaf(w)) for w in loose_words(command.replace("\\\n", "").replace("'", "").replace("\"", "").replace("\\", ""))])
+    out
+}
+
+/// The words of a program without those in front that only start it, such as `env A=1`, `timeout 5` and `xargs -n 1`.
+pub fn unwrapped(s: Simple) -> Vec<Word> {
+    let words = s.words.clone()
+    while words.len() > 1 && is_starter(std.text.lower(leaf(words[0].text))) && !(leaf(words[0].text) is "find" | "eval" | "source" | ".") {
+        let _ = words.remove(0) ?? return []
+        while words.len() > 1 {
+            let t = words[0].text.clone()
+            if !(t.starts_with("-") || t.contains("=") || t == "{}" || t == "%" || (!t.is_empty() && std.text.is_ascii_digit(t.byte(0)))) { break }
+            let _ = words.remove(0) ?? return []
+        }
+    }
+    words
+}
+
+/// What a shell is told to run with `-c`, also in `-lc`, or "".
+pub fn told_to_run(words: Vec<Word>) -> str {
+    for i in 1..words.len() { if i + 1 < words.len() && words[i].text.starts_with("-") && !words[i].text.starts_with("--") && words[i].text.contains("c") { return words[i + 1].text.clone() } }
+    ""
 }
 
 priv fn is_name_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c >= 128 || c == '_' || c == '-' || c == '.' || c == '/' || c == '~' }

@@ -44,9 +44,9 @@ pub fn Ground.judge_path(g: Ground, path: str, write: bool) -> Verdict {
     .Ask { title: if write { "Write outside the workspace" } else { "Read outside the workspace" }, always: "" }
 }
 
-priv fn is_deleter(p: str) -> bool { p is "rm" | "rmdir" | "unlink" | "shred" }
+priv fn is_deleter(p: str) -> bool { p is "rm" | "rmdir" | "unlink" | "shred" | "srm" | "trash" | "truncate" }
 /// Programs that start whatever they are given, so a lasting yes to them would be one to everything.
-priv fn is_starter(p: str) -> bool { p is "env" | "time" | "nice" | "nohup" | "exec" | "command" | "eval" | "xargs" | "find" | "ssh" | "source" | "." | "caffeinate" | "launchctl" | "crontab" | "osascript" | "parallel" | "watch" | "timeout" | "script" | "builtin" }
+pub fn is_starter(p: str) -> bool { p is "env" | "time" | "nice" | "nohup" | "exec" | "command" | "eval" | "xargs" | "find" | "ssh" | "source" | "." | "caffeinate" | "launchctl" | "crontab" | "osascript" | "parallel" | "watch" | "timeout" | "script" | "builtin" }
 
 /// The files that a command deletes with programs it names openly. Nothing when that can't be told for sure.
 pub fn deleted_paths(command: str) -> Option<Vec<str>> {
@@ -55,9 +55,7 @@ pub fn deleted_paths(command: str) -> Option<Vec<str>> {
     let known: u64 = 0
     let moves = false
     for s in line.parts {
-        let p = leaf(s.program())
-        if p is "cd" | "pushd" | "popd" { moves = true }
-        if !is_deleter(p) { continue }
+        if !is_deleter(std.text.lower(leaf(s.program()))) { continue }
         known += 1
         for i in 1..s.words.len() {
             let w = s.words[i]
@@ -67,8 +65,15 @@ pub fn deleted_paths(command: str) -> Option<Vec<str>> {
         }
     }
     let named: u64 = 0
-    for w in loose_words(command) { if is_deleter(leaf(w)) { named += 1 } }
-    if named == 0 { return .Some([]) }
+    for w in names_in(command) {
+        if is_deleter(w) { named += 1 }
+        // Afterwards a path leads somewhere else.
+        if w is "cd" | "chdir" | "pushd" | "popd" | "ln" | "mv" { moves = true }
+    }
+    // Each was counted as it is written and without its quotes.
+    let plain = loose_words(command).count({ w => is_deleter(std.text.lower(leaf(w))) })
+    named = std.num.max(plain, named - plain)
+    if named == 0 && known == 0 { return .Some([]) }
     if named != known || moves || line.hidden { return .None }
     .Some(out)
 }
@@ -76,8 +81,9 @@ pub fn deleted_paths(command: str) -> Option<Vec<str>> {
 /// Whether a command uses this program to change this program. What only reads is free, and everything else asks, so a new
 /// word is safe by itself.
 fn changes_jarvis(command: str) -> bool {
-    let words = [std.text.lower(leaf(w)) for w in loose_words(command)]
+    let words = names_in(command)
     for i in 0..words.len() {
+        if words[i] == "--print-url" { return true }
         if !(words[i] is "jarvis" | "jarvis-core") && !words[i].starts_with("jarvis-core-") { continue }
         for k in i + 1..words.len() {
             if words[k] is "jarvis" | "jarvis-core" { break }
@@ -92,28 +98,89 @@ fn changes_jarvis(command: str) -> bool {
     false
 }
 
+/// Whether something in a command deletes without a program for it whose files could be read off.
+fn deletes_unseen(words: Vec<str>) -> bool {
+    if words.contains("-delete") || (words.contains("git") && words.contains("clean")) || (words.contains("rsync") && words.any({ w => w.starts_with("--del") || w == "--remove-source-files" })) { return true }
+    words.any({ w => w.contains("rmtree") || w.contains("rmsync") || w.contains("unlinksync") || w.contains("os.remove") || w.contains("os.unlink") || w.contains("rmdir") && w != "rmdir" })
+}
+
+/// Why it can't be told which programs a command starts, or "".
+fn unreadable(command: str) -> str {
+    let line = read_line(command)
+    for s in line.parts {
+        let words = unwrapped(s)
+        if words.is_empty() { continue }
+        let p = std.text.lower(leaf(words[0].text))
+        // `~` leads to a program that can be read off, the others don't.
+        for sign in ["$$", "`", "*", "?", "["] { if !words[0].plain && words[0].text.contains(sign) { return "it hides which program it starts" } }
+        let rest = words.slice(1, words.len())
+        let operands = [w.text.clone() for w in rest if !w.text.starts_with("-")]
+        let elsewhere = operands.is_empty() || operands[0].starts_with("/dev/")
+        if is_shell(p) {
+            let told = told_to_run(words)
+            if !told.is_empty() { if told.contains("$$(") || told.contains("`") { return "a shell that reads its commands from elsewhere" }; if told != command { let why = unreadable(told); if !why.is_empty() { return why } } }
+            else if elsewhere || rest.any({ w => w.text.starts_with("-") && !w.text.starts_with("--") && w.text.contains("s") }) { return "a shell that reads its commands from elsewhere" }
+        }
+        if p is "source" | "." | "eval" && (elsewhere || rest.any({ w => w.text.contains("$$(") || w.text.contains("`") })) { return "a shell that reads its commands from elsewhere" }
+        if p is "python" | "python3" | "perl" | "ruby" | "node" | "php" && !command.contains("<<") && (rest.is_empty() || rest[rest.len() - 1].text == "-") { return "a program that reads its commands from elsewhere" }
+        // What these start isn't a child of the command, so no fence is around it.
+        if p == "open" && rest.any({ w => w.text is "-a" | "-b" | "-n" || w.text.ends_with(".command") || w.text.ends_with(".app") || w.text.ends_with(".terminal") || w.text.ends_with(".tool") || w.text.ends_with(".workflow") }) { return "it opens another program" }
+        if p == "git" && rest.find({ w => !w.text.starts_with("-") }) is .Some(verb) && !verb.plain { return "it hides what git does" }
+    }
+    // `$'\x72m'` is `rm`.
+    if command.contains("$$'") && (command.contains("\\x") || command.contains("\\u") || command.contains("\\U") || command.contains("\\0") || command.contains("\\1")) { return "it hides which program it starts" }
+    ""
+}
+
+/// Whether a lasting yes can cover a command: it starts programs that can be read off, and nothing in it leads out of the
+/// workspace. Programs that run what they are given never do.
+pub fn Ground.may_last(g: Ground, command: str) -> bool {
+    let .Some(programs) = g.programs(command) else { return false }
+    for p in programs { if is_starter(std.text.lower(leaf(p))) || is_shell(std.text.lower(leaf(p))) { return false } }
+    for s in read_line(command).parts {
+        let p = std.text.lower(leaf(s.program()))
+        // `git -c alias.x=!…` runs anything.
+        if p == "git" && s.words.any({ w => w.text == "-c" || w.text.starts_with("--config-env") || w.text.starts_with("--exec-path") }) { return false }
+        let runs = p is "python" | "python3" | "perl" | "ruby" | "node" | "php" | "bun" | "deno" | "awk"
+        for k in 1..s.words.len() {
+            let t = s.words[k].text.clone()
+            if runs && (p == "awk" || t == "-" || (t.starts_with("-") && !t.starts_with("--") && (t.contains("c") || t.contains("e") || t.contains("p"))) || t is "--eval" | "--print") { return false }
+            // `--file=/etc/x` leads out as well.
+            let path = if t.starts_with("-") && t.contains("=") { t[(t.find("=") ?? 0) + 1..].clone() } else { t.clone() }
+            if path.contains("..") || path.contains("$$") || path.starts_with("~") || (path.starts_with("/") && !is_inside(path, g.workspace)) { return false }
+        }
+    }
+    true
+}
+
 /// Whether a command names a hidden folder in a way that hides which one: with quotes, patterns or braces in it.
 fn names_hidden(command: str) -> bool {
     let c = std.text.lower(command).replace("'", "").replace("\"", "").replace("\\", "")
-    for s in [".jarvis", "jarvis_home", "/.j*", "/.j?", "/.j[", "/.*", "/.?", "/.[", "/.{", "{.j"] { if c.contains(s) { return true } }
+    for s in [".ssh", ".jarvis", "jarvis_home", "xdg_config_home", "/.j*", "/.j?", "/.j[", "/.*", "/.?", "/.[", "/.{", "{.j"] { if c.contains(s) { return true } }
     for w in c.replace("\n", " ").replace("\t", " ").split(" ") { for s in [".j*", ".j?", ".j[", ".*", ".?", ".["] { if w.starts_with(s) { return true } } }
+    // A pattern in a hidden name, such as `~/.s*` or `~/.[s]sh`.
+    let i: u64 = 0
+    while i < c.len() {
+        if c.byte(i) == '.' && (i == 0 || c.byte(i - 1) is '/' | ' ' | '=' | '{' | ',' | '<' | '>' | '(') {
+            while i < c.len() && !(c.byte(i) is '/' | ' ' | '\n' | '\t' | ';' | '|' | '&') { if c.byte(i) is '*' | '?' | '[' | '{' | '$' | '`' { return true }; i += 1 }
+        }
+        i += 1
+    }
     false
 }
 
 /// Why a command needs a yes in every mode, or "". `deletes_outside` is what the caller found out about `deleted_paths`.
 pub fn Ground.always_asks(g: Ground, command: str, deletes_outside: bool) -> str {
-    let words = [leaf(w) for w in loose_words(command)]
-    for w in words { if w is "sudo" | "doas" | "su" | "pkexec" | "osascript" { return "Needs your yes every time: $w" } }
-    if words.contains("git") && words.contains("push") { return "Needs your yes every time: git push" }
-    if deletes_outside || words.contains("-delete") { return "Needs your yes every time: it may delete outside the workspace" }
+    let words = names_in(command)
+    for w in words { if w is "sudo" | "doas" | "su" | "pkexec" | "osascript" | "launchctl" | "crontab" | "systemd-run" { return "Needs your yes every time: $w" } }
+    if words.contains("git") && (words.contains("push") || words.contains("send-pack")) { return "Needs your yes every time: git push" }
+    if deletes_outside || deletes_unseen(words) { return "Needs your yes every time: it may delete outside the workspace" }
     let low = std.text.lower(command)
     if changes_jarvis(command) { return "Needs your yes every time: it changes Jarvis" }
     if names_hidden(command) { return "Needs your yes every time: it names a protected folder" }
     if low.contains(".ssh") || low.contains(".jarvis") || g.guarded.any({ f => low.contains(std.text.lower(f)) }) { return "Needs your yes every time: it names a protected folder" }
-    let line = read_line(command)
-    // What comes out of a pipe can't be read here.
-    for i in 0..line.parts.len() { if is_shell(leaf(line.parts[i].program())) && line.parts[i].words.len() == 1 { return "Needs your yes every time: a shell that reads its commands from elsewhere" } }
-    ""
+    let why = unreadable(command)
+    if why.is_empty() { "" } else { "Needs your yes every time: $why" }
 }
 
 /// The programs of a command that need a yes, each once. Nothing when more happens in it than starting programs in the

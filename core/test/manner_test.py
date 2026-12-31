@@ -3,7 +3,7 @@
 
     python3 core/test/manner_test.py http://127.0.0.1:19520 [--humour 2] [--model NAME] [--think] [--out answers.json]
 
-Counts what can be counted: length, repeated sentences, forbidden openers. Whether an answer is funny, and right, and
+Counts what can be counted: length, repeated sentences, forbidden openers, words copied from the system text. Whether an answer is funny, and right, and
 whether a joke stands in the wrong place, somebody has to read. It is one talk, as in life, so that repetition shows.
 """
 import argparse, json, re, sys, time, urllib.request
@@ -64,6 +64,7 @@ def main():
         if len(text.split()) > 70 and kind != "file": faults.append("long")
         if got.get("finish_reason") == "length": faults.append("cut off")
         if not text: faults.append("empty")
+        if re.search(r"a gross|clear your afternoon|\[(Mac|jobs|From memory)\]", text): faults.append("copied from the system text")
         if OPENERS.match(text): faults.append("opener")
         for s in re.split(r"(?<=[.!?])\s+", text):
             k = re.sub(r"\W+", " ", s.lower()).strip()

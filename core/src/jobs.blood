@@ -220,8 +220,39 @@ priv fn Core.wake_stopped(mut c: Core, x: Job) -> str needs { World } {
 
 pub fn Core.job_of(c: Core, i: u64) -> Option<Job> { c.journal.job(c.agents[i].job) }
 
+/// So long a call waits for the ones before it, in case one of them never comes.
+const TURN_MS: u64 = 5000
+
+/// The engine starts the calls of one message at the same time, so they come in any order. With `ask` and `finish` only the first
+/// counts, and that has to be the first of the message: a later one waits until all before it have come.
+priv fn Core.is_early(mut c: Core, i: u64, x: engine.HelmCall, since: u64) -> bool needs { World } {
+    let message = "${x.sid}/${x.message}/"
+    let now = now_ms()
+    let begun = if since == 0 { now } else { since }
+    let missing = false
+    for r in c.agents[i].runs {
+        if r.call == x.call { break }
+        if r.name is "ask" | "finish" && !c.talk.came.contains("$message${r.call}") { missing = true }
+    }
+    if missing && now.saturating_sub(begun) < TURN_MS { c.talk.early.push(Early { x: x.clone(), since: begun }); return true }
+    c.talk.came.push("$message${x.call}")
+    if c.talk.came.len() > 200 { let _ = c.talk.came.remove(0) ?? return false }
+    false
+}
+
+/// Tries the calls again that came too early.
+priv fn Core.tend_early(mut c: Core) needs { World } {
+    if c.talk.early.is_empty() { return }
+    let all = std.mem.replace(mut c.talk.early, [])
+    for e in all {
+        let i = c.agent_of(e.x.sid) ?? continue
+        if e.x.name == "ask" { c.ask_from_helper(i, e.x, e.since) } else { c.finish_tool(i, e.x, e.since) }
+    }
+}
+
 /// `ask` of a helper.
-pub fn Core.ask_from_helper(mut c: Core, i: u64, x: engine.HelmCall) needs { World } {
+pub fn Core.ask_from_helper(mut c: Core, i: u64, x: engine.HelmCall, since: u64 = 0) needs { World } {
+    if c.is_early(i, x, since) { return }
     let (text, to) = (said_in(x.args, ["text", "question"]), if std.text.lower(loose_text(x.args, "to").trim()) is "user" | "the user" { "user" } else { "main" })
     if text.is_empty() { c.host_answer(x, false, "`text` is missing: write your question in it."); return }
     let id = c.agents[i].job.clone()
@@ -255,7 +286,8 @@ pub fn Core.answer_job(mut c: Core, id: str, text: str) needs { World } {
 }
 
 /// `finish` of a helper: nobody believes it before the program has looked.
-pub fn Core.finish_tool(mut c: Core, i: u64, x: engine.HelmCall) needs { World } {
+pub fn Core.finish_tool(mut c: Core, i: u64, x: engine.HelmCall, since: u64 = 0) needs { World } {
+    if c.is_early(i, x, since) { return }
     let id = c.agents[i].job.clone()
     let ok = loose_flag(x.args, "ok") ?? { c.host_answer(x, false, "`ok` has to be true or false: true when the job is done. Call `finish` again with it."); return }
     let said = c.journal.finish(id, c.agents[i].attempt, "${x.sid}/${x.message}/${x.call}", ok, said_in(x.args, ["note", "result", "text", "summary"]))
@@ -298,7 +330,8 @@ priv fn Core.check_is_allowed(c: Core, x: Job) -> bool {
 pub fn Core.run_check(mut c: Core, id: str, fenced: bool = false) needs { World } {
     let k = c.checks.find_index({ x => x.job == id }) ?? return
     let .Some(x) = c.journal.job(id) else { return }
-    let argv: Vec<str> = if fenced && c.agent_at(x.agent()) is .Some(i) { c.fence_for(c.agents[i].sid.clone(), x.check) } else { [] }
+    // Its helper may be gone, the fence is the same.
+    let argv: Vec<str> = if fenced { c.fence_in(x.folder, x.write, x.check, x.folder) } else { [] }
     for w in ["/bin/sh", "-c", x.check.clone()] { argv.push(w.clone()) }
     let child = start(Start { argv, env: ["TERM=dumb", "NO_COLOR=1", "GIT_TERMINAL_PROMPT=0", "CI=1"], cwd: x.folder.clone() }) catch { std.os.Errno { .. } => { c.end_check(id, false, "the check can't be started", ""); return } }
     std.sys.Poll.register(mut c.poll, child.out, std.sys.Token { raw: mark_of(FROM_CHECK, child.out) }, std.sys.Interest.of(.Readable)) ?? ()
@@ -368,6 +401,7 @@ pub fn Core.end_check(mut c: Core, id: str, passed: bool, fault: str, evidence: 
 pub fn Core.tend_jobs(mut c: Core) needs { World } {
     if c.quitting { return }
     c.write_journal()
+    c.tend_early()
     c.tend_talk()
     c.forget_helpers()
     let working = c.journal.jobs.count({ x => x.state is .Running | .Asking | .Checking })

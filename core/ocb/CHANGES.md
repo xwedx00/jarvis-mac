@@ -25,4 +25,5 @@ Ours, all behind `Setup.helm` (without one the engine behaves as before):
   environment from there. What a command leaves behind in its process group ends with it.
 - `jobs.blood`, `core_allow.blood`: a command may run inside a fence of the system (`StartWord.fenced`). When it fails with the words of a
   refusal, the model is told so, and the same command is asked about when it comes again.
+- `jobs.blood`: a line of an output that looks like one of our own notes to the model is marked as the command's.
 - `session_api.blood`: `POST /api/session/ID/cut`.

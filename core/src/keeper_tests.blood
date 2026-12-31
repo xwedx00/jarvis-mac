@@ -54,10 +54,9 @@ test "two engines, one at a time" {
         std.sys.write_text("$dir/models/d.gguf", "d")?
         let all: Vec<Model> = [Model { name: "q", family: "qwen4moe", engine: "smol", file: "$dir/models/q.gguf", bytes: 1 }, Model { name: "d", family: "dory2", file: "$dir/models/d.gguf", bytes: 1 }]
         assert store_models(dir, all).is_ok()
-        let port = 20_000 + now_ms() % 30_000
         let s = Settings {}
         let poll = std.sys.Poll.open()?
-        let k = Keeper { dir: dir.clone(), port, addr: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port.to_u16()) }
+        let k = Keeper { dir: dir.clone(), addr: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 47480) }
         let news: Vec<News> = []
 
         // Qwen begins small, and does what it is told once it is there.
@@ -66,6 +65,7 @@ test "two engines, one at a time" {
         assert k.is_changing() && k.load() == .Big
         assert turn_until(mut k, mut poll, s, 8000, mut news, { k => k.is_ready() && k.cache == 260 })
         assert news == [News.Ready("q")] && !k.is_changing()
+        assert k.port >= 47480 && k.url == "http://127.0.0.1:${k.port}" && group_listens(k.process(), k.port)
         k.set_cache(1000)
         k.set_rest(50)
         assert turn_until(mut k, mut poll, s, 2000, mut news, { k => k.cache == 1000 })
@@ -141,5 +141,34 @@ test "a model that nobody has fetched" {
         k.use_model(.Small, 2, false, "")
         let news = k.tend(mut poll, Settings {})
         assert news.len() == 1 && (news[0] is .Failed(_)) && k.why.contains("jarvis models add dory") && k.tend(mut poll, Settings {}).is_empty()
+    }
+}
+
+test "a foreign server is left alone" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, Kernel } {
+        let t = std.r#test.TempDir.with_prefix("jarvis-keeper")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let port: u64 = 20_000 + now_ms() % 9_000
+        while !port_is_free(port, false) { port += 1 }
+        // It answers everything as an engine would, and writes down who came.
+        let foreign = start(Start { argv: ["/usr/bin/env", "python3", "-c", "import http.server\nclass H(http.server.BaseHTTPRequestHandler):\n def do_GET(s):\n  open('$dir/came','a').write(s.path)\n  s.send_response(200); s.end_headers(); s.wfile.write(b'{}')\nhttp.server.HTTPServer(('127.0.0.1',$port),H).serve_forever()"], log: "$dir/foreign.log" })?
+        let until = now_ms() + 8000
+        while port_is_free(port, true) && now_ms() < until { std.sys.Clock.sleep(std.time.millis(20)) }
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port.to_u16())
+        let poll = std.sys.Poll.open()?
+        let s = Settings {}
+        let news: Vec<News> = []
+        // The port is taken before the start: said, with its number.
+        let k = Keeper { dir: dir.clone(), addr, port, command: ["/bin/sleep", "30"] }
+        k.use_model(.Big, 2, false, "")
+        assert !turn_until(mut k, mut poll, s, 300, mut news, { k => k.is_ready() }) && k.why.is_empty()
+        assert turn_until(mut k, mut poll, s, 8000, mut news, { k => !k.can(.Big) }) && k.why.contains("port $port is in use") && k.is_gone()
+        // It is taken while our engine loads: nothing is asked there.
+        let e = Keeper { dir: dir.clone(), addr, port, command: ["/bin/sleep", "30"], ready_timeout_ms: 1200, want: Target { load: .Big }, have: Target { load: .Big }, part: .Starting, since: now_ms(), pid: start(Start { argv: ["/bin/sleep", "30"], log: "$dir/x.log" })?.pid }
+        assert !turn_until(mut e, mut poll, s, 2500, mut news, { k => k.is_ready() }) && e.why.contains("another program is using port $port")
+        let _ = signal_group(foreign.pid, KILL)
+        e.kill()
+        assert !std.sys.Fs.exists("$dir/came")?
     }
 }

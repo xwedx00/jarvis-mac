@@ -144,12 +144,23 @@ pub fn Ask.matches(a: Ask, words: str) -> Option<Decision> {
     if words.trim().ends_with("?") { return .None }
     if a.kind == .Allow {
         if is_always(w) && !a.always.is_empty() { return .Some(Decision { yes: true, key: "always", always: true }) }
-        if is_yes(w) || (a.is_strict() && a.names_deed(said)) { return .Some(Decision { yes: true, key: "yes" }) }
+        if is_yes(w) || a.names_deed(said) { return .Some(Decision { yes: true, key: "yes" }) }
         if is_no(w) { return .Some(Decision { key: "no" }) }
         return .None
     }
     let i = a.option_said(said) ?? return .None
     .Some(Decision { yes: true, key: a.options[i].key.clone(), text: a.options[i].text.clone() })
+}
+
+/// The questions that a yes could be for just as well as for the one at `at`. The screen may show another one than was read out.
+pub fn doubles(asks: Vec<Ask>, at: u64, words: str) -> Vec<u64> {
+    [i for i in 0..asks.len() if asks[i].kind == asks[at].kind && asks[i].matches(words) is .Some(d) && d.yes]
+}
+
+/// Asks back which one was meant, with the deeds named.
+pub fn which_one(asks: Vec<Ask>) -> str {
+    let names = [one_line(if a.detail.is_empty() { a.title } else { a.detail }, 60) for a in asks]
+    "Which one? ${std.text.join(names, ", or: ")}. Say yes with its words, or choose on the screen."
 }
 
 /// Whether words begin like an order or a question to Jarvis.
