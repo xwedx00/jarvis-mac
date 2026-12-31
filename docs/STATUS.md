@@ -7,7 +7,7 @@
 |---|---|---|---|
 | Engine for Qwen 4 | `engine/` | its own tests on Linux: K/V cache on the SSD, expert store with broken and slow disks, all new kernels run on the processor and compared with the originals; compiles for arm64 macOS against stand-in headers; two hostile reviews | Metal's compiler, speed, quality, any real model. All speeds are calculated |
 | Engine for Dory 2.0 | `scripts/build_dory.sh`, NVIDIA's branch of llama.cpp | the same source on Linux with the real model | the Mac build |
-| Core | `core/` | about 160 unit tests, 75 end-to-end tests with a stand-in engine; 10 tasks with the real Dory (8 of 8 of those that were compared); two hostile reviews, 30 and 10 findings repaired; 14 MB at most | the fence on macOS, a freeze of hours, Qwen 4 |
+| Core | `core/` | about 160 unit tests, 75 end-to-end tests with a stand-in engine; the real Dory on Linux: 8 of 8 tasks with its new instructions put in from outside, then 3 of 4 with them built in, one pass each; two hostile reviews, 30 and 10 findings repaired; 14 MB at most | the fence on macOS, a freeze of hours, Qwen 4 |
 | Guard | `core/src/{guard,balance}.blood` | 20 cases and 200 invented days in a simulation, calculation checked twice (`LOAD.md`) | every reading of a real Mac |
 | Memory of the assistant | `core/src/{facts,days,recall}.blood` | 440 questions, 61 to 78 % found; five years of talk in 10 ms | learning with Qwen 4 |
 | Plugins | `core/src/plugin*.blood`, `plugins/` | all four kinds, crashes, limits, changed files | `mac` with real apps |
@@ -24,7 +24,9 @@
 - A report of a background command is lost if Jarvis restarts right after a new conversation began.
 - The fence does not protect `.git/hooks` of repositories below the workspace; `swift build` and `xcodebuild` run without it.
 - In `mode` "auto" some commands can't be judged by their words (listed in `core/src/asking_tests.blood`); the fence is what holds them. Until it has run on a Mac, use "ask".
-- Dory: "remember this" and summing up a file failed once each (with one loop). Its thinking is off by default.
+- Dory: in the last run it invented a port number instead of reading the file (`reading` in `core/test/real_model.py`), and a piece of its broken tool call (`<function`) was shown. "Remember this" and summing up a
+  file failed once each (with one loop). Check what it says about files. Its thinking is off by default.
+- Two tests fail now and then on a busy computer and pass when repeated: "a server over HTTP" (plugins) and one start of the stand-in engine in `e2e_jobs.py`.
 - Expert types Q4_0, Q8_0 and F16 of fine-tuned Qwen 4 files work slowly.
 
 - "Be Quiet" in the app's menu also freezes the helpers (`POST /stop`); they go on from the screen.
