@@ -46,6 +46,8 @@ pub struct UseCall {
     /// Whether the person has said yes to this very call, and whether it was sent a second time.
     agreed: bool = false
     again: bool = false
+    /// How often the user was asked for more rights on its account. Twice at most: to read there, and then to write.
+    widened: u64 = 0
 }
 
 @derive(Eq, Show)
@@ -94,12 +96,14 @@ pub struct PluginLive {
     pages: u64 = 0
     /// Since when its output is closed.
     closed: u64 = 0
+    /// Its program files as they were when it started, by size and time.
+    files: str = ""
 }
 
 /// A process that is on its way out. `from` is what it was to add, for one that adds a plugin, and `log` what it said.
 pub struct PluginLeaving { pid: i32, stage: u64 = 0, until: u64, from: str = "", log: str = "" }
 
-pub enum PluginAsk { Start { plugin: str, print: str }, Call { n: u64 }, Wider { n: u64, folder: str }, Host { plugin: str, id: str } }
+pub enum PluginAsk { Start { plugin: str, seal: str }, Call { n: u64 }, Wider { n: u64, folder: str, read: bool }, Host { plugin: str, id: str } }
 
 pub struct Plugins {
     pub at: PluginPlaces
@@ -120,8 +124,12 @@ pub struct Plugins {
     asks: Vec<(str, PluginAsk)> = []
     next: u64 = 1
     news: Vec<PluginNews> = []
-    /// What was allowed until this program ends.
+    /// What was allowed until this program ends: the plugin and its seal.
     today: Vec<str> = []
+    /// Folders that were allowed until then: the plugin, the folder, and whether only for reading.
+    lent: Vec<(str, str, bool)> = []
+    /// The seal of the files of each, with their sizes and times then, so that they are read again only after a change.
+    seals: Map<str, (str, str)> = Map.new()
     /// How often in a row each crashed, and when last.
     crashes: Map<str, (u64, u64)> = Map.new()
     /// What could not be added, and why.
@@ -155,8 +163,19 @@ pub fn Plugins.reload(mut p: Plugins, anyway: bool) -> bool needs { World } {
     p.stamp = stamp
     p.notes = read_notes(read_or_empty(notes_file(p.at.dir)))
     p.all = find_plugins(p.at, p.notes)
+    p.lend()
     p.news.push(.Changed)
     true
+}
+
+/// Gives every plugin the folders that were allowed until Jarvis ends.
+priv fn Plugins.lend(mut p: Plugins) {
+    for i in 0..p.all.len() {
+        for x in p.lent {
+            if x.0 != p.all[i].name { continue }
+            if x.2 { if !p.all[i].more_read.contains(x.1) { p.all[i].more_read.push(x.1.clone()) } } else if !p.all[i].more_write.contains(x.1) { p.all[i].more_write.push(x.1.clone()) }
+        }
+    }
 }
 
 /// Another folder to work in.
@@ -225,7 +244,7 @@ pub fn Plugins.use_it(mut p: Plugins, sid: str, call: str, args: str) needs { Wo
     if x.off { p.finish(n, "${x.name} is switched off. Only the user switches it on: `jarvis plugins on ${x.name}`, or in the settings.", true); return }
     if !x.fault.is_empty() { p.finish(n, "${x.name} can't be used: ${x.fault} (${x.from})", true); return }
     p.count_use(x.name)
-    if x.kind == .Skill { p.finish_skill(n, x); return }
+    if x.kind == .Skill { p.use_skill(n, x); return }
     // What it wants to call can also stand in the input.
     let inner = ocb.text_at(input, "tool")
     if tool.is_empty() && x.known && x.tools.len() != 1 && x.tools.any({ t => t.name == inner }) {
@@ -271,9 +290,10 @@ pub fn Plugins.answer(mut p: Plugins, id: str, yes: bool, always: bool) -> bool 
     let k = p.asks.find_index({ a => a.0 == id }) ?? return false
     let (_, what) = p.asks.remove(k) ?? return false
     match what {
-        .Start { plugin, print } => {
-            if yes && always { p.took_note(change_notes(p.at.dir) { mut n => n.yes.insert(plugin.clone(), print.clone()) }) }
-            if yes { p.today.push("$plugin $print") }
+        .Start { plugin, seal } => {
+            // What is allowed is what was there when it was asked. If it changed since, it asks again.
+            if yes && always { p.took_note(change_notes(p.at.dir) { mut n => n.yes.insert(plugin.clone(), seal.clone()) }) }
+            if yes { p.today.push("$plugin $seal") }
             let waiting = [c.n for c in p.calls if c.plugin == plugin && c.part == .Asking]
             for n in waiting {
                 if yes { if p.call_at(n) is .Some(i) { p.calls[i].part = .Fresh }; p.advance(n) }
@@ -284,13 +304,14 @@ pub fn Plugins.answer(mut p: Plugins, id: str, yes: bool, always: bool) -> bool 
             let i = p.call_at(n) ?? return true
             if yes { p.calls[i].agreed = true; p.calls[i].part = .Fresh; p.advance(n) } else { p.finish(n, "The user said no. Don't try it another way.", true) }
         },
-        .Wider { n, folder } => {
+        .Wider { n, folder, read } => {
             let i = p.call_at(n) ?? return true
             let name = p.calls[i].plugin.clone()
-            if !yes { p.finish(n, "$name may not write in $folder, the user said no.", true); return true }
-            if always { p.took_note(change_notes(p.at.dir) { mut x => x.wider.push((name.clone(), folder.clone())) }) }
-            // This comes on top of what it says it may do, and it has to start again with it. That needs no second yes.
-            if p.find(name) is .Some(x) { p.all[x].may.write.push(folder.clone()); p.today.push("$name ${short_hash(p.all[x].wishes())}") }
+            if !yes { p.finish(n, "$name may not ${if read { "read" } else { "write" }} in $folder, the user said no.", true); return true }
+            if always { p.took_note(change_notes(p.at.dir) { mut x => if read { x.reads.push((name.clone(), folder.clone())) } else { x.wider.push((name.clone(), folder.clone())) } }) }
+            // This comes on top of what it says it may do, and it has to start again with it.
+            p.lent.push((name.clone(), folder.clone(), read))
+            p.lend()
             if p.live(name) is .Some(l) { p.end_live(l, "it starts again with more rights", false) }
             if p.call_at(n) is .Some(j) { p.calls[j].part = .Fresh; p.calls[j].until = 0; p.advance(n) }
         },
@@ -360,6 +381,15 @@ pub fn as_information(name: str, text: str) -> str {
     out
 }
 
+/// A skill runs nothing, so it is used without a question. But what the user has seen it say counts: when it is different later,
+/// it asks, because the model does what it says.
+priv fn Plugins.use_skill(mut p: Plugins, n: u64, x: Plugin) needs { World } {
+    if x.theirs { p.finish_skill(n, x); return }
+    let seal = p.seal(x)
+    if p.notes.yes.lookup(x.name).is_none() && !seal.is_empty() { p.took_note(change_notes(p.at.dir) { mut n => n.yes.insert(x.name.clone(), seal.clone()) }) }
+    if p.is_allowed(x, seal) { p.finish_skill(n, x) } else if p.call_at(n) is .Some(k) { p.calls[k].plugin = x.name.clone(); p.ask_to_start(n, x, seal) }
+}
+
 priv fn Plugins.finish_skill(mut p: Plugins, n: u64, x: Plugin) needs { World } {
     let d = engine.SkillDef { id: x.name.clone(), name: x.name.clone(), path: x.entry.clone() }
     let .Some((body, files)) = engine.lent_skill_text(d) else { p.finish(n, "The text of ${x.name} can't be read: ${x.entry}", true); return }
@@ -370,11 +400,32 @@ priv fn Plugins.finish_skill(mut p: Plugins, n: u64, x: Plugin) needs { World } 
     p.finish(n, if x.theirs { "This skill came with the project, not from the user.\n${as_information(x.name, text)}" } else { text }, false)
 }
 
-pub fn Plugins.may_start(p: Plugins, x: Plugin) -> bool {
-    let print = short_hash(x.wishes())
-    if p.today.contains("${x.name} $print") { return true }
+/// What a yes is given to: what the plugin wants, and what its files are. "" when it has too many files to watch over.
+pub fn Plugins.seal(mut p: Plugins, x: Plugin) -> str needs { std.sys.Fs } {
+    let quick = seal_of(x.code, false)
+    if quick.is_empty() { return "" }
+    let known = p.seals.lookup(x.name)
+    let files = if known is .Some((q, f)) && q == quick { f.clone() } else { seal_of(x.code, true) }
+    p.seals.insert(x.name.clone(), (quick, files.clone()))
+    "${x.wish_seal()}.$files"
+}
+
+pub fn Plugins.is_allowed(p: Plugins, x: Plugin, seal: str) -> bool {
+    if seal.is_empty() { return false }
+    if p.today.contains("${x.name} $seal") { return true }
     // A project can change under the user's hands, so a yes for it holds only until Jarvis ends.
-    !x.theirs && p.notes.yes.lookup(x.name) == .Some(print)
+    !x.theirs && p.notes.yes.lookup(x.name) == .Some(seal.clone())
+}
+
+/// Asks whether a plugin may be used, and says when that is because it changed.
+priv fn Plugins.ask_to_start(mut p: Plugins, n: u64, x: Plugin, seal: str) needs { std.sys.Fs } {
+    let k = p.call_at(n) ?? return
+    for a in p.asks { if a.1 is .Start { plugin, .. } && plugin == x.name { p.calls[k].part = .Asking; return } }
+    let old = p.notes.yes.lookup(x.name) ?? ""
+    let changed = !old.is_empty() && !x.theirs
+    let why = if !changed { "" } else if old.starts_with("${x.wish_seal()}.") { "Its files have changed since you allowed it: ${std.text.join(x.code, ", ")}\n" } else { "It wants something else than when you allowed it.\n" }
+    let bare = if p.limits.fence == .None && x.kind != .Skill && x.url.is_empty() { "\nThis system has no fence, so nothing holds it to that." } else { "" }
+    p.ask(n, .Start { plugin: x.name.clone(), seal: seal.clone() }, if changed { "${x.name} has changed. Still use it?" } else { "Use the plugin ${x.name}?" }, "$why${x.about}\n${x.wishes()}$bare", !x.theirs && !seal.is_empty())
 }
 
 priv fn Plugins.ask(mut p: Plugins, n: u64, move what: PluginAsk, title: str, detail: str, lasting: bool) {
@@ -400,6 +451,7 @@ priv fn Plugins.advance(mut p: Plugins, n: u64) needs { World } {
     let .Some(i) = p.find(c.plugin) else { p.finish(n, "${c.plugin} isn't there any more.", true); return }
     let x = p.all[i].clone()
     if !x.usable() { p.finish(n, "${x.name} was switched off meanwhile.", true); return }
+    if x.kind == .Skill { p.use_skill(n, x); return }
     if c.lists && x.known { p.finish_list(n, x); return }
     // A wrong input is said before anything starts.
     if !c.lists && x.known {
@@ -411,15 +463,17 @@ priv fn Plugins.advance(mut p: Plugins, n: u64) needs { World } {
             },
         }
     }
-    if !p.may_start(x) {
-        let waits = false
-        for a in p.asks { if a.1 is .Start { plugin, .. } && plugin == x.name { waits = true } }
-        if waits { p.calls[k].part = .Asking; return }
-        p.ask(n, .Start { plugin: x.name.clone(), print: short_hash(x.wishes()) }, "Use the plugin ${x.name}?", "${x.about}\n${x.wishes()}", !x.theirs)
-        return
+    // One that runs was allowed. When its files are different now, it ends first, once nobody waits for it.
+    if p.live(x.name) is .Some(l) {
+        if seal_of(x.code, false) != p.lives[l].files {
+            if !p.lives[l].open.is_empty() { p.calls[k].part = .Waiting; return }
+            p.end_live(l, "it was changed", false)
+        }
     }
-    if x.once { p.start_once(n, x); return }
     if p.live(x.name).is_none() {
+        let seal = p.seal(x)
+        if !p.is_allowed(x, seal) { p.ask_to_start(n, x, seal); return }
+        if x.once { p.start_once(n, x); return }
         let why = p.start_live(x, 0)
         if !why.is_empty() { p.finish(n, "${x.name} can't start: $why", true); return }
     }
@@ -514,7 +568,7 @@ priv fn Plugins.start_live(mut p: Plugins, x: Plugin, once: u64) -> str needs { 
     }
     let path = wide_path(p.at.home)
     let data = plugin_data_dir(p.at.dir, x.name)
-    let fence = x.fence_words(p.at, p.limits.fence)
+    live.files = seal_of(x.code, false)
     let paths = std.sys.EnvMap.from([("PATH", path.clone())]) ?? return "PATH can't be read"
     let command = x.command.clone()
     if x.kind == .OpenCode {
@@ -525,18 +579,30 @@ priv fn Plugins.start_live(mut p: Plugins, x: Plugin, once: u64) -> str needs { 
         command[0] = found
     }
     if !is_folder(x.cwd) { return "there is no folder ${x.cwd}" }
+    // Its own files by their real names: the way to them through links may not be there behind the fence.
+    if x.kind != .OpenCode {
+        for k in 1..command.len() {
+            let path = path_from(command[k], x.cwd, p.at.home)
+            if !(std.sys.Fs.exists(path) ?? false) { continue }
+            let real = link_free(path)
+            if x.code.any({ c => is_inside(real, c) }) { command[k] = real }
+        }
+    }
+    let plan = x.fence_plan(p.at, [c.clone() for c in command if c.starts_with("/") && !is_folder(c)])
+    let fence: Vec<str> = if x.may.free { [] } else { plan.words(p.limits.fence) }
+    let cwd = if fence.is_empty() { x.cwd.clone() } else { plan.cwd.clone() }
     let argv: Vec<str> = ["/usr/bin/env"]
     // Keys of the user are for those who are given them by name.
     for v in std.sys.Env.vars() { if engine.lent_is_secret(v.0) && !x.env.any({ e => e.0 == v.0 }) { argv.push("-u"); argv.push(v.0.clone()) } }
     argv.append_move(fence)
     argv.append_move(command)
     if once != 0 && p.call_at(once) is .Some(k) { argv.push("{\"tool\":${q(p.calls[k].tool)},\"input\":${p.calls[k].input}}") }
-    let env: Vec<str> = ["PATH=$path", "TMPDIR=$data/tmp", "JARVIS_PLUGIN_DATA=$data", "JARVIS_WORKSPACE=${p.at.workspace}",
+    let env: Vec<str> = ["PATH=$path", "TMPDIR=$data/tmp", "JARVIS_PLUGIN_DATA=$data", "JARVIS_WORKSPACE=${if x.sees(p.at.workspace, p.at) { p.at.workspace } else { "" }}",
         // Those that fetch what they run keep it in the folder that is theirs.
         "npm_config_cache=$data/npm", "UV_CACHE_DIR=$data/uv", "BUN_INSTALL_CACHE_DIR=$data/bun", "XDG_CACHE_HOME=$data/cache", "PYTHONDONTWRITEBYTECODE=1"]
     for e in x.env { env.push("${e.0}=${e.1}") }
     make_private_dir("${p.at.dir}/logs") ?? ()
-    let child = start(Start { argv, env, cwd: x.cwd.clone(), log: plugin_log(p.at.dir, x.name), talks: true }) catch { std.os.Errno { code } => return "the system doesn't start it (error $code)" }
+    let child = start(Start { argv, env, cwd, log: plugin_log(p.at.dir, x.name), talks: true }) catch { std.os.Errno { code } => return "the system doesn't start it (error $code)" }
     live.child = child
     p.news.push(.Started { pid: child.pid })
     p.lives.push(live)
@@ -866,7 +932,7 @@ priv fn Plugins.hear(mut p: Plugins, l: u64, line: str) needs { World } {
     }
     let answer = match method {
         "ping" => "\"result\":{}",
-        "roots/list" => "\"result\":{\"roots\":[{\"uri\":${q("file://${ocb.encoded(p.at.workspace)}")}}]}",
+        "roots/list" => if p.lives[l].plugin.sees(p.at.workspace, p.at) { "\"result\":{\"roots\":[{\"uri\":${q("file://${ocb.encoded(p.at.workspace)}")}}]}" } else { "\"result\":{\"roots\":[]}" },
         _ => "\"error\":{\"code\":-32601,\"message\":\"Method not found\"}",
     }
     p.tell_live(l, "{\"jsonrpc\":\"2.0\",\"id\":$id,$answer}", 0)
@@ -882,8 +948,9 @@ priv fn Plugins.hear_program(mut p: Plugins, l: u64, v: std.json.Value) needs { 
     p.lives[l].used = now_ms()
     let .Call { n } = what else { return }
     if v.get_view("want") is .Some(w) {
-        let folder = ocb.text_at(w, "write")
-        if !p.ask_wider(n, folder) { p.finish(n, "${p.lives[l].plugin.name} wanted to write in ${one_line(folder, 200)}, which isn't possible.", true) }
+        let read = !ocb.text_at(w, "read").is_empty()
+        let folder = ocb.text_at(w, if read { "read" } else { "write" })
+        if !p.ask_wider(n, folder, read) { p.finish(n, "${p.lives[l].plugin.name} wanted to ${if read { "read" } else { "write" }} in ${one_line(folder, 200)}, which isn't possible.", true) }
         return
     }
     let fault = ocb.text_at(v, "error")
@@ -1000,9 +1067,11 @@ priv fn Plugins.finish_call(mut p: Plugins, n: u64, text: str, failed: bool) nee
     let k = p.call_at(n) ?? return
     let name = p.calls[k].plugin.clone()
     if !failed { let _ = p.crashes.remove(name) }
-    if p.limits.fence != .None && !p.calls[k].again {
-        let folder = denied_folder(text)
-        if !folder.is_empty() && p.ask_wider(n, folder) { return }
+    // Only what went wrong can be about that. A page that was read can hold the same words.
+    if failed && p.limits.fence != .None && p.find(name) is .Some(i) {
+        let x = p.all[i].clone()
+        let folder = denied_folder(text, if x.is_narrow() { .Some(x.seen_places(p.at)) } else { .None })
+        if !folder.is_empty() && p.ask_wider(n, folder, !x.sees(folder, p.at)) { return }
     }
     let shown = if text.trim().is_empty() { if failed { "It didn't say why." } else { "Done. It said nothing." } } else {
         // A little more than the limit, because what came over MCP is cut already and says so in a line of its own.
@@ -1011,18 +1080,22 @@ priv fn Plugins.finish_call(mut p: Plugins, n: u64, text: str, failed: bool) nee
     p.finish(n, if failed { "$name failed.\n${as_information(name, shown)}" } else { as_information(name, shown) }, failed)
 }
 
-/// Asks the person whether a plugin may write where it didn't say it would. False when there is nothing to ask: it may
-/// already, or nobody may.
-priv fn Plugins.ask_wider(mut p: Plugins, n: u64, folder: str) -> bool needs { World } {
+/// Asks the person whether a plugin may write, or read, where it didn't say it would. False when there is nothing to ask: it
+/// may already, or nobody may.
+priv fn Plugins.ask_wider(mut p: Plugins, n: u64, folder: str, read: bool) -> bool needs { World } {
     let k = p.call_at(n) ?? return false
     let i = p.find(p.calls[k].plugin) ?? return false
     let x = p.all[i].clone()
     let real = link_free(folder)
-    if x.may.free || p.calls[k].again || !real.starts_with("/") || real == "/" || real == p.at.home || !is_folder(real) || is_protected(real, p.at) { return false }
-    for f in x.may.write { if is_inside(real, link_free(f)) { return false } }
-    p.calls[k].again = true
+    if x.may.free || p.calls[k].widened >= 2 || !real.starts_with("/") || is_inside(p.at.home, real) || !is_folder(real) || is_protected(real, p.at) { return false }
+    // What the system shows about itself and others is nobody's folder.
+    if ["/proc", "/sys", "/dev", "/run"].any({ f => is_inside(real, f) }) { return false }
+    if if read { x.sees(real, p.at) } else { x.writes_in(p.at).any({ f => is_inside(real, f) }) } { return false }
+    p.calls[k].widened += 1
     let c = p.calls[k].clone()
-    p.ask(n, .Wider { n, folder: real.clone() }, "${x.name} wants to write in $real", "It didn't say that it would. If you allow it, it starts again and gets the same call once more:\n${c.tool} ${head(c.input, 1000)}", !x.theirs)
+    let verb = if read { "read" } else { "write" }
+    let risk = if read { " It uses the network, so what it reads there can leave this computer." } else { "" }
+    p.ask(n, .Wider { n, folder: real.clone(), read }, "${x.name} wants to $verb in $real", "It didn't say that it would.$risk If you allow it, it starts again and gets the same call once more:\n${c.tool} ${head(c.input, 1000)}", !x.theirs)
     true
 }
 

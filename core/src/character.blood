@@ -1,0 +1,57 @@
+namespace jarvis
+
+// The character at work: the small things that Jarvis says by itself. What it says and when is in `manner.blood`.
+
+/// Reads the settings of the character. Another tone needs another system text, so the talk begins anew before the next words.
+pub fn Core.set_manner(mut c: Core) needs { World } {
+    let (humour, address) = (c.set.number("manner.humour"), c.set.text("manner.address"))
+    if (humour != c.manner.humour || address != c.manner.address) && c.agent_at("main") is .Some(i) { c.agents[i].stale = true }
+    c.manner.humour = humour
+    c.manner.address = address
+    c.manner.reactions = c.set.flag("manner.reactions")
+}
+
+pub fn Core.manner_words(c: Core) -> str { manner_text(c.manner.humour, c.manner.address) }
+
+/// Says a line of the character, if there is one.
+fn Core.say_line(mut c: Core, line: str, ends: bool) -> bool needs { World } {
+    if line.is_empty() { return false }
+    c.say(line)
+    if ends { c.end_speech() }
+    write_private("${c.dir}/said.txt", std.bytes.of_str(c.manner.stored(wall_ms()))) ?? ()
+    true
+}
+
+/// Something has happened: a word before the plain sentence that follows.
+pub fn Core.react(mut c: Core, what: Occasion) needs { World } {
+    if c.mic.open { return }
+    let line = c.manner.react(what, wall_ms())
+    let _ = c.say_line(line, false)
+}
+
+/// The user's words on their way to `main`. Thanks and laughter need no model.
+pub fn Core.hear(mut c: Core, id: str, words: str) -> Result<(), str> needs { World } {
+    if id != "main" || !c.asks.is_empty() || words.trim().is_empty() { return c.say_to(id, words) }
+    let now = wall_ms()
+    let busy = c.agent_at("main") is .Some(i) && c.agents[i].busy
+    if !busy { let whole = c.manner.small_talk(words, now); if c.say_line(whole, true) { return .Ok(()) } }
+    let last = if c.agent_at("main") is .Some(i) { c.agents[i].last } else { 0 }
+    let line = if busy { "" } else { c.manner.greet(words, now, last, moment_of(now).minute / 60) }
+    if c.say_to(id, words) is .Err(e) { return .Err(e) }
+    c.manner.begin(words, now)
+    let _ = c.say_line(line, true)
+    .Ok(())
+}
+
+/// Four times a second at most: a word while the user waits.
+pub fn Core.tend_manner(mut c: Core) needs { World } {
+    let i = c.agent_at("main") ?? return
+    let now = wall_ms()
+    if !c.agents[i].busy || c.agents[i].doing == .Asking { c.manner.answered(); return }
+    if c.mic.still || c.mic.open || c.agents[i].held { c.manner.still(now); return }
+    if c.speaking || now < c.next_word { return }
+    c.next_word = now + 250
+    let cause: WaitCause = if !c.keeper.is_ready() { .Waking } else if c.shells.any({ s => !s.server && kind_of(s.text) == .Build }) { .Building } else if c.agents[i].tokens > 8000 && c.agents[i].turns == 0 { .Reading } else { .Thinking }
+    let line = c.manner.tick(now, cause)
+    let _ = c.say_line(line, true)
+}

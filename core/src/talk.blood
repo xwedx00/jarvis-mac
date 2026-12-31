@@ -3,7 +3,30 @@ namespace jarvis
 // What the user does with agents: speak to them, stop, freeze and thaw them.
 
 /// What is known of the talk itself, for as long as the program runs.
-pub struct Talk {}
+pub struct Talk {
+    /// What `main` said last, and the words that this was taken from.
+    pub floor: Floor = Floor {}
+    pub seen: str = ""
+    /// Since the user's last words: how often results of helpers came, and how many jobs were given.
+    pub rounds: u64 = 0
+    pub made: u64 = 0
+    /// Letters that `main` is answering, and the session they went to.
+    pub on_way: Vec<str> = []
+    pub on_way_sid: str = ""
+    /// Questions of helpers that `main` was reminded of.
+    pub reminded: Vec<str> = []
+    /// Commands that `main` started in a conversation that is over.
+    pub left: Vec<Left> = []
+    /// Sentences that the user should hear as soon as nobody speaks.
+    pub notices: Vec<str> = []
+    /// Up to which line of the journal the screen was told, and whether lines can't be written.
+    pub told_to: u64 = 0
+    pub blocked: bool = false
+    pub next_try: u64 = 0
+}
+
+/// A command whose end is reported to a session that nobody reads any more.
+pub struct Left { pub shell: str, pub sid: str, pub text: str, pub tries: u64 = 0, pub next: u64 = 0 }
 
 /// Makes a session for an agent and tells the engine what it is told and offered.
 pub fn Core.open_session(mut c: Core, i: u64) needs { World } {
@@ -19,7 +42,7 @@ pub fn Core.give_profile(c: Core, i: u64) { c.helm.set_profile(engine.Profile { 
 pub fn new_sid() -> str needs { World } { "ses_${wall_ms()}${std.text.to_hex(std.sys.Random.bytes(6) ?? [])}" }
 
 pub fn Core.system_for(mut c: Core, helper: bool, workspace: str) -> str needs { World } {
-    let text = system_text(helper, Setting { workspace: workspace.clone(), system: if std.os.linux() { "Linux" } else { "macOS" }, date: "${weekday()}, ${today()}", core: c.memory.core(wall_ms()) })
+    let text = system_text(helper, Setting { workspace: workspace.clone(), system: if std.os.linux() { "Linux" } else { "macOS" }, date: "${weekday()}, ${today()}", core: c.memory.core(wall_ms()), manner: if helper { "" } else { c.manner_words() } })
     // What is connected gets the bytes that are left.
     let room = PROMPT_BYTES.saturating_sub(tools_bytes(helper) + text.len() + CONNECTED.len())
     let lines = c.plugins.lines(room)
@@ -28,13 +51,82 @@ pub fn Core.system_for(mut c: Core, helper: bool, workspace: str) -> str needs {
 
 /// Begins a new conversation of `main`. The old one stays with the engine's sessions.
 pub fn Core.new_main(mut c: Core) needs { World } {
+    if c.agent_at("main") is .Some(i) {
+        let sid = c.agents[i].sid.clone()
+        let known = [l.shell.clone() for l in c.talk.left]
+        let new = [Left { shell: x.id.clone(), sid: sid.clone(), text: x.text.clone() } for x in c.shells if x.agent == "main" && !known.contains(x.id)]
+        for l in move new { c.talk.left.push(move l) }
+    }
     let workspace = c.set.text("workspace")
     let fresh = Agent { id: "main", sid: new_sid(), name: "Jarvis", workspace: workspace.clone(), system: c.system_for(false, workspace), last: wall_ms() }
     if c.agent_at("main") is .Some(i) { c.agents[i] = fresh; c.open_session(i) } else { c.agents.push(fresh); c.open_session(c.agents.len() - 1) }
 }
 
+/// Begins a new conversation, and gives what the next message has to say of the old one.
+pub fn Core.begin_anew(mut c: Core, i: u64) -> str needs { World } {
+    let old = c.agents[i].clone()
+    // After something was forgotten, the last words may still hold it.
+    let forgot = old.stale && old.hand_over.is_empty()
+    let said = if forgot { [] } else if old.said.is_empty() { c.last_words() } else { old.said.clone() }
+    let state: Vec<str> = []
+    for x in c.journal.jobs {
+        if x.is_over() { continue }
+        let asks = if x.state != .Asking { "" } else { ". It asks ${if x.ask_to == "user" { "the user" } else { "you" }}: ${one_line(x.ask_text, 120)}" }
+        state.push("${x.id} (${x.state.name()}): ${one_line(x.text, 120)}$asks")
+    }
+    let over = [x.clone() for x in c.journal.jobs if x.is_over() && !c.journal.letters.any({ l => l.job == x.id })]
+    if !forgot { for k in over.len().saturating_sub(3)..over.len() { let x = over[k]; state.push("${x.id} is over, ${if x.state == .Failed { "NOT done" } else if x.checked { "checked" } else { "unchecked" }}: ${one_line(x.text, 60)}. ${one_line(x.note, 140)}") } }
+    for x in c.shells { if x.agent == "main" { state.push("runs in the background, you hear when it ends: ${one_line(x.text, 120)}") } }
+    c.new_main()
+    if !forgot { c.agents[i].said = old.said.clone() }
+    if !old.hand_over.is_empty() { return old.hand_over.clone() }
+    past_text(state, said)
+}
+
+/// The last words of the last day, for a new start of the program: the conversation itself isn't kept in memory.
+priv fn Core.last_words(c: Core) -> Vec<(str, str)> needs { World } {
+    let today = moment_of(wall_ms()).day
+    let all = c.memory.days.entries(today)
+    if all.is_empty() { all = c.memory.days.entries(today - 1) }
+    let out: Vec<(str, str)> = []
+    for e in all { if e.who is .You | .Jarvis { out.push((if e.who == .You { "user" } else { "Jarvis" }, e.text.clone())) } }
+    while out.len() > 6 { let _ = out.remove(0) ?? break }
+    out
+}
+
+/// 600 tokens, with three bytes for each.
+const PAST_BYTES: u64 = 1800
+
+/// What a new conversation is told of the one before. Written by the program, not by the model.
+pub fn past_text(state: Vec<str>, said: Vec<(str, str)>) -> str {
+    if state.is_empty() && said.is_empty() { return "" }
+    let out = "[Hand-over. This conversation was begun anew. What was before; go on from here, don't greet and don't repeat it.]\n"
+    let room: u64 = 800
+    let left_out: u64 = 0
+    for s in state {
+        let line = "- ${one_line(s, 300)}\n"
+        if line.len() > room { left_out += 1; continue }
+        room -= line.len()
+        out.push(line)
+    }
+    if left_out > 0 { out.push("- and $left_out more\n") }
+    let left = PAST_BYTES.saturating_sub(out.len() + 40)
+    let lines: Vec<str> = []
+    let i = said.len()
+    while i > 0 {
+        i -= 1
+        let line = "${said[i].0}: ${one_line(said[i].1, if i + 1 == said.len() { 450 } else { 200 })}"
+        if line.len() + 1 > left { break }
+        left -= line.len() + 1
+        lines.push(line)
+    }
+    if lines.is_empty() { return out }
+    lines.reverse()
+    "${out}Last words:\n${std.text.join(lines, "\n")}\n"
+}
+
 /// Whether the talk with `main` should begin anew before the next words.
-priv fn Core.is_stale(c: Core, i: u64) -> bool needs { World } {
+pub fn Core.is_stale(c: Core, i: u64) -> bool needs { World } {
     let a = c.agents[i]
     if !a.is_main() || a.busy { return false }
     if a.ended || a.stale || a.workspace != c.set.text("workspace") { return true }
@@ -62,15 +154,25 @@ pub fn Core.say_to(mut c: Core, id: str, words: str) -> Result<(), str> needs { 
     let text = words.trim()
     if text.is_empty() { return .Err("there are no words") }
     let .Some(i) = c.agent_at(id) else { return .Err("there is no agent $id") }
-    if c.asks.len() > 0 {
-        // The newest question is the one that was just heard.
-        let a = c.asks[c.asks.len() - 1]
-        let n = a.n
-        if a.understand(text) is .Some(d) { let _ = c.answer(n, d); return .Ok(()) }
+    // Words for one helper can only answer what that one asks.
+    let near: Vec<u64> = [k for k in 0..c.asks.len() if id == "main" || c.asks[k].agent == id]
+    let heard = judge([c.asks[k].clone() for k in near], text, now_ms(), c.set.flag("voice"), c.talk.floor)
+    if id == "main" { c.talk.rounds = 0; c.talk.made = 0 }
+    match heard {
+        .Answer { at, d } => {
+            let n = c.asks[near[at]].n
+            // Nobody needs to hear the rest of the question.
+            if now_ms() < c.asks[near[at]].spoken + c.asks[near[at]].takes { c.hush() }
+            let _ = c.answer(n, d)
+            return .Ok(())
+        },
+        .Again { at } => { c.hush(); c.put_question(near[at]); return .Ok(()) },
+        .New => {},
     }
+    let open = if id == "main" { c.still_open() } else { "" }
+    c.talk.floor = Floor {}
     if id == "main" { c.hush() }
-    let hand_over = std.mem.replace(mut c.agents[i].hand_over, "")
-    if c.is_stale(i) { let said = c.agents[i].said.clone(); c.new_main(); if !hand_over.is_empty() { c.agents[i].said = said } }
+    let hand_over = if c.is_stale(i) { c.begin_anew(i) } else { std.mem.replace(mut c.agents[i].hand_over, "") }
     c.agents[i].words = true
     c.agents[i].held = false
     let sid = c.agents[i].sid.clone()
@@ -79,6 +181,7 @@ pub fn Core.say_to(mut c: Core, id: str, words: str) -> Result<(), str> needs { 
     c.agents[i].outside = false
     c.use_servers()
     let hint = if id == "main" { c.with_hint(text) } else { "" }
+    if !open.is_empty() { hint = "$open${if hint.is_empty() { "" } else { "\n$hint" }}" }
     if !hand_over.is_empty() { hint = "$hand_over${if hint.is_empty() { "" } else { "\n$hint" }}" }
     c.note_said(i, "user", text)
     if id == "main" && !c.mac_news.is_empty() { hint = "${std.mem.replace(mut c.mac_news, "")}${if hint.is_empty() { "" } else { "\n$hint" }}" }
@@ -98,7 +201,7 @@ pub fn Core.stop(mut c: Core, id: str) -> Result<(), str> needs { World } {
     if id.is_empty() {
         c.hush()
         for i in 0..c.agents.len() {
-            if c.agents[i].is_main() { c.halt(i) } else if c.agents[i].busy && !c.agents[i].held { c.hold_agent(i, "you stopped it") }
+            if c.agents[i].is_main() { c.halt(i) } else if c.agents[i].busy && !c.agents[i].held { c.hold_agent(i, STOPPED) }
         }
         return .Ok(())
     }
@@ -179,8 +282,117 @@ pub fn Core.load_agents(mut c: Core) needs { World } fails { std.sys.IoError } {
 
 /// What `main` has read or will read, after a restart. Letters that are in it aren't brought again.
 pub fn Core.on_letters_seen(mut c: Core, body: str) needs { World } {
+    c.find_reports(body)
+    if !c.looks_back { return }
     let seen = [l.id.clone() for l in c.journal.letters if loose_words(body).contains(l.id)]
     c.journal.given(seen)
     c.write_journal()
     if !c.asked.any({ a => a.1 is .Letters }) { c.looks_back = false }
+}
+
+// --- Questions, spoken ---
+
+/// So long a question of `main` waits for its answer before the next one is read out, and one on the screen for its own.
+const REPLY_MS: u64 = 10_000
+const NEXT_MS: u64 = 20_000
+const MOST_READINGS: u64 = 3
+
+priv fn ends_with_question(text: str) -> bool {
+    let t = text.trim()
+    while !t.is_empty() && t.byte(t.len() - 1) is '*' | '_' | '"' | ')' | '`' { t = t[..t.len() - 1].trim().clone() }
+    t.ends_with("?")
+}
+
+/// Puts a question to the user, once more if need be: aloud, or again on the screen.
+priv fn Core.put_question(mut c: Core, k: u64) needs { World } {
+    let words = c.asks[k].aloud()
+    c.asks[k].shown = now_ms()
+    if !c.set.flag("voice") { c.tell("ask", c.asks[k].fields()); return }
+    c.asks[k].spoken = now_ms()
+    c.asks[k].takes = words.len() * 60
+    c.asks[k].readings += 1
+    c.say_beside(words)
+}
+
+/// Says a sentence of the program. When `main` is at work, its own answer ends the speech later.
+priv fn Core.say_beside(mut c: Core, words: str) needs { World } {
+    c.say(words)
+    if !(c.agent_at("main") is .Some(m) && c.agents[m].busy) { c.end_speech() }
+}
+
+/// Looks after what was asked: when `main` spoke last, which question is read out next, and commands of an old conversation.
+pub fn Core.tend_talk(mut c: Core) needs { World } {
+    let now = now_ms()
+    for k in 0..c.asks.len() { if c.asks[k].shown == 0 { c.asks[k].shown = now } }
+    let m = c.agent_at("main") ?? return
+    let doing = c.agents[m].doing
+    if !(doing is .Thinking | .Writing) && !c.agents[m].text.trim().is_empty() {
+        let seen = "${c.agents[m].sid} ${c.agents[m].turns} ${c.agents[m].text}"
+        if seen != c.talk.seen { c.talk.seen = seen; c.talk.floor = Floor { at: now, question: ends_with_question(c.agents[m].text) } }
+    }
+    c.tend_left()
+    if !(doing is .Idle | .Tool | .Asking) || c.mic.still || !c.set.flag("voice") { return }
+    if !c.talk.notices.is_empty() { let words = c.talk.notices.remove(0) ?? return; c.say_beside(words); return }
+    // One question at a time.
+    if c.asks.any({ a => a.spoken > 0 && now < a.spoken + a.takes + NEXT_MS }) { return }
+    let k = c.asks.find_index({ a => a.spoken == 0 && a.readings < MOST_READINGS }) ?? return
+    if c.asks[k].agent != "main" && c.talk.floor.question && now < c.talk.floor.at + REPLY_MS { return }
+    c.put_question(k)
+}
+
+/// What still waits for the user while their words go to `main`, which can pass an answer on. It is read out once more later.
+priv fn Core.still_open(mut c: Core) -> str {
+    let out: Vec<str> = []
+    for k in 0..c.asks.len() {
+        let a = c.asks[k]
+        if a.agent == "main" { continue }
+        if a.from_helper() {
+            let id = a.call[4..].clone()
+            let options = [o.text.clone() for o in a.options]
+            out.push("[jobs] $id waits for the user's answer to: ${one_line(a.title, 200)}${if options.is_empty() { "" } else { " (${head(std.text.join(options, " / "), 200)})" }}. Only if their words are that answer, call `helper` with id: \"$id\" and the answer as job.")
+        } else { out.push("[jobs] Not answered by these words, and only the user can: ${one_line(a.title, 100)}: ${one_line(a.detail, 100)}") }
+        c.asks[k].spoken = 0
+    }
+    for a in c.agents { if a.held && a.held_why == STOPPED && !a.job.is_empty() { out.push("[jobs] ${a.job} stands still since the user stopped everything. `helper` with its id lets it go on.") } }
+    while out.len() > 4 { let _ = out.pop() ?? "" }
+    std.text.join(out, "\n")
+}
+
+// --- Commands of an old conversation ---
+
+/// Asks the engine for the reports about commands that have ended, whose conversation is over.
+priv fn Core.tend_left(mut c: Core) needs { World } {
+    let now = now_ms()
+    let k: u64 = 0
+    while k < c.talk.left.len() {
+        let x = c.talk.left[k]
+        if c.shells.any({ s => s.id == x.shell }) || now < x.next { k += 1; continue }
+        let (sid, text) = (x.sid.clone(), x.text.clone())
+        if x.tries >= 20 {
+            let _ = c.talk.left.remove(k) ?? return
+            c.journal.tell_main("[Mac] A command that you started before this conversation has ended; what it printed is lost: ${one_line(text, 200)}")
+            c.write_journal()
+            continue
+        }
+        c.talk.left[k].tries += 1
+        c.talk.left[k].next = now + 300
+        c.call("get", "/api/session/$sid/inbox", "", .Letters)
+        c.call("get", "/api/session/$sid/message", "", .Letters)
+        k += 1
+    }
+}
+
+/// Makes letters of the reports in an old conversation.
+priv fn Core.find_reports(mut c: Core, body: str) needs { World } {
+    let k: u64 = 0
+    while k < c.talk.left.len() {
+        let found: Option<str> = if c.talk.left[k].tries == 0 { .None } else { report_in(body, c.talk.left[k].shell) }
+        let .Some(report) = found else { k += 1; continue }
+        let x = c.talk.left.remove(k) ?? return
+        c.journal.tell_main("[Mac] This command, started before this conversation, has ended: ${one_line(x.text, 200)}\n${tail(report.trim(), 1500)}")
+        c.write_journal()
+        // The report has woken the old conversation, which must not wait for the model any longer.
+        let sid = x.sid.clone()
+        c.call("post", "/api/session/$sid/interrupt", "", .Nothing)
+    }
 }

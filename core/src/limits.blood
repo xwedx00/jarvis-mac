@@ -47,6 +47,7 @@ pub fn Core.speak(mut c: Core, i: u64, sentence: str) -> bool needs { World } {
     c.agents[i].counted.sentences.push(sentence.clone())
     if c.agents[i].counted.sentences.len() > 60 { let _ = c.agents[i].counted.sentences.remove(0) ?? return true }
     c.agents[i].counted.spoken += 1
+    c.manner.answered()
     if c.agents[i].counted.spoken == MOST_SPOKEN + 1 { c.say("The rest is on your screen.") }
     if c.agents[i].counted.spoken <= MOST_SPOKEN { c.say(sentence) }
     true
@@ -85,7 +86,6 @@ pub fn Core.tend_silence(mut c: Core) needs { World } {
         if quiet >= QUIET_MS && !c.agents[i].counted.still_said {
             c.agents[i].counted.still_said = true
             c.keeper.why = "it reads what it was given"
-            if c.agents[i].is_main() && !c.speaking { c.say("I'm still on it."); c.end_speech() }
         }
         if quiet < c.patience(i) { continue }
         c.agents[i].began = now

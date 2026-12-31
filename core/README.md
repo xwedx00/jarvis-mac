@@ -32,6 +32,8 @@ build/dist/jarvis-core --engine-url http://127.0.0.1:8080 --home /tmp/jarvis --s
 | `base` | ocb's events into ours, questions, our tools, the scheduler at work |
 | `talk`, `agent` | speaking to agents, stopping, freezing, coming back after a restart |
 | `journal`, `jobs` | jobs of helpers: `journal` is pure and decides, `jobs` does what it says |
+| `limits` | what a model may not do for ever: talk, repeat itself, call the same tool, say nothing; what a job without `write` is refused |
+| `forget` | "forget that" outside the memory: conversations, jobs, outputs, the engine's files |
 | `cards` | what the user should see, and what a card opens |
 | `mic` | speaking stops the world |
 | `remember` | the memory at work: hints, `recall`, learning in quiet moments |
@@ -39,8 +41,10 @@ build/dist/jarvis-core --engine-url http://127.0.0.1:8080 --home /tmp/jarvis --s
 | `engines` | the keeper's news, choosing a model, the hand-over between two models |
 | `connected` | news of the plugins |
 | `awake`, `checkup` | keeping the Mac awake; `jarvis check` |
-| `prompt` | the system text and the tools, under 900 tokens |
+| `prompt` | the system text and the tools, under 1,100 tokens |
 | `rules`, `shell_words` | what asks every time |
+| `fence` | the fence of the system around commands that nobody was asked about |
+| `character`, `manner`, `manner_lines` | what Jarvis says by itself, at work and as pure rules |
 | `server`, `request`, `events` | HTTP and server-sent events |
 | `keeper`, `link`, `reply`, `child` | the engine's process and requests to it |
 | `settings`, `system`, `guard`, `models` | settings, calls to the system, memory guard, models |
@@ -48,8 +52,8 @@ build/dist/jarvis-core --engine-url http://127.0.0.1:8080 --home /tmp/jarvis --s
 | `plugins`, `plugin_*` | plugins: skills, MCP servers, programs |
 
 `test/fake_engine.py` plays the engine, `test/e2e.py` holds the end-to-end tests, `test/measure.py` measures size and memory of a release
-binary. Three variables exist only for tests: `JARVIS_TEST_MEMORY` names a file with invented memory readings, `JARVIS_TEST_LEARN_MS` shortens the wait
-before learning, `JARVIS_TEST_CAFFEINATE` replaces `caffeinate`.
+binary. Four variables exist only for tests: `JARVIS_TEST_MEMORY` names a file with invented memory readings, `JARVIS_TEST_LEARN_MS` shortens the wait
+before learning, `JARVIS_TEST_CAFFEINATE` replaces `caffeinate`, `JARVIS_TEST_PATIENCE_MS` is how long a model may say nothing.
 
 The loop is one thread that never waits. ocb's engine has threads of its own and speaks through two channels; `ocb/engine/helm.blood` is where
 our side gives the model to a session, holds one, and carries out tools.

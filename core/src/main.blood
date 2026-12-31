@@ -110,6 +110,7 @@ fn doctor(p: Prepared) -> u8 needs { World } {
             }
         },
     }
+    lines.push(if working_fence(p.dir, p.home) is .None { "NOTE  No fence around commands: only rules guard Jarvis's own folder." } else { "ok  Commands run inside a fence." })
     lines.push(if bad == 0 { "Everything is there." } else { "$bad missing." })
     std.sys.Stdio.write_out(std.bytes.of_str("${std.text.join(lines, "\n")}\n")) ?? ()
     if bad == 0 { 0 } else { 1 }
@@ -168,14 +169,20 @@ fn run(o: Options, p: Prepared) -> u8 needs { World, std.sys.Signals, std.tasks.
             let c = Core {
                 dir: p.dir.clone(), home: p.home.clone(), screen: p.screen.clone(), port: o.port, token: token.clone(), set: p.set.clone(),
                 events: Events.new(wall_ms()), poll, calls, out, helm, keeper, plugins: Plugins.open(PluginPlaces { dir: p.dir.clone(), home: p.home.clone(), workspace: p.set.text("workspace") }, mark_of(FROM_PLUGIN, 0), PluginLimits {}),
+                manner: Character.new(wall_ms()),
                 memory: Memory.open("${p.dir}/memory", wall_ms()),
                 quiet_since: now_ms(), patience_ms: number_of(std.sys.Env.var("JARVIS_TEST_PATIENCE_MS") ?? "0"), learn_after: number_of(std.sys.Env.var("JARVIS_TEST_LEARN_MS") ?? "$IDLE_MS"),
             }
             for pid in end_old_processes(c.dir) { c.log("ended process $pid, which an earlier run left behind") }
             c.write_base()
+            c.manner.recall_said(read_or_empty("${c.dir}/said.txt"))
+            c.set_manner()
+            c.fence = working_fence(c.dir, c.home)
+            if c.fence is .None { c.log("this system has no fence for commands, so only the rules of rules.blood guard ${c.dir}") }
             c.balance.peaks = load_peaks(c.dir)
             c.balance.guard.cache = c.set.number("engine.cache_mib")
             c.load_journal()
+            c.load_wipe()
             c.load_agents() ?? ()
             let url = "http://127.0.0.1:${o.port}/${if o.print_url { "?t=$token" } else { "" }}"
             out_line(if o.print_url { url } else { "Jarvis listens on $url. Its address with the token: jarvis --print-url" })
@@ -195,6 +202,7 @@ priv fn Core.look_around(mut c: Core) needs { World } {
     if now_ms() < c.next_look { return }
     c.next_look = now_ms() + 1000
     c.drop_idle()
+    c.tend_wipe()
     let wrong: Vec<str> = []
     if c.set.refresh(c.dir, mut wrong) { c.settings_changed() }
     for w in wrong { c.log("settings.json: $w") }
@@ -232,6 +240,7 @@ priv fn Core.serve(mut c: Core, listening: std.os.Fd, watcher: std.sys.SignalWat
         c.tend_plugins()
         c.tend_guard()
         c.tend_silence()
+        c.tend_manner()
         c.look_around()
         c.tend_mic()
         c.tend_awake()

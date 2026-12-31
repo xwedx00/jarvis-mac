@@ -110,7 +110,7 @@ priv fn Core.handle(mut c: Core, k: u64, r: Request) needs { World } {
     let body = if r.body.trim().is_empty() { "{}" } else { r.body.clone() }
     if !is_object(body) { c.refuse(k, 400, "the body isn't a JSON object"); return }
     match r.path {
-        "/say" => { let to = field_text(body, "to"); let done = c.say_to(if to.is_empty() { "main" } else { to }, field_text(body, "text")); c.done(k, done) },
+        "/say" => { let to = field_text(body, "to"); let done = c.hear(if to.is_empty() { "main" } else { to }, field_text(body, "text")); c.done(k, done) },
         "/stop" => { let done = c.stop(field_text(body, "id")); c.done(k, done) },
         "/freeze" => { let tool = field_text(body, "tool"); let done = if tool.is_empty() { c.freeze(field_text(body, "id")) } else { c.pause_tool(tool, true) }; c.done(k, done) },
         "/thaw" => { let tool = field_text(body, "tool"); let done = if tool.is_empty() { c.thaw(field_text(body, "id")) } else { c.pause_tool(tool, false) }; c.done(k, done) },
@@ -192,6 +192,7 @@ priv fn Core.handle_get(mut c: Core, k: u64, r: Request) needs { World } {
 /// Whoever changed them, they count from now on.
 pub fn Core.settings_changed(mut c: Core) needs { World } {
     c.write_base()
+    c.set_manner()
     if !c.set.flag("voice") && c.speaking { c.hush() }
     c.tell("settings", "\"settings\":${c.set.json()}")
 }

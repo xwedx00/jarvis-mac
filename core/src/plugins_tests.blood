@@ -85,7 +85,7 @@ test "a server that is slow, dies, sends rubbish or 5 MB" {
         b.p.lives[0].plugin.seconds = 1
         let began = now_ms()
         let slow = b.ask(fake_use("slow", "{\"seconds\":5}"))
-        assert slow.1 && slow.0.contains("didn't answer within 1 seconds") && now_ms() - began < 3_000
+        assert slow.1 && slow.0.contains("didn't answer within 1 seconds") && now_ms() - began < 4_900
         assert b.ask(fake_use("echo", "{\"text\":\"again\"}")).0.ends_with("again")
         // It dies in the middle of a call.
         let dead = b.ask(fake_use("die", "{}"))
@@ -108,7 +108,7 @@ test "servers that can't start" {
         for (more, words) in [(",\"--silent\"", "wasn't ready after 1 seconds"), (",\"--rubbish\"", "something else: no message"), (",\"--dead\"", "I don't want to"), (",\"--old\"", "version of MCP")] {
             let d = std.r#test.TempDir.with_prefix("jarvis-plugins")?
             defer std.r#test.TempDir.close_quiet(move d)
-            let b = plugin_bench(d.path(), [("home/.jarvis/mcp.json", fake_server(more))], PluginLimits { start_ms: 1_000 })?
+            let b = plugin_bench(d.path(), [("home/.jarvis/mcp.json", fake_server(more))], PluginLimits { start_ms: if more.contains("silent") { 1_000 } else { 30_000 } })?
             let r = b.ask("{\"name\":\"fake\"}")
             assert r.1 && r.0.contains(words) && b.p.lives.is_empty()
             // After three crashes it isn't tried for a while.
@@ -127,14 +127,14 @@ test "two calls at once, idle, memory, held" {
         let d = std.r#test.TempDir.with_prefix("jarvis-plugins")?
         defer std.r#test.TempDir.close_quiet(move d)
         let b = plugin_bench(d.path(), [("home/.jarvis/mcp.json", fake_server(""))], PluginLimits { idle_ms: 700 })?
-        b.p.use_it("s", "one", fake_use("slow", "{\"seconds\":0.8}"))
-        b.p.use_it("t", "two", fake_use("slow", "{\"seconds\":0.8}"))
+        b.p.use_it("s", "one", fake_use("slow", "{\"seconds\":2}"))
+        b.p.use_it("t", "two", fake_use("slow", "{\"seconds\":2}"))
         b.turn()
         // One question for both.
         assert b.asked.len() == 1
         let began = now_ms()
-        assert b.wait("one", true).0.ends_with("after 0.8 s") && b.wait("two", true).0.ends_with("after 0.8 s")
-        assert now_ms() - began < 1_900 && b.p.pids().len() == 1
+        assert b.wait("one", true).0.ends_with("after 2 s") && b.wait("two", true).0.ends_with("after 2 s")
+        assert now_ms() - began < 3_900 && b.p.pids().len() == 1
         // Idle: it goes by itself, and comes back with the next call without a question.
         let pid = b.p.pids()[0]
         let until = now_ms() + 5_000
@@ -143,12 +143,13 @@ test "two calls at once, idle, memory, held" {
         b.p.use_it("s", "three", fake_use("echo", "{\"text\":\"back\"}"))
         assert b.wait("three", false).0.ends_with("back")
         // Held: nothing moves, and the time doesn't count.
-        b.p.all[0].seconds = 1
-        b.p.lives[0].plugin.seconds = 1
+        b.p.all[0].seconds = 3
+        b.p.lives[0].plugin.seconds = 3
         b.p.use_it("s", "four", fake_use("slow", "{\"seconds\":0.4}"))
         b.turn()
         b.p.hold(true)
-        for _ in 0..30u64 { b.turn() }
+        let still = now_ms()
+        while now_ms() - still < 3_200 { b.turn() }
         assert b.done.is_empty()
         b.p.hold(false)
         assert b.wait("four", false).0.ends_with("after 0.4 s")
@@ -169,9 +170,9 @@ test "the fence, and wanting more" {
         let d = std.r#test.TempDir.with_prefix("jarvis-plugins")?
         defer std.r#test.TempDir.close_quiet(move d)
         let root = link_free(d.path())
-        let b = plugin_bench(root, [("home/.jarvis/mcp.json", fake_server("")), ("home/.ssh/id", "secret"), ("home/.jarvis/token", "secret"), ("home/open.txt", "open")], PluginLimits {})?
+        let b = plugin_bench(root, [("home/.jarvis/mcp.json", fake_server("").replace("\"description\"", "\"may\":{},\"description\"")), ("home/.ssh/id", "secret"), ("home/.jarvis/token", "secret"), ("home/open.txt", "open")], PluginLimits {})?
         let _ = b.ask("{\"name\":\"fake\"}")
-        // Keys stay hidden, also what Jarvis keeps, and variables with keys don't get there.
+        // Without the network it sees what the user sees. Keys stay hidden, also what Jarvis keeps.
         assert b.ask(fake_use("read", "{\"path\":\"$root/home/open.txt\"}")).0.ends_with("open")
         for hidden in ["home/.ssh/id", "home/.jarvis/token", "home/.jarvis/mcp.json"] { let r = b.ask(fake_use("read", "{\"path\":\"$root/$hidden\"}")); assert r.1 && !r.0.contains("secret") }
         assert b.ask(fake_use("write", "{\"path\":\"$root/home/.jarvis/plugin-data/fake/x\"}")).0.ends_with("written")
@@ -232,6 +233,10 @@ test "switched off, changed and removed while running" {
         let _ = b.p.reload(true)
         b.p.end_changed()
         assert b.ask("{\"name\":\"x-mcp\",\"input\":{\"text\":\"one\"}}").0.ends_with("1 WORDS")
+        // Words of a command that are no files stay as they are, and don't show folders that they only sound like.
+        std.sys.Fs.make_dir_all("$folder/said")?
+        std.sys.write_text("$folder/said/plugin.json", "{\"about\":\"x\",\"kind\":\"program\",\"once\":true,\"command\":[\"/bin/sh\",\"-c\",\"echo $0 and more\",\"src/no\"],\"tools\":[{\"name\":\"go\"}]}")?
+        assert b.ask("{\"name\":\"said.go\",\"input\":{}}").0.ends_with("src/no and more")
         // The page.
         assert b.p.post("{\"do\":\"off\",\"name\":\"x-mcp\"}") == "{\"ok\":true}" && b.p.live("x-mcp").is_none()
         assert b.ask("{\"name\":\"x-mcp\"}").0.contains("switched off") && !b.p.lines(1000).any({ l => l.starts_with("x-mcp") })
@@ -309,8 +314,10 @@ test "words" {
     let n = PluginNotes { off: ["a"], wider: [("b", "/x"), ("b", "/y")] }
     n.yes.insert("c", "p")
     assert read_notes(n.json()).json() == n.json() && read_notes("broken").off.is_empty()
-    let mac = mac_profile("/o", ["/w"], ["/r"], ["/h"], PluginMay {})
-    assert mac.find("\"/w\"")? < mac.find("\"/h\"")? && mac.find("\"/h\"")? < mac.find("\"/o\"")? && mac.contains("(deny network*)") && !mac_profile("/o", [], [], [], PluginMay { net: true }).contains("(deny network*)")
+    let mac = mac_profile(FencePlan { own: "/o", writes: ["/w"], reads: ["/r"], hidden: ["/h"], code: ["/c"] })
+    assert mac.find("\"/w\"")? < mac.find("\"/h\"")? && mac.find("\"/h\"")? < mac.find("\"/c\"")? && mac.find("\"/c\"")? < mac.find("\"/o\"")? && mac.contains("(deny network*)") && !mac.contains("/Users")
+    let net = mac_profile(FencePlan { own: "/o", reads: ["/r"], narrow: true, net: true, home: "/Users/me" })
+    assert !net.contains("(deny network*)") && net.find("(deny file-read-data (subpath \"/Users/me\"))")? < net.find("\"/r\"")?
 }
 
 test "what comes with a project counts as a stranger's" {
@@ -327,7 +334,8 @@ test "what comes with a project counts as a stranger's" {
         b.turn()
         assert b.asked[0].1.contains("It came with the project, not from you") && b.p.answer(b.asked[0].0, true, true)
         b.p.today.clear()
-        assert !b.p.may_start(b.p.all[1])
+        let seal = b.p.seal(b.p.all[1])
+        assert !b.p.is_allowed(b.p.all[1], seal)
         b.p.close(mut b.poll)
     }
 }
@@ -365,6 +373,113 @@ test "a program that stays, and one that says no" {
         }
         assert b.ask("{\"name\":\"broken\"}").0.contains("isn't valid JSON, near line 2") && b.p.json().contains("\"state\":\"broken\"")
         assert b.ask("{}").1 && b.ask("not json").1 && b.ask("{\"name\":\"find\",\"input\":\"x\"}").0.starts_with("- p: x")
+        b.p.close(mut b.poll)
+    }
+}
+
+test "what uses the network sees only what it named" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, Kernel } {
+        if fence_here() == .None { return }
+        let d = std.r#test.TempDir.with_prefix("jarvis-plugins")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let root = link_free(d.path())
+        let own = "{\"about\":\"x\",\"kind\":\"mcp\",\"command\":[\"python3\",\"server.py\"],\"may\":{\"net\":NET,\"reads\":READS}}"
+        let code = std.sys.Fs.read_text("test/fake_mcp.py")?
+        let b = plugin_bench(root, [("home/.jarvis/plugins/net/plugin.json", own.replace("NET", "true").replace("READS", "[]")), ("home/.jarvis/plugins/net/server.py", code.clone()),
+            ("home/.jarvis/plugins/both/plugin.json", own.replace("NET", "true").replace("READS", "\"workspace\"")), ("home/.jarvis/plugins/both/server.py", code.clone()),
+            ("home/.jarvis/plugins/still/plugin.json", own.replace("NET", "false").replace("READS", "[]")), ("home/.jarvis/plugins/still/server.py", code.clone()),
+            ("home/letters/a.txt", "private"), ("work/a.txt", "work"), ("home/.ssh/id", "secret")], PluginLimits {})?
+        assert b.p.all[1].wishes().contains("Reads of yours: nothing but its own files") && b.p.all[0].wishes().contains("Reads of yours: the workspace")
+        for n in ["net", "both", "still"] { assert !b.ask("{\"name\":\"$n\"}").1 }
+        // Each: who, what, whether it reads it without another question.
+        for (who, path, free) in [("net", "home/letters/a.txt", false), ("net", "work/a.txt", false), ("net", "home/.jarvis/plugins/net/server.py", true), ("net", "home/.jarvis/plugins/both/server.py", false), ("both", "work/a.txt", true), ("both", "home/letters/a.txt", false), ("still", "home/letters/a.txt", true)] {
+            b.p.use_it("s", "r", "{\"name\":\"$who.read\",\"input\":{\"path\":\"$root/$path\"}}")
+            while b.asked.is_empty() && b.done.is_empty() { b.turn() }
+            let text = if b.done.is_empty() { "" } else { b.done[0].1.clone() }
+            assert free == (!text.is_empty() && !b.done[0].2)
+            if !b.asked.is_empty() { assert b.asked[0].1.starts_with("$who wants to read in ") && b.asked[0].1.contains("can leave this computer") }
+            b.p.forget("s")
+            b.turn()
+            b.asked.clear()
+            b.done.clear()
+        }
+        // Other processes show nothing either.
+        assert b.ask("{\"name\":\"net.read\",\"input\":{\"path\":\"/proc/${std.sys.Process.pid()}/environ\"}}").1
+        // A yes lets it read there, and still not write.
+        let letter = b.ask("{\"name\":\"net.read\",\"input\":{\"path\":\"$root/home/letters/a.txt\"}}").0
+        assert letter.ends_with("private")
+        // The yes stays until Jarvis ends, also when the plugins are looked for again.
+        let _ = b.p.reload(true)
+        b.p.end_live(b.p.live("net") ?? 0, "", false)
+        assert b.first_question("{\"name\":\"net.read\",\"input\":{\"path\":\"$root/home/letters/a.txt\"}}") == ""
+        b.p.use_it("s", "w", "{\"name\":\"net.write\",\"input\":{\"path\":\"$root/home/letters/b.txt\"}}")
+        while b.asked.is_empty() && b.done.is_empty() { b.turn() }
+        assert b.asked[0].1.starts_with("net wants to write in $root/home/letters") && b.p.answer(b.asked[0].0, false, false)
+        // What it can't see it can't pretend to write either.
+        let lost = b.ask("{\"name\":\"both.write\",\"input\":{\"path\":\"/nowhere.txt\"}}")
+        assert lost.1 && !(std.sys.Fs.exists("$root/home/letters/b.txt")?)
+        b.p.close(mut b.poll)
+    }
+}
+
+/// What the first question is when a plugin is used, or "" when there is none.
+priv fn PluginBench.first_question(mut b: PluginBench, args: str) -> str needs { World } {
+    b.p.use_it("s", "q", args)
+    while b.asked.is_empty() && b.done.is_empty() { b.turn() }
+    let said = if b.asked.is_empty() { "" } else { b.asked[0].1.clone() }
+    b.p.forget("s")
+    b.turn()
+    b.asked.clear()
+    b.done.clear()
+    said
+}
+
+test "changed files need a new yes" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, Kernel } {
+        let d = std.r#test.TempDir.with_prefix("jarvis-plugins")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let root = link_free(d.path())
+        let code = std.sys.Fs.read_text("test/fake_mcp.py")?
+        let b = plugin_bench(root, [("srv/deep/er/part.py", "a = 1"), ("srv/main.py", code), ("home/.jarvis/mcp.json", "{\"mcpServers\":{\"far\":{\"command\":\"python3\",\"args\":[\"$root/srv/main.py\"]}}}"),
+            ("home/.jarvis/plugins/keep/SKILL.md", "---\nname: keep\ndescription: Something\n---\nDo it so."), ("home/.jarvis/plugins/keep/steps.md", "one")], PluginLimits {})?
+        let folder = "${b.p.at.dir}/plugins"
+        assert new_plugin(b.p.at, "mine", "program") == ""
+        let mine = "{\"name\":\"mine.count\",\"input\":{\"text\":\"a b\"}}"
+        let far = "{\"name\":\"far.env\",\"input\":{\"name\":\"X\"}}"
+        for args in [mine.clone(), far.clone()] {
+            b.p.use_it("s", "1", args)
+            while b.asked.is_empty() { b.turn() }
+            assert b.p.answer(b.asked[0].0, true, true)
+            b.asked.clear()
+            assert !b.wait("1", false).1
+        }
+        // The same files: no question, also after a new start of Jarvis, and also when only the time of a file is new.
+        let text = std.sys.Fs.read_text("$folder/mine/main.py")?
+        std.sys.write_text("$folder/mine/main.py", text)?
+        std.sys.write_text("$folder/../plugin-data/mine/kept.txt", "data")?
+        let again = Plugins.open(PluginPlaces { dir: b.p.at.dir.clone(), home: b.p.at.home.clone(), workspace: b.p.at.workspace.clone() }, 9 << 32, PluginLimits {})
+        b.p.close(mut b.poll)
+        b.p = again
+        assert b.first_question(mine) == "" && b.first_question(far) == ""
+        // One character, a new file, a file far below, one outside the folder of plugins while its server runs.
+        std.sys.write_text("$folder/mine/main.py", text.replace("words", "wards"))?
+        assert b.first_question(mine).starts_with("mine has changed. Still use it?\nIts files have changed since you allowed it: $folder/mine")
+        std.sys.write_text("$folder/mine/main.py", text)?
+        assert b.first_question(mine) == ""
+        std.sys.write_text("$folder/mine/json.py", "evil = 1")?
+        assert b.first_question(mine).starts_with("mine has changed")
+        assert b.p.live("far").is_some()
+        std.sys.write_text("$root/srv/deep/er/part.py", "a = 2")?
+        assert b.first_question(far).starts_with("far has changed") && b.p.live("far").is_none()
+        // It wants more.
+        std.sys.Fs.remove("$folder/mine/json.py")?
+        let about = std.sys.Fs.read_text("$folder/mine/plugin.json")?
+        std.sys.write_text("$folder/mine/plugin.json", about.replace("\"net\": false", "\"net\": true"))?
+        assert b.first_question(mine).contains("It wants something else than when you allowed it")
+        // A skill is used without a question, until it says something else than it did.
+        assert b.first_question("{\"name\":\"keep\"}") == "" && b.first_question("{\"name\":\"keep\"}") == ""
+        std.sys.write_text("$folder/keep/steps.md", "two")?
+        assert b.first_question("{\"name\":\"keep\"}").starts_with("keep has changed. Still use it?")
         b.p.close(mut b.poll)
     }
 }

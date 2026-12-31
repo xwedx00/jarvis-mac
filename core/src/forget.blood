@@ -1,0 +1,156 @@
+namespace jarvis
+
+// "Forget that" for everything outside the memory. `Memory.forget` takes a text out of the facts and the days; this file takes
+// it out of the stored conversations, the journal, kept outputs and what the engine keeps on the disk, and then looks whether it is
+// really gone. Until that is done the words stand in `forgetting.json`, so that a crash doesn't end it half way.
+
+/// How often it is tried before the user hears that something is left.
+const FORGET_TRIES: u64 = 12
+/// So often at all. Afterwards the words were said anew, or somebody else holds the file.
+const FORGET_ENDS: u64 = 72
+/// Folders that hold no words of the user, or none that can be read as text.
+const NOT_WORDS: [str; 4] = ["bin", "models", "kv", "config"]
+const MOST_LOOKED: u64 = 67_108_864
+
+/// The words of a text in small letters with one space around each, so that quotes, line breaks and JSON don't matter.
+pub fn bare_words(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(' ')
+    let gap = true
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        // An escape of JSON: a line break and the like are no letters.
+        if b == '\\' && i + 1 < bytes.len() { i += if bytes[i + 1] == 'u' { 6 } else { 2 }; if !gap { out.push_byte(' '); gap = true }; continue }
+        let small = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if (small >= 'a' && small <= 'z') || (small >= '0' && small <= '9') || small >= 0x80 { out.push_byte(small); gap = false } else if !gap { out.push_byte(' '); gap = true }
+        i += 1
+    }
+    if !gap { out.push_byte(' ') }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The numbers in a text that name something: a code, a telephone number. Years don't count, everything has a date.
+pub fn codes_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in bare_words(std.bytes.of_str(text)).split(" ") {
+        let digits: u64 = 0
+        for b in std.bytes.of_str(w) { if b >= '0' && b <= '9' { digits += 1 } }
+        let year = w.len() == 4 && digits == 4 && (w.starts_with("19") || w.starts_with("20"))
+        if digits >= 3 && !year && !out.contains(w) { out.push(w.clone()) }
+    }
+    out
+}
+
+/// Whether a text holds one of these, which are in the form of `bare_words`.
+pub fn holds_one(plain: str, gone: Vec<str>) -> bool { gone.any({ g => g.len() > 2 && plain.contains(g) }) }
+
+pub fn says(text: str, gone: Vec<str>) -> bool { !text.is_empty() && holds_one(bare_words(std.bytes.of_str(text)), gone) }
+
+/// All files below a folder that hold one of the texts.
+fn files_with(dir: str, gone: Vec<str>, top: bool, mut out: Vec<str>) needs { World } {
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let path = "$dir/${e.name}"
+        if top && (NOT_WORDS.any({ n => n == e.name }) || e.name.starts_with("kv-gone") || e.name == "forgetting.json") { continue }
+        let st = std.sys.Fs.lstat(path) ?? continue
+        if st.kind is .Dir { files_with(path, gone, false, mut out) }
+        else if (st.kind is .File) && st.len <= MOST_LOOKED && !path.ends_with(".gguf") { if holds_one(bare_words(std.sys.Fs.read(path) ?? []), gone) { out.push(path) } }
+    }
+}
+
+/// Notes what has to go. It is carried out as soon as nobody is in the middle of a turn.
+pub fn Core.wipe(mut c: Core, texts: Vec<str>) needs { World } {
+    let all = texts.clone()
+    for t in texts { all.append_move(codes_in(t)) }
+    for t in all { let p = bare_words(std.bytes.of_str(t)); if p.len() > 2 && !c.gone.contains(p) { c.gone.push(p) } }
+    c.wipe_tries = 0
+    c.next_wipe = 0
+    c.wipe_kv = true
+    let list = [q(g) for g in c.gone]
+    write_private("${c.dir}/forgetting.json", std.bytes.of_str("{\"gone\":[${std.text.join(list, ",")}]}")) ?? ()
+}
+
+/// Goes on with what an earlier run didn't finish.
+pub fn Core.load_wipe(mut c: Core) needs { World } {
+    c.gone = texts_of(read_or_empty("${c.dir}/forgetting.json"), "gone")
+    c.wipe_kv = !c.gone.is_empty()
+    // What was half removed when the program ended.
+    for e in std.sys.Fs.list(c.dir) ?? [] { if e.name.starts_with("kv-gone") { std.sys.Fs.remove_tree("${c.dir}/${e.name}") ?? () } }
+}
+
+/// Once a second: takes away what holds the texts, and looks again until nothing is left.
+pub fn Core.tend_wipe(mut c: Core) needs { World } {
+    if c.gone.is_empty() || c.quitting || c.mic.still || now_ms() < c.next_wipe { return }
+    let main = c.agent_at("main") ?? return
+    if c.agents[main].busy { return }
+    let gone = c.gone.clone()
+    // The conversation goes on without its past.
+    if c.agents[main].turns > 0 { c.new_main() }
+    c.wipe_journal(gone)
+    c.agents.retain { a => !(a.over && !a.busy && a.id != "main") || !(says(a.text, gone) || says(a.task, gone)) }
+    if c.wipe_kv {
+        c.wipe_kv = false
+        // The engine still writes to the old folder's name when it ends. As the folder isn't there, that comes to nothing.
+        let away = "${c.dir}/kv-gone-${wall_ms()}"
+        if std.sys.Fs.exists("${c.dir}/kv") ?? false {
+            std.sys.Fs.rename("${c.dir}/kv", away) ?? ()
+            c.keeper.restart("it forgets a conversation")
+            std.sys.Fs.remove_tree(away) ?? ()
+        }
+    }
+    let left: Vec<str> = []
+    files_with(c.dir, gone, true, mut left)
+    if left.is_empty() {
+        c.gone = []
+        std.sys.Fs.remove("${c.dir}/forgetting.json") ?? ()
+        c.log("forgotten everywhere")
+        c.show_card(Card { key: "forget", kind: "good", title: "Forgotten", text: "It is gone from the memory, the stored conversations, the jobs and the engine's files." })
+        return
+    }
+    c.wipe_tries += 1
+    // Each look reads all conversations, so it gets rarer: at first every second, later once a minute.
+    c.next_wipe = now_ms() + if c.wipe_tries < FORGET_TRIES { c.wipe_tries * 1000 } else { 60_000 }
+    if c.wipe_tries > FORGET_ENDS { c.gone = []; std.sys.Fs.remove("${c.dir}/forgetting.json") ?? (); return }
+    for path in left { c.wipe_file(path) }
+    if c.wipe_tries == FORGET_TRIES {
+        let names = std.text.join([p[c.dir.len() + 1..].clone() for p in left], ", ")
+        c.show_card(Card { key: "forget", kind: "need", title: "Not everything is forgotten yet", text: "It still stands in $names. I go on trying; what a helper is working with goes when it is done." })
+        c.say("I couldn't remove all of it yet. The screen shows what is left.")
+        c.end_speech()
+    }
+}
+
+priv fn Core.wipe_file(mut c: Core, path: str) needs { World } {
+    let name = leaf(path)
+    if path.contains("/ocb/sessions/") {
+        let sid = name.replace(".jsonl", "")
+        // Somebody works in it. It goes when they are done.
+        if c.agent_of(sid) is .Some(i) { if c.agents[i].busy || c.agents[i].is_main() { return } }
+        c.call("delete", "/api/session/$sid", "", .Nothing)
+        std.sys.Fs.remove("${c.dir}/ocb/told/$sid.json") ?? ()
+        return
+    }
+    if path.contains("/memory/") || name is "settings.json" | "config.json" | "journal.jsonl" | "token" | "models.json" | "plugins.json" || path.contains("/plugins/") || path.contains("/skills/") { return }
+    if name.ends_with(".log") { std.sys.Fs.write(path, []) ?? (); return }
+    // What is left are notes about agents, and outputs and pictures that were kept.
+    if path.contains("/agents/") && c.agents.any({ a => a.busy && name == "${a.id}.json" }) { return }
+    std.sys.Fs.remove(path) ?? ()
+}
+
+/// The jobs stay, without the words.
+priv fn Core.wipe_journal(mut c: Core, gone: Vec<str>) needs { World } {
+    c.write_journal()
+    let any = false
+    for x in mut c.journal.jobs {
+        if x.state != .Returned && x.state != .Failed { continue }
+        for s in [x.text.clone(), x.note.clone(), x.evidence.clone(), x.check.clone(), x.ask_text.clone()] { if says(s, gone) { any = true } }
+        if says(x.text, gone) { x.text = "(forgotten)" }
+        if says(x.note, gone) { x.note = "(forgotten)" }
+        if says(x.evidence, gone) { x.evidence = "(forgotten)" }
+        if says(x.check, gone) { x.check = "" }
+        if says(x.ask_text, gone) { x.ask_text = "" }
+    }
+    for l in mut c.journal.letters { if says(l.text, gone) { l.text = "(forgotten)"; any = true } }
+    if any || says(read_or_empty("${c.dir}/journal.jsonl"), gone) { write_private("${c.dir}/journal.jsonl", std.bytes.of_str(c.journal.short())) ?? () }
+    c.cards.retain { k => !(says(k.title, gone) || says(k.text, gone)) }
+}

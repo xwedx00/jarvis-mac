@@ -19,7 +19,8 @@ pub fn Core.with_hint(mut c: Core, text: str) -> str needs { World } {
 /// Notes the end of an answer. `outside` says that it may repeat what a stranger wrote.
 pub fn Core.note_answer(mut c: Core, i: u64) needs { World } {
     let text = c.agents[i].text.trim()
-    if !text.is_empty() { let _ = c.memory.note(if c.agents[i].outside { .Read } else { .Jarvis }, head(text, 4000), wall_ms()) }
+    // An answer that repeats what is being forgotten would bring it back.
+    if !text.is_empty() && !says(text, c.gone) { let _ = c.memory.note(if c.agents[i].outside { .Read } else { .Jarvis }, head(text, 4000), wall_ms()) }
 }
 
 /// Notes what was done, in one line and without any output.
@@ -28,9 +29,13 @@ pub fn Core.note_deed(mut c: Core, what: str) needs { World } { let _ = c.memory
 pub fn Core.recall_tool(mut c: Core, i: u64, x: engine.HelmCall) needs { World } {
     let r = c.memory.recall(x.args, wall_ms())
     if r.forget.is_empty() { c.host_answer(x, r.ok, r.text); return }
+    // A code or a number stands in other places too, for instance in a command that was run with it.
+    let spots = r.forget.clone()
+    let more = ""
+    for s in r.forget { for code in codes_in(s.text) { for t in c.memory.find_to_forget(code, moment_of(wall_ms())) { if !spots.any({ o => o.text == t.text && o.day == t.day && o.fact == t.fact }) { more.push("\n${one_line(t.text, 160)}"); spots.push(t.clone()) } } } }
     c.agents[i].doing = .Asking
-    c.forgetting.push((x.call.clone(), r.forget.clone()))
-    c.open_ask(Ask { n: 0, agent: c.agents[i].id.clone(), call: "forget:${x.call}", kind: .Allow, title: "Forget this for good?", detail: r.text.clone(), options: [Choice { key: "yes", text: "Yes, forget it" }, Choice { key: "no", text: "No" }] })
+    c.forgetting.push((x.call.clone(), spots))
+    c.open_ask(Ask { n: 0, agent: c.agents[i].id.clone(), call: "forget:${x.call}", kind: .Allow, title: "Forget this for good?", detail: "${r.text}$more\n\nThe conversations, jobs and files of Jarvis that hold it are cleaned too. Every conversation begins anew.", options: [Choice { key: "yes", text: "Yes, forget it" }, Choice { key: "no", text: "No" }] })
 }
 
 /// The user's word about forgetting.
@@ -40,10 +45,11 @@ pub fn Core.forget_now(mut c: Core, i: u64, call: str, yes: bool) needs { World 
     let sid = c.agents[i].sid.clone()
     if !yes { c.helm.answer(sid, call, engine.Outcome { text: "The user said no. Everything stays.", failed: true }); return }
     match c.memory.forget(spots, wall_ms()) {
-        .Ok(_) => {
-            // The conversation itself still holds it, so the next words begin a new one.
+        .Ok(texts) => {
+            // The conversations still hold it. They go as soon as this turn is over.
             c.agents[i].stale = true
-            c.helm.answer(sid, call, engine.Outcome { text: "It is gone from the memory." })
+            c.wipe(texts)
+            c.helm.answer(sid, call, engine.Outcome { text: "It is gone from the memory. The conversations that hold it, this one too, are removed after your answer. Don't repeat it." })
         },
         .Err(e) => c.helm.answer(sid, call, engine.Outcome { text: e.clone(), failed: true }),
     }

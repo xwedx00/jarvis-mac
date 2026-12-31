@@ -124,7 +124,7 @@ pub fn Hub.run_extra(h: Hub, r: Run, m: Saved, c: Asked, t: ExtraTool, args: std
         .Agents => h.run_agent_tool(r, m, c, t, args),
         .Turn => h.run_turn_tool(r, m, c, t, args, given),
         .Words => h.run_words_tool(r, m, c, t, args),
-        .Host => h.run_host_tool(r, c, args),
+        .Host => h.run_host_tool(r, m, c, args),
     }
 }
 

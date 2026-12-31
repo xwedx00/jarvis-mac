@@ -67,13 +67,15 @@ pub struct Limits {
     pub on: bool = true
     /// The room that is kept until macOS warns.
     pub target: u64 = 600
-    /// So many MB a second written to the swap are an emergency.
+    /// So many MB a second written to the swap are an emergency, if at least a quarter of it comes back. Pages that only leave
+    /// are macOS putting away what nobody uses.
     pub swapping: u64 = 50
-    /// So many MB a second taken out of the compressor again are one, too: then programs wait for their own memory.
-    pub unpacking: u64 = 800
+    /// So many MB a second taken out of the compressor again are one, too: then programs wait for their own memory. It is what
+    /// the compressor gives when programs need twice as long as usual, if it is as fast as docs/LOAD.md assumes (2 GB/s).
+    pub unpacking: u64 = 1000
     pub least_cache: u64 = 260
-    pub most_cache: u64 = 3264
-    /// From this size on Qwen has its fast mode.
+    pub most_cache: u64 = 2800
+    /// A size between the smallest and this one isn't worth having: it leaves builds squeezed and gives the model little.
     pub fast_cache: u64 = 1680
     /// Qwen without its cache (docs/LOAD.md: 1,835 MB with its conversation on the disk), and Dory.
     pub big_mb: u64 = 1835
@@ -126,22 +128,22 @@ pub struct Plan {
 }
 
 @derive(Copy, Eq, Show)
-priv enum Cause { Idle, Room, Disk, User }
+priv enum PausedFor { Idle, Room, Disk, User }
 
 struct Paused {
     pid: i32
     /// Why it stands still.
-    cause: Cause
+    cause: PausedFor
     stuck: bool = false
 }
 
-/// What is remembered of a tool: its size, how fast it grows in MB a second, since when it has only grown, how often it was
-/// paused, and when it may go on.
+/// What is remembered of a tool: its size, how fast it grows in MB a second, how often it was paused, when it may go on, and its
+/// size in each of the last 21 seconds with the number of the last one.
 @derive(Copy)
-struct Record { pid: i32, mb: u64 = 0, grows: u64 = 0, growing: u64 = 0, times: u64 = 0, not_before: u64 = 0 }
+struct Record { pid: i32, mb: u64 = 0, grows: u64 = 0, times: u64 = 0, not_before: u64 = 0, trail: [u64; 21] = [0; 21], seconds: u64 = 0 }
 
 pub struct Guard {
-    pub cache: u64 = 3264
+    pub cache: u64 = 2800
     pub rest: u64 = 0
     pub disk_low: bool = false
     paused: Vec<Paused> = []
@@ -166,6 +168,11 @@ pub struct Guard {
     building: u64 = 0
     answered: u64 = 0
     quiet: u64 = 0
+    roomy: u64 = 0
+    /// When the cache grew last, how often it had to be given back soon after that, and when that was counted last.
+    grew: u64 = 0
+    regrets: u64 = 0
+    regretted: u64 = 0
     /// Dory had to leave for want of room, so it isn't tried again before this.
     no_small: u64 = 0
 }
@@ -176,7 +183,13 @@ const FOR_COMFORT: u64 = 3
 const MOST_CHANGES: u64 = 6
 /// Below 1 GB macOS can't make a whole swap file any more, and then it ends programs.
 const DISK_FULL_MB: u64 = 1100
-const LEAK_MS: u64 = 20_000
+/// A cache that has to be given back so soon after it grew was a mistake. Each one doubles the wait before the next try, up to
+/// 16 times, and every five minutes one is forgiven.
+const REGRET_MS: u64 = 60_000
+const FORGIVE_MS: u64 = 300_000
+const MOST_REGRETS: u64 = 4
+/// The calm before the cache grows. Builds pause for some seconds between their phases.
+const CALM_MS: u64 = 10_000
 
 /// `since` when the condition goes on, `now` when it has just begun, 0 when it doesn't hold.
 priv fn held(since: u64, now: u64, on: bool) -> u64 { if !on { 0 } else if since == 0 { now } else { since } }
@@ -185,8 +198,9 @@ priv fn lasted(since: u64, now: u64, ms: u64) -> bool { since != 0 && now.satura
 
 priv fn mb_of(r: Readings, pid: i32) -> u64 { if r.groups.find_index({ x => x.pid == pid }) is .Some(i) { r.groups[i].mb } else { 0 } }
 
-/// Memory of the model counts one and a half times: it isn't only gone, it also moves the point at which macOS warns.
-priv fn one_and_half(mb: i64) -> i64 { mb * 3 / 2 }
+/// What so much more or less of the model means for the room. It is more than the size, because memory that the graphics chip
+/// uses also moves the point at which macOS warns.
+priv fn Readings.worth(r: Readings, mb: i64) -> i64 { (mb.to_f64() * r.gain).to_i64() }
 
 pub fn Guard.is_paused(g: Guard, pid: i32) -> bool { g.paused.any({ p => p.pid == pid }) }
 pub fn Guard.is_frozen(g: Guard, id: str) -> bool { g.frozen.contains(id) }
@@ -226,8 +240,8 @@ pub fn Guard.may_start(g: Guard, r: Readings, w: Work, l: Limits, needs_mb: u64,
     if r.disk_free_mb < l.disk_mb { return .Err("only ${r.disk_free_mb} MB are free on the disk, and a build needs ${l.disk_mb}") }
     let fits = r.until_swap_mb >= (needs_mb + g.coming(r, w)).to_i64()
     let alone = !w.tools.any({ t => t.kind == .Build && !g.is_paused(t.pid) }) && !w.changing && (w.model != .Big || w.cache < l.fast_cache)
-    // Nobody waits for ever: after three minutes it is enough that macOS doesn't swap yet.
-    .Ok(fits || alone || (waited_ms >= 180_000 && r.until_swap_mb > 0))
+    // Nobody waits for ever, also not behind a `tsc --watch` that never ends.
+    .Ok(fits || alone || (waited_ms >= 120_000))
 }
 
 // --- What a command will need ---
@@ -237,7 +251,7 @@ pub fn kind_of(command: str) -> ToolKind {
     let c = " ${std.text.ascii_lower_str(command)} "
     for s in [" dev ", " serve ", " preview ", "http.server", "--watch", " start ", "live-server", "nodemon", "webpack-dev-server"] { if c.contains(s) { return .Server } }
     if c.ends_with(" vite ") { return .Server }
-    for b in [" build", " install", " ci ", "cargo ", "rustc", "tsc", "webpack", "vite", "next ", "make ", "ninja", "cmake", "xcodebuild", "swift ", "gradle", "docker", "jest", "vitest", "pytest", "playwright", " test"] { if c.contains(b) { return .Build } }
+    for b in [" build", " install", " ci ", "cargo ", "rustc", "tsc", "webpack", "vite", "next ", "make ", "ninja", "cmake", "xcodebuild", "swift ", "gradle", "docker", "jest", "vitest", "pytest", "playwright", "npm test", "npm run test", "yarn test", "pnpm test", "bun test", "go test"] { if c.contains(b) { return .Build } }
     .Other
 }
 
@@ -252,7 +266,7 @@ pub fn usual_peak(command: str, jobs: u64) -> u64 {
 /// How many jobs a build that starts now should use: as many as fit with the smallest cache, from 1 to the setting. The four
 /// slow cores of an M1 add so little that more than four jobs only cost memory.
 pub fn Guard.jobs(g: Guard, r: Readings, w: Work, l: Limits) -> u64 {
-    let gives = if w.model == .Big { one_and_half(w.cache.saturating_sub(l.least_cache).to_i64()) } else { 0 }
+    let gives = if w.model == .Big { r.worth(w.cache.saturating_sub(l.least_cache).to_i64()) } else { 0 }
     let room = r.room_mb + gives - g.coming(r, w).to_i64()
     std.num.clamp(std.num.max(0, room).to_u64() / 750, 1, std.num.max(1, std.num.min(l.workers, r.cores)))
 }
@@ -269,33 +283,43 @@ pub fn command_key(command: str) -> str {
     std.text.join(out, " ")
 }
 
-/// The largest size of each command in each folder, kept in `~/.jarvis/peaks.json`.
-pub struct Peaks { all: Map<str, u64> = Map.new() }
+/// How large each command got in each folder the last three times, newest first, kept in `~/.jarvis/peaks.json`.
+pub struct Peaks { all: Map<str, Vec<u64>> = Map.new() }
 
 pub fn load_peaks(dir: str) -> Peaks needs { World } {
     let p = Peaks {}
     try {
         let c = std.json.Cursor.new(read_or_empty("$dir/peaks.json"))
-        while c.next_field()? is .Some(f) { p.all.insert(f.key_str()?, f.value.as_u64()?) }
+        while c.next_field()? is .Some(f) {
+            let sizes: Vec<u64> = []
+            let each = f.value
+            while each.next_elem()? is .Some(n) { sizes.push(n.as_u64()?) }
+            p.all.insert(f.key_str()?, sizes)
+        }
     } catch { std.json.Bad { .. } => {} }
     p
 }
 
-/// The peak of a command here: what was seen, or the usual one.
-pub fn Peaks.of(p: Peaks, folder: str, command: str, jobs: u64) -> u64 { p.all.lookup("$folder\t${command_key(command)}") ?? usual_peak(command, jobs) }
+/// The peak of a command here: the largest of its last runs, because `cargo` in a bad moment needs twice its usual. Or what such
+/// a command usually needs.
+pub fn Peaks.of(p: Peaks, folder: str, command: str, jobs: u64) -> u64 {
+    let seen = p.all.lookup("$folder\t${command_key(command)}") ?? []
+    let most: u64 = 0
+    for mb in seen { most = std.num.max(most, mb) }
+    if most == 0 { usual_peak(command, jobs) } else { most }
+}
 
-/// Notes how large a command got. A larger one counts at once, a smaller one a little each time.
+/// Notes how large a command got.
 pub fn Peaks.note(mut p: Peaks, dir: str, folder: str, command: str, mb: u64) needs { World } {
     let key = "$folder\t${command_key(command)}"
-    let old = p.all.lookup(key) ?? 0
+    let old = p.all.shift_remove(key)
     // Small ones aren't worth a line.
-    if mb < 200 && old == 0 { return }
-    let new = if mb >= old { mb } else { (old * 3 + mb) / 4 }
-    if new == old { return }
-    let _ = p.all.shift_remove(key)
-    p.all.insert(key, new)
+    if old.is_none() && mb < 200 { return }
+    let sizes: Vec<u64> = [std.num.max(1, mb)]
+    for x in old ?? [] { if sizes.len() < 3 { sizes.push(x) } }
+    p.all.insert(key, sizes)
     while p.all.len() > 300 { let first = p.all.keys_view()[0].clone(); let _ = p.all.shift_remove(first) }
-    write_private("$dir/peaks.json", std.bytes.of_str("{${std.text.join(["${q(k)}:${p.all.lookup(k) ?? 0}" for k in p.all.keys_view()], ",\n")}}\n")) ?? ()
+    write_private("$dir/peaks.json", std.bytes.of_str("{${std.text.join(["${q(k)}:[${std.text.join(["$x" for x in p.all.lookup(k) ?? []], ",")}]" for k in p.all.keys_view()], ",\n")}}\n")) ?? ()
 }
 
 // --- Deciding ---
@@ -313,6 +337,8 @@ struct Now {
     /// Tools that run: builds and other work, without servers.
     working: u64
     builds: u64
+    /// The cache that fits now.
+    goal: u64
 }
 
 /// Forgets what has ended.
@@ -329,10 +355,10 @@ priv fn Guard.look(mut g: Guard, r: Readings, w: Work, l: Limits) -> Now {
     let at = r.at
     let gap = at.saturating_sub(g.at)
     let engine = mb_of(r, w.engine)
-    let pool = r.room_mb + one_and_half(engine.to_i64())
+    let pool = r.room_mb + r.worth(engine.to_i64())
     // The first look, or the Mac has slept: what was before says nothing any more.
     let anew = g.at == 0 || gap > 10_000
-    if anew { g.falling = 0; g.calm = 0; g.short = 0; g.crawls = 0; g.building = 0; g.unwanted = 0; g.quiet = 0 }
+    if anew { g.falling = 0; g.calm = 0; g.short = 0; g.crawls = 0; g.building = 0; g.unwanted = 0; g.quiet = 0; g.roomy = 0 }
     else if w.changing { g.falling /= 2 }
     else if gap > 0 { g.falling = std.num.max(std.num.max(0, g.pool - pool).to_u64() * 1000 / gap, g.falling * 3 / 4) }
     g.pool = pool
@@ -341,19 +367,20 @@ priv fn Guard.look(mut g: Guard, r: Readings, w: Work, l: Limits) -> Now {
         let mb = mb_of(r, t.pid)
         let .Some(i) = (g.records.find_index { x => x.pid == t.pid }) else { g.records.push(Record { pid: t.pid, mb }); continue }
         let more = mb.saturating_sub(g.records[i].mb)
-        if anew || g.is_paused(t.pid) { g.records[i].growing = 0; g.records[i].grows = 0 }
-        else if gap > 0 { g.records[i].grows = std.num.max(more * 1000 / gap, g.records[i].grows * 3 / 4); g.records[i].growing = held(g.records[i].growing, at, more > 0) }
+        if anew || g.is_paused(t.pid) { g.records[i].grows = 0; g.records[i].seconds = 0 }
+        else {
+            if gap > 0 { g.records[i].grows = std.num.max(more * 1000 / gap, g.records[i].grows * 3 / 4) }
+            if at / 1000 != (at - gap) / 1000 { let k = g.records[i].seconds % 21; g.records[i].trail[k] = mb; g.records[i].seconds += 1 }
+        }
         g.records[i].mb = mb
     }
-    // The engine does what it is told between two tokens, and fills a larger cache bit by bit. Until then its size of today
-    // is counted as the one of tomorrow, but not for ever, because its size is only known roughly.
-    let on_the_way = at < g.told + 15_000 && (w.changing || w.filling || (w.model == .Big && w.cache != g.cache && at < g.told + 5000))
-    let room = if on_the_way { r.room_mb - one_and_half(size_of(w.model, g.cache, l).to_i64() - engine.to_i64()) } else { r.room_mb }
+    // A model on its way will take more, one that leaves gives back.
+    let room = if w.changing && at < g.told + 30_000 { r.room_mb - r.worth(size_of(w.model, g.cache, l).to_i64() - engine.to_i64()) } else { r.room_mb }
     let left = room - l.target.to_i64() - g.coming(r, w).to_i64() - w.next_mb.to_i64()
     let working: u64 = 0
     let builds: u64 = 0
     for t in w.tools { if t.kind != .Server && !g.is_paused(t.pid) { working += 1; if t.kind == .Build { builds += 1 } } }
-    let short = r.pressure == .Critical || r.swapping > l.swapping || r.unpacking > l.unpacking
+    let short = r.pressure == .Critical || (r.swapping > l.swapping && r.swapping_in * 4 >= r.swapping) || r.unpacking > l.unpacking
     g.short = held(g.short, at, short)
     g.calm = held(g.calm, at, r.pressure == .Normal && !short && room > 0)
     g.building = held(g.building, at, builds > 0)
@@ -361,7 +388,12 @@ priv fn Guard.look(mut g: Guard, r: Readings, w: Work, l: Limits) -> Now {
     g.answered = held(g.answered, at, !w.user_waits)
     g.quiet = held(g.quiet, at, working == 0 && !g.paused.any({ p => p.cause == .Room && !p.stuck }))
     g.crawls = held(g.crawls, at, w.model == .Big && !w.changing && w.speed > 0.0 && w.speed < l.crawl)
-    Now { at, room, left, short, engine, working, builds }
+    if g.regrets > 0 && at >= g.regretted + FORGIVE_MS { g.regrets -= 1; g.regretted = at }
+    // What the cache really holds. Its size would count the part that is still empty a second time as free room.
+    let filled = std.num.min(engine.saturating_sub(l.big_mb), std.num.max(g.cache, w.cache))
+    let goal = fitting(filled, left, r, l)
+    g.roomy = held(g.roomy, at, w.model == .Big && !w.changing && r.pressure == .Normal && goal > g.cache && (g.cache < l.fast_cache || goal >= g.cache + 256))
+    Now { at, room, left, short, engine, working, builds, goal }
 }
 
 /// What should change now. Call it four times a second while tools run, otherwise once a second.
@@ -386,16 +418,16 @@ priv fn Guard.let_go(mut g: Guard, l: Limits) -> Plan {
     if acts.is_empty() { Plan {} } else { Plan { acts, why: "the guard is switched off" } }
 }
 
-/// The cache that fits when so much room is left beyond what it has now: large, or the smallest.
-priv fn fitting(cache: u64, left: i64, l: Limits) -> u64 {
-    let goal = std.num.clamp(cache.to_i64() + left * 2 / 3, l.least_cache.to_i64(), std.num.max(l.least_cache, l.most_cache).to_i64()).to_u64() / 4 * 4
+/// The cache that fits when so much room is left beyond what it holds now: large, or the smallest.
+priv fn fitting(cache: u64, left: i64, r: Readings, l: Limits) -> u64 {
+    let goal = std.num.clamp(cache.to_i64() + (left.to_f64() / r.gain).to_i64(), l.least_cache.to_i64(), std.num.max(l.least_cache, l.most_cache).to_i64()).to_u64() / 4 * 4
     // With a little to spare, so that the next small thing doesn't end the fast mode.
     if goal < l.fast_cache * 21 / 20 && goal < l.most_cache / 4 * 4 { l.least_cache } else { goal }
 }
 
 /// The cache for the very first start, before anything was decided: what fits beside the programs that run already.
 pub fn Guard.first_cache(mut g: Guard, r: Readings, l: Limits) -> u64 {
-    g.cache = if l.on { fitting(l.least_cache, r.room_mb - l.target.to_i64() - one_and_half((l.big_mb + l.least_cache).to_i64()), l) } else { l.most_cache }
+    g.cache = if l.on { fitting(l.least_cache, r.room_mb - l.target.to_i64() - r.worth((l.big_mb + l.least_cache).to_i64()), r, l) } else { l.most_cache }
     g.cache
 }
 
@@ -406,15 +438,16 @@ priv fn Guard.choose(mut g: Guard, r: Readings, w: Work, l: Limits, m: Now) -> P
         for t in w.tools { if t.kind == .Build && !g.is_paused(t.pid) { acts.push(.Pause(t.pid)); g.paused.push(Paused { pid: t.pid, cause: .Disk }) } }
         return Plan { acts, why: "only ${r.disk_free_mb} MB are free on the disk; I paused what writes to it" }
     }
-    if w.user_waits && w.model == .None && !w.changing { return g.wake_up(w, l, m) }
+    if w.user_waits && w.model == .None && !w.changing { return g.wake_up(r, w, l, m) }
     // Somebody wants the model to stay fast. Only what would freeze the Mac still changes something.
     let never = l.while_building == "never" && m.builds > 0
     if w.model == .Big && !w.changing && g.cache > l.least_cache && (!never || m.short) {
         // When the disk is nearly full the swap has no place to go, so there must be none.
-        let goal = if m.short || (g.disk_low && m.builds > 0) { l.least_cache } else { fitting(g.cache, m.left, l) }
+        let goal = if m.short || (g.disk_low && m.builds > 0) { l.least_cache } else { m.goal }
         if goal < g.cache && (goal == l.least_cache || g.cache - goal >= 256) {
             // The third cut in a minute is the last one.
             if g.cuts.len() >= 2 { goal = l.least_cache }
+            if g.grew != 0 && m.at < g.grew + REGRET_MS { g.regrets = std.num.min(g.regrets + 1, MOST_REGRETS); g.regretted = m.at; g.grew = 0 }
             g.cache = goal
             g.cuts.push(m.at)
             g.step = m.at
@@ -426,21 +459,33 @@ priv fn Guard.choose(mut g: Guard, r: Readings, w: Work, l: Limits, m: Now) -> P
         g.paused.push(Paused { pid: t.pid, cause: .Room, stuck: true })
         return Plan { acts: [.Pause(t.pid), .Stuck(t.pid)], why: "`${t.name}` has ${mb_of(r, t.pid)} MB and only grows. It is paused until you decide" }
     }
-    if m.short { return g.emergency(w, l, m) }
+    // When nothing works any more, a paused build goes on even now: waiting for calm could be waiting for ever.
+    let alone = g.waits_alone(w, m) && m.at >= g.step + 5000
+    if m.short && !alone { return g.emergency(r, w, l, m) }
     if w.changing { return Plan {} }
     if g.changes.len() >= (if lasted(g.quiet, m.at, 8000) { MOST_CHANGES - 1 } else { FOR_COMFORT }) { return Plan {} }
-    if m.builds > 0 && !w.user_waits && l.while_building == "stop" && w.model != .None && lasted(g.building, m.at, 3000) { return g.change_model(.None, w, l, m, "the model rests while something is built, as you have set") }
+    if m.builds > 0 && !w.user_waits && l.while_building == "stop" && w.model != .None && lasted(g.building, m.at, 3000) { return g.change_model(.None, r, w, l, m, "the model rests while something is built, as you have set") }
     let asked_for = l.while_building == "small" && lasted(g.building, m.at, 3000)
-    if w.model == .Big && l.has_small && m.builds > 0 && !w.user_waits && m.at >= g.no_small && (asked_for || (!never && lasted(g.crawls, m.at, 20_000))) && g.fits(.Small, l, m) {
-        return g.change_model(.Small, w, l, m, if asked_for { "something is built; the small model works meanwhile, as you have set" } else { "the large model only crawls beside this build; the small one works meanwhile" })
+    if w.model == .Big && l.has_small && m.builds > 0 && !w.user_waits && m.at >= g.no_small && (asked_for || (!never && lasted(g.crawls, m.at, 20_000))) && g.fits(.Small, r, l, m) {
+        return g.change_model(.Small, r, w, l, m, if asked_for { "something is built; the small model works meanwhile, as you have set" } else { "the large model only crawls beside this build; the small one works meanwhile" })
     }
     g.recover(r, w, l, m)
 }
 
 /// Whether there is room for this model instead of the present one, while it needs nothing beyond that.
-priv fn Guard.fits(g: Guard, to: Load, l: Limits, m: Now) -> bool { m.left + l.target.to_i64() / 2 >= one_and_half(size_of(to, l.least_cache, l).to_i64() - m.engine.to_i64()) }
+priv fn Guard.fits(g: Guard, to: Load, r: Readings, l: Limits, m: Now) -> bool { m.left + l.target.to_i64() / 2 >= r.worth(size_of(to, l.least_cache, l).to_i64() - m.engine.to_i64()) }
 
-/// An unknown tool that is large and has only grown for a while. It is only looked for when the model has nothing left to give,
+/// Larger in each quarter of the last twenty seconds, also when it grows in jumps. Or 300 MB more than twenty seconds ago, with
+/// growth in both halves and in the last quarter. One jump, as of a link step, is neither.
+priv fn Record.keeps_growing(x: Record) -> bool {
+    if x.seconds < 21 { return false }
+    let was = [x.trail[(x.seconds - 1 - back) % 21] for back in [20u64, 15, 10, 5, 0]]
+    let each = true
+    for i in 0..4 { if was[i + 1] <= was[i] + 4 { each = false } }
+    each || (was[4] >= was[0] + 300 && was[2] > was[0] + 4 && was[4] > was[3] + 4)
+}
+
+/// A tool that is large, larger than anybody has seen it, and has only grown for a while. It is only looked for when the model has nothing left to give,
 /// because until then a large tool harms nobody. A build may get three times as large before it is suspected.
 priv fn Guard.leaking(g: Guard, w: Work, l: Limits, m: Now) -> Option<u64> {
     if m.left >= 0 || (w.model == .Big && g.cache > l.least_cache) { return .None }
@@ -449,7 +494,8 @@ priv fn Guard.leaking(g: Guard, w: Work, l: Limits, m: Now) -> Option<u64> {
         if g.is_paused(t.pid) || !l.pause { continue }
         if g.records.find_index({ x => x.pid == t.pid }) is .Some(k) {
             let x = g.records[k]
-            if x.mb > std.num.max(if t.kind == .Build { l.leak_mb * 3 } else { l.leak_mb }, t.peak_mb * 2) && lasted(x.growing, m.at, LEAK_MS) { return .Some(i) }
+            let large = std.num.max(if t.kind == .Build && t.peak_mb == 0 { l.leak_mb * 3 } else { l.leak_mb }, t.peak_mb * 3 / 2)
+            if x.mb > large && x.keeps_growing() { return .Some(i) }
         }
     }
     .None
@@ -463,22 +509,22 @@ priv fn Guard.pause_all(mut g: Guard, w: Work) -> Vec<Act> {
 }
 
 /// The user speaks and no model is loaded.
-priv fn Guard.wake_up(mut g: Guard, w: Work, l: Limits, m: Now) -> Plan {
+priv fn Guard.wake_up(mut g: Guard, r: Readings, w: Work, l: Limits, m: Now) -> Plan {
     // While something is built Qwen would only crawl. That is what the small model is for.
-    if m.builds > 0 && l.has_small && m.at >= g.no_small && g.fits(.Small, l, m) { return g.change_model(.Small, w, l, m, "you spoke while something is built; the small model answers") }
-    if l.has_big && m.room >= one_and_half(size_of(.Big, l.least_cache, l).to_i64()) { return g.change_model(.Big, w, l, m, "you spoke; the model wakes up") }
+    if m.builds > 0 && l.has_small && m.at >= g.no_small && g.fits(.Small, r, l, m) { return g.change_model(.Small, r, w, l, m, "you spoke while something is built; the small model answers") }
+    if l.has_big && m.room >= r.worth(size_of(.Big, l.least_cache, l).to_i64()) { return g.change_model(.Big, r, w, l, m, "you spoke; the model wakes up") }
     // There isn't enough room. What works stands still until the answer is there, so that nothing takes more, and macOS
     // compresses it.
     let acts = g.pause_all(w)
-    let d = g.change_model(if l.has_big { .Big } else { .Small }, w, l, m, "you spoke; the running work waits until I have answered")
+    let d = g.change_model(if l.has_big { .Big } else { .Small }, r, w, l, m, "you spoke; the running work waits until I have answered")
     g.then(move acts, d)
 }
 
-priv fn Guard.change_model(mut g: Guard, to: Load, w: Work, l: Limits, m: Now, why: str) -> Plan {
+priv fn Guard.change_model(mut g: Guard, to: Load, r: Readings, w: Work, l: Limits, m: Now, why: str) -> Plan {
     let acts: Vec<Act> = []
     if to == .Big {
         // The smallest cache is ready soonest; it grows afterwards.
-        g.cache = if w.user_waits { l.least_cache } else { fitting(l.least_cache, m.left - one_and_half(size_of(.Big, l.least_cache, l).to_i64() - m.engine.to_i64()), l) }
+        g.cache = if w.user_waits { l.least_cache } else { fitting(l.least_cache, m.left - r.worth(size_of(.Big, l.least_cache, l).to_i64() - m.engine.to_i64()), r, l) }
         acts.push(.Cache(g.cache))
     }
     acts.push(.Use(to))
@@ -488,18 +534,19 @@ priv fn Guard.change_model(mut g: Guard, to: Load, w: Work, l: Limits, m: Now, w
 }
 
 /// macOS swaps in earnest, and the cache is at its smallest. One step every two seconds, the mildest first.
-priv fn Guard.emergency(mut g: Guard, w: Work, l: Limits, m: Now) -> Plan {
+priv fn Guard.emergency(mut g: Guard, r: Readings, w: Work, l: Limits, m: Now) -> Plan {
     let acts: Vec<Act> = []
     if !lasted(g.short, m.at, 2000) || m.at.saturating_sub(g.step) < 2000 { return Plan {} }
     g.step = m.at
     if w.model == .Big && g.rest == 0 && l.rest_ms > 0 && !w.user_waits { g.rest = l.rest_ms; acts.push(.Rest(l.rest_ms)) }
     let before = acts.len()
     for t in w.tools { if t.kind == .Server && !g.is_paused(t.pid) && t.idle_ms >= l.server_idle_ms { acts.push(.Pause(t.pid)); g.paused.push(Paused { pid: t.pid, cause: .Idle }) } }
-    if acts.len() > before { return Plan { acts, why: "macOS is out of memory; servers that nobody uses are paused" } }
     let can_sleep = w.model != .None && !w.changing && !w.user_waits
-    if can_sleep && lasted(g.unwanted, m.at, 30_000) { return g.then(move acts, g.change_model(.None, w, l, m, "macOS is out of memory and I have nothing to do; the model sleeps")) }
-    if m.working >= 2 && l.pause {
-        if g.victim(w) is .Some(i) {
+    // A model that nobody needs costs nothing to put away, so it goes together with the servers.
+    if can_sleep && lasted(g.unwanted, m.at, 30_000) { return g.then(move acts, g.change_model(.None, r, w, l, m, "macOS is out of memory and I have nothing to do; the model sleeps")) }
+    if acts.len() > before { return Plan { acts, why: "macOS is out of memory; servers that nobody uses are paused" } }
+    if l.pause {
+        if g.victim(w, m) is .Some(i) {
             let t = w.tools[i]
             g.pause_tool(t, m.at)
             acts.push(.Pause(t.pid))
@@ -507,7 +554,7 @@ priv fn Guard.emergency(mut g: Guard, w: Work, l: Limits, m: Now) -> Plan {
             return Plan { acts, why: "macOS is out of memory; `${t.name}` waits until there is room" }
         }
     }
-    if can_sleep { return g.then(move acts, g.change_model(.None, w, l, m, "macOS is out of memory; the model sleeps until there is room")) }
+    if can_sleep { return g.then(move acts, g.change_model(.None, r, w, l, m, "macOS is out of memory; the model sleeps until there is room")) }
     // A last tool that is too large for this Mac goes on, slowly: pausing it would only mean that it never ends.
     Plan { acts, why: "macOS is out of memory" }
 }
@@ -518,12 +565,13 @@ priv fn Guard.then(g: Guard, move acts: Vec<Act>, d: Plan) -> Plan {
 }
 
 /// The tool to pause: in an avalanche the one that grows, otherwise the largest of the lowest priority.
-priv fn Guard.victim(g: Guard, w: Work) -> Option<u64> {
+/// The last build is never paused: nothing would be won, it would only never end. Other tools give way to a build.
+priv fn Guard.victim(g: Guard, w: Work, m: Now) -> Option<u64> {
     let best: Option<u64> = .None
     let best_score: u64 = 0
     for i in 0..w.tools.len() {
         let t = w.tools[i]
-        if g.is_paused(t.pid) || t.kind == .Server { continue }
+        if g.is_paused(t.pid) || t.kind == .Server || (if t.kind == .Build { m.builds < 2 } else { m.working < 2 }) { continue }
         let .Some(k) = (g.records.find_index { x => x.pid == t.pid }) else { continue }
         let x = g.records[k]
         // Pausing something small helps nobody.
@@ -548,10 +596,9 @@ priv fn Guard.recover(mut g: Guard, r: Readings, w: Work, l: Limits, m: Now) -> 
     // What waited for an answer to the user goes on as if it had waited for room, so that not all come back at once.
     if lasted(g.answered, m.at, 5000) { for p in mut g.paused { if p.cause == .User { p.cause = .Room } } }
     let last = if g.changes.is_empty() { 0 } else { g.changes[g.changes.len() - 1] }
-    // Builds pause for some seconds between their phases; that isn't calm yet.
-    let wait: u64 = if g.quiet != 0 { 3000 } else { 10_000 }
+    let wait: u64 = if g.quiet != 0 { 3000 } else { CALM_MS }
     // When nothing works any more, waiting for calm would be waiting for ever.
-    let still = m.working == 0 && g.paused.any({ p => p.cause == .Room && !p.stuck }) && !m.short
+    let still = g.waits_alone(w, m)
     if (!lasted(g.calm, m.at, wait) && !still) || m.at.saturating_sub(last) < 3000 { return Plan {} }
     let acts: Vec<Act> = []
     for p in g.paused { if p.cause == .Disk && !g.disk_low { acts.push(.Resume(p.pid)) } }
@@ -567,7 +614,7 @@ priv fn Guard.recover(mut g: Guard, r: Readings, w: Work, l: Limits, m: Now) -> 
         // It takes back what macOS has compressed meanwhile, and goes on growing.
         let mb = g.records[k].mb
         let takes = (std.num.max(300, t.peak_mb.saturating_sub(mb)) + mb / 3).to_i64()
-        if spare < takes && !(m.working == 0 && names.is_empty()) { break }
+        if spare < takes && !(names.is_empty() && (m.working == 0 || (t.kind == .Build && m.builds == 0))) { break }
         spare -= takes
         g.paused.retain { p => p.pid != t.pid }
         names.push("`${t.name}`")
@@ -583,12 +630,12 @@ priv fn Guard.recover(mut g: Guard, r: Readings, w: Work, l: Limits, m: Now) -> 
     }
     let forbidden = m.builds > 0 && l.while_building == "stop"
     if w.model == .None && !forbidden && (w.wanted || m.working == 0) {
-        if m.builds > 0 && l.has_small && w.wanted && m.at >= g.no_small && g.fits(.Small, l, m) { return g.change_model(.Small, w, l, m, "something is built; the small model works meanwhile") }
-        if l.has_big && g.fits(.Big, l, m) { return g.change_model(.Big, w, l, m, "there is room again; the model wakes up") }
-        if l.has_small && !l.has_big && g.fits(.Small, l, m) { return g.change_model(.Small, w, l, m, "there is room again; the model wakes up") }
+        if m.builds > 0 && l.has_small && w.wanted && m.at >= g.no_small && g.fits(.Small, r, l, m) { return g.change_model(.Small, r, w, l, m, "something is built; the small model works meanwhile") }
+        if l.has_big && g.fits(.Big, r, l, m) { return g.change_model(.Big, r, w, l, m, "there is room again; the model wakes up") }
+        if l.has_small && !l.has_big && g.fits(.Small, r, l, m) { return g.change_model(.Small, r, w, l, m, "there is room again; the model wakes up") }
         return Plan {}
     }
-    if w.model == .Small && l.has_big && !w.user_waits && m.builds == 0 && (!w.wanted || lasted(g.calm, m.at, 20_000)) && g.fits(.Big, l, m) { return g.change_model(.Big, w, l, m, "the build has ended; the large model takes over") }
+    if w.model == .Small && l.has_big && !w.user_waits && m.builds == 0 && (!w.wanted || lasted(g.calm, m.at, 20_000)) && g.fits(.Big, r, l, m) { return g.change_model(.Big, r, w, l, m, "the build has ended; the large model takes over") }
     let idle = g.paused.any({ p => p.cause == .Idle })
     if idle && m.builds == 0 && m.room >= 300 {
         for p in g.paused { if p.cause == .Idle { acts.push(.Resume(p.pid)) } }
@@ -596,13 +643,22 @@ priv fn Guard.recover(mut g: Guard, r: Readings, w: Work, l: Limits, m: Now) -> 
         return Plan { acts, why: "there is room; the servers go on" }
     }
     if w.model != .Big || g.disk_low && m.builds > 0 { return Plan {} }
-    let goal = fitting(g.cache, m.left, l)
-    // From the smallest size the fast mode is worth it at once; what is large already grows only for a real gain.
-    if goal < g.cache + (if g.cache < l.fast_cache { 1 } else { 384 }) { return Plan {} }
+    // Not while the last one is still filling, and later each time that growing was a mistake. Without any tool forty seconds are
+    // enough in any case.
+    let calm = CALM_MS << g.regrets
+    if w.filling || !lasted(g.roomy, m.at, if g.quiet != 0 { std.num.min(calm, 4 * CALM_MS) } else { calm }) { return Plan {} }
+    let goal = m.goal
+    if goal <= g.cache { return Plan {} }
+    g.grew = m.at
     g.cache = goal
     acts.push(.Cache(goal))
     if g.rest != 0 { g.rest = 0; acts.push(.Rest(0)) }
     Plan { acts, why: "there is room again; the model gets faster" }
+}
+
+/// Whether the next paused tool waits for nothing: nobody else works, or it is a build and no other one runs.
+priv fn Guard.waits_alone(g: Guard, w: Work, m: Now) -> bool {
+    if g.next_to_resume(w, m.at) is .Some(i) { m.working == 0 || (w.tools[i].kind == .Build && m.builds == 0) } else { false }
 }
 
 /// The paused tool that goes on first: the most important, and of those the smallest.

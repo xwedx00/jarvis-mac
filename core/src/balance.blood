@@ -166,6 +166,7 @@ priv fn Core.start_waiting(mut c: Core, w: Work, l: Limits, now: u64) needs { Wo
                 word.env = [("CARGO_BUILD_JOBS", "$jobs"), ("MAKEFLAGS", "-j$jobs"), ("PLAYWRIGHT_WORKERS", "1")]
             }
         }
+        if word.why_not.is_empty() { let fence = c.fence_for(x.sid, x.command); word.fenced = !fence.is_empty(); fence.append_cloned(word.front); word.front = fence }
         c.expected.push((x.id.clone(), needs))
         c.helm.let_start(x.id, word)
         let _ = c.balance.queue.remove(0) ?? return

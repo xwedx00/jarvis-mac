@@ -12,7 +12,8 @@ pub struct Profile { pub sid: str, pub system: str, pub tools: Vec<ToolSpec> }
 pub struct InLine { pub sid: str, pub slot: u64, pub since: u64 }
 
 /// A call of a tool that the program carries out.
-pub struct HelmCall { pub sid: str, pub slot: u64, pub call: str, pub name: str, pub args: str, pub taken: bool = false, pub answer: Option<Outcome> = .None }
+/// `message` is the reply that it stands in: some servers number the calls anew in each reply.
+pub struct HelmCall { pub sid: str, pub slot: u64, pub call: str, pub name: str, pub args: str, pub message: str = "", pub taken: bool = false, pub answer: Option<Outcome> = .None }
 
 priv struct HelmState {
     profiles: Vec<Profile> = []
@@ -24,6 +25,8 @@ priv struct HelmState {
     all_held: bool = false
     calls: Vec<HelmCall> = []
     starters: Vec<Starter> = []
+    /// Commands that failed inside the fence, by session.
+    fenced: Vec<(str, str)> = []
     /// How long a command may take unless it asks for more, and the most it may ask for, in milliseconds.
     shell_ms: u64 = DEFAULT_TIMEOUT_MS
     shell_most_ms: u64 = MAX_TIMEOUT_MS
@@ -52,6 +55,20 @@ priv fn Helm.ring_all(h: Helm) { for i in 0..h.bells.len() { h.bells[i].release(
 // --- For the program ---
 
 pub fn Helm.set_profile(h: Helm, p: Profile) { h.state.with { mut s => s.profiles.retain { x => x.sid != p.sid }; s.profiles.push(p.clone()) } }
+
+/// A command that a fence has stopped is asked about when it comes again, whatever was allowed before.
+fn Hub.note_fenced(h: Hub, sid: str, command: str) {
+    if h.setup.helm is .Some(helm) { helm.state.with { mut s => s.fenced.push((sid.clone(), command.clone())); if s.fenced.len() > 50 { let _ = std.Vec.remove(mut s.fenced, 0) ?? return } } }
+}
+
+pub fn Helm.was_fenced(h: Helm, sid: str, command: str) -> bool { h.state.with { mut s => s.fenced.any({ f => f.0 == sid && f.1 == command }) } }
+
+fn Hub.was_fenced(h: Hub, sid: str, command: str) -> bool { if h.setup.helm is .Some(helm) { helm.was_fenced(sid, command) } else { false } }
+
+/// The words of programs that weren't allowed something by the system.
+fn is_refusal(text: str) -> bool { ["peration not permitted", "ead-only file system", "ermission denied", "PermissionError", "EPERM", "EROFS", "EACCES"].any({ s => text.contains(s) }) }
+
+const FENCE_NOTE: str = "It ran inside a fence that lets it write only in the workspace, temporary folders and caches, and hides ~/.ssh and ~/.jarvis. If that is why it failed, call the same command once more: the user will then be asked to let it out."
 
 pub fn Helm.set_shell_limits(h: Helm, usual_ms: u64, most_ms: u64) { h.state.with { mut s => s.shell_ms = usual_ms; s.shell_most_ms = most_ms } }
 
@@ -137,9 +154,9 @@ fn Hub.host_tools(h: Hub) needs { Parts } {
 }
 
 /// Has the program carry a call out, and waits for its answer.
-fn Hub.run_host_tool(h: Hub, r: Run, c: Asked, args: std.json.Value) -> Ended needs { std.sys.Clock } {
+fn Hub.run_host_tool(h: Hub, r: Run, m: Saved, c: Asked, args: std.json.Value) -> Ended needs { std.sys.Clock } {
     let .Some(helm) = h.setup.helm else { return Ended.failed("tool.execution", "There is no such tool.") }
-    helm.state.with { mut s => s.calls.push(HelmCall { sid: r.sid.clone(), slot: r.slot, call: c.id.clone(), name: c.name.clone(), args: args.encode() }) }
+    helm.state.with { mut s => s.calls.push(HelmCall { sid: r.sid.clone(), slot: r.slot, call: c.id.clone(), name: c.name.clone(), args: args.encode(), message: m.id.clone() }) }
     h.wake()
     while true {
         let stopped = h.slots[r.slot].stopped()
@@ -162,7 +179,8 @@ fn Hub.run_host_tool(h: Hub, r: Run, c: Asked, args: std.json.Value) -> Ended ne
 pub struct Starter { pub id: str, pub sid: str, pub command: str, pub cwd: str, pub server: bool, pub since: u64, pub taken: bool = false, pub word: Option<StartWord> = .None }
 
 /// What the program says to it: whether it may, what goes in front of it, and what it finds in its environment.
-pub struct StartWord { pub why_not: str = "", pub front: Vec<str> = [], pub env: Vec<(str, str)> = [] }
+/// `fenced`: a fence of the system stands around it (what is in front of it holds it).
+pub struct StartWord { pub why_not: str = "", pub fenced: bool = false, pub front: Vec<str> = [], pub env: Vec<(str, str)> = [] }
 
 pub fn Helm.take_starters(h: Helm) -> Vec<Starter> {
     h.state.with { mut s =>

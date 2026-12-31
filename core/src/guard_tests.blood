@@ -4,7 +4,7 @@ priv fn moment(ms: u64, room: i64, engine: u64, tool: u64) -> Readings {
     Readings { at: 1000 + ms, room_mb: room, until_swap_mb: room + 300, groups: [Group { pid: 1, mb: engine }, Group { pid: 7, mb: tool }] }
 }
 
-priv fn building(model: Load) -> Work { Work { model, engine: 1, cache: 3264, wanted: true, speed: 27.0, tools: [Tool { pid: 7, name: "cargo build", kind: .Build }] } }
+priv fn building(model: Load) -> Work { Work { model, engine: 1, cache: 2800, wanted: true, speed: 27.0, tools: [Tool { pid: 7, name: "cargo build", kind: .Build }] } }
 
 /// All that is done in so many seconds in which nothing changes.
 priv fn quiet_seconds(mut g: Guard, from: u64, n: u64, room: i64, engine: u64, w: Work, l: Limits) -> Vec<Act> {
@@ -14,39 +14,39 @@ priv fn quiet_seconds(mut g: Guard, from: u64, n: u64, room: i64, engine: u64, w
 }
 
 test "nothing happens when there is enough of everything" {
-    let g = Guard { cache: 3264 }
-    assert quiet_seconds(mut g, 0, 600, 700, 5099, building(.Big), Limits {}).is_empty()
+    let g = Guard { cache: 2800 }
+    assert quiet_seconds(mut g, 0, 600, 700, 4635, building(.Big), Limits {}).is_empty()
     assert g.level(building(.Big), Limits {}) == "free"
 }
 
 test "the cache is large or at its smallest" {
     let l = Limits {}
-    // 600 MB too little: 400 less cache is still large. 3,000 too little: a middle size would buy nothing.
-    let a = Guard { cache: 3264 }
-    assert quiet_seconds(mut a, 0, 1, 0, 5099, building(.Big), l) == [Act.Cache(2864)]
-    let b = Guard { cache: 3264 }
-    assert quiet_seconds(mut b, 0, 1, -2400, 5099, building(.Big), l) == [Act.Cache(260)] && b.level(building(.Big), l) == "tight"
+    // 600 MB too little: 456 less cache is still large. 3,000 too little: a middle size would buy nothing.
+    let a = Guard { cache: 2800 }
+    assert quiet_seconds(mut a, 0, 1, 0, 4635, building(.Big), l) == [Act.Cache(2344)]
+    let b = Guard { cache: 2800 }
+    assert quiet_seconds(mut b, 0, 1, -2400, 4635, building(.Big), l) == [Act.Cache(260)] && b.level(building(.Big), l) == "tight"
     // What was promised isn't asked for again while the engine is still at a token.
-    assert quiet_seconds(mut b, 1, 3, -2400, 5099, building(.Big), l).is_empty()
+    assert quiet_seconds(mut b, 1, 3, -2400, 4635, building(.Big), l).is_empty()
 }
 
 test "the first start takes what is there" {
     let g = Guard {}
-    // docs/LOAD.md: 8,030 MB until the warning without a model on a quiet Mac.
-    let quiet = g.first_cache(moment(0, 8030, 0, 0), Limits {})
-    assert quiet > 3000 && quiet <= 3264 && g.cache == quiet
-    assert g.first_cache(moment(0, 4500, 0, 0), Limits {}) == 260 && g.first_cache(moment(0, 4500, 0, 0), Limits { on: false }) == 3264
+    // docs/LOAD.md: 7,160 MB until the warning without a model on a quiet Mac.
+    let quiet = g.first_cache(moment(0, 7160, 0, 0), Limits {})
+    assert quiet == 2800 && g.cache == quiet
+    assert g.first_cache(moment(0, 4500, 0, 0), Limits {}) == 260 && g.first_cache(moment(0, 4500, 0, 0), Limits { on: false }) == 2800
 }
 
 test "what the owner chose for the time of a build" {
-    let stop = Guard { cache: 3264 }
-    assert quiet_seconds(mut stop, 0, 4, 900, 5099, building(.Big), Limits { while_building: "stop" }) == [Act.Use(.None)]
-    let small = Guard { cache: 3264 }
-    assert quiet_seconds(mut small, 0, 4, 900, 5099, building(.Big), Limits { while_building: "small" }) == [Act.Use(.Small)]
-    let none = Guard { cache: 3264 }
-    assert quiet_seconds(mut none, 0, 4, 900, 5099, building(.Big), Limits { while_building: "small", has_small: false }).is_empty()
-    let never = Guard { cache: 3264 }
-    assert quiet_seconds(mut never, 0, 4, -1000, 5099, building(.Big), Limits { while_building: "never" }).is_empty()
+    let stop = Guard { cache: 2800 }
+    assert quiet_seconds(mut stop, 0, 4, 900, 4635, building(.Big), Limits { while_building: "stop" }) == [Act.Use(.None)]
+    let small = Guard { cache: 2800 }
+    assert quiet_seconds(mut small, 0, 4, 900, 4635, building(.Big), Limits { while_building: "small" }) == [Act.Use(.Small)]
+    let none = Guard { cache: 2800 }
+    assert quiet_seconds(mut none, 0, 4, 900, 4635, building(.Big), Limits { while_building: "small", has_small: false }).is_empty()
+    let never = Guard { cache: 2800 }
+    assert quiet_seconds(mut never, 0, 4, -1000, 4635, building(.Big), Limits { while_building: "never" }).is_empty()
     // The user's words are answered all the same.
     let w = building(.None)
     w.user_waits = true
@@ -81,17 +81,17 @@ test "switched off it undoes what it did" {
     }
     assert acts == [Act.Rest(50), Act.Pause(8), Act.Freeze("a1")] && g.is_paused(8) && g.is_frozen("a1")
     let back = decide(mut g, moment(5000, -900, 2095, 500), w, Limits { on: false }).acts
-    assert back.contains(Act.Resume(8)) && back.contains(Act.Thaw("a1")) && back.contains(Act.Cache(3264)) && back.contains(Act.Rest(0)) && !g.is_paused(8)
+    assert back.contains(Act.Resume(8)) && back.contains(Act.Thaw("a1")) && back.contains(Act.Cache(2800)) && back.contains(Act.Rest(0)) && !g.is_paused(8)
 }
 
 test "a large start waits for room or for the build before it" {
-    let g = Guard { cache: 3264 }
+    let g = Guard { cache: 2800 }
     let l = Limits {}
-    let w = Work { model: .Big, engine: 1, cache: 3264 }
-    let r = moment(0, 900, 5099, 0)
+    let w = Work { model: .Big, engine: 1, cache: 2800 }
+    let r = moment(0, 900, 4635, 0)
     assert g.may_start(r, w, l, 200, 0) == .Ok(true) && g.may_start(r, w, l, 1000, 0) == .Ok(true) && g.may_start(r, w, l, 1500, 0) == .Ok(false)
     w.next_mb = 1500
-    assert decide(mut g, r, w, l).acts == [Act.Cache(2464)]
+    assert decide(mut g, r, w, l).acts == [Act.Cache(1888)]
     // The cache is small and nothing else is built: it can't get better.
     assert g.may_start(r, Work { model: .Big, cache: 260 }, l, 9000, 0) == .Ok(true)
     let b = building(.Big)
@@ -106,13 +106,13 @@ test "a large start waits for room or for the build before it" {
 test "what a command is and needs" {
     for c in ["npm run dev", "npx vite", "python3 -m http.server 8000", "next dev --port 3000", "tsc --watch"] { assert kind_of(c) == .Server }
     for c in ["npm run build", "cd app && npx vite build", "cargo build --release", "npm install", "npx tsc --noEmit", "npm test"] { assert kind_of(c) == .Build }
-    for c in ["ls -la", "cat latest.txt", "git status"] { assert kind_of(c) == .Other }
+    for c in ["test -f a.done", "ls -la", "cat latest.txt", "git status"] { assert kind_of(c) == .Other }
     assert usual_peak("cargo build", 4) == 3000 && usual_peak("npm run build", 4) == 1000 && usual_peak("ls", 4) == 0
     assert command_key("cargo build -j4 --release") == command_key("cargo  build -j2 --release") && command_key("A=1 npm run build") == "npm run build"
     let g = Guard {}
     let l = Limits {}
     // 700 MB of room and a full cache that can give 4,500 more: four jobs, not more.
-    assert g.jobs(moment(0, 700, 5099, 0), Work { model: .Big, cache: 3264 }, l) == 4 && g.jobs(moment(0, 1600, 2095, 0), Work { model: .Big, cache: 260 }, l) == 2 && g.jobs(moment(0, -500, 2095, 0), Work { model: .Big, cache: 260 }, l) == 1
+    assert g.jobs(moment(0, 700, 4635, 0), Work { model: .Big, cache: 2800 }, l) == 4 && g.jobs(moment(0, 1600, 2095, 0), Work { model: .Big, cache: 260 }, l) == 2 && g.jobs(moment(0, -500, 2095, 0), Work { model: .Big, cache: 260 }, l) == 1
 }
 
 test "peaks are kept for each folder" {
@@ -126,7 +126,10 @@ test "peaks are kept for each folder" {
         p.note(dir, "/a", "ls", 3)
         p.note(dir, "/a", "npm run build", 1000)
         let q = load_peaks(dir)
-        assert q.of("/a", "npm run build", 4) == 1750 && q.of("/b", "npm run build", 4) == 1000 && q.all.len() == 1
+        // The largest of the last three counts.
+        assert q.of("/a", "npm run build", 4) == 2000 && q.of("/b", "npm run build", 4) == 1000 && q.all.len() == 1
+        for mb in [900u64, 800, 700] { q.note(dir, "/a", "npm run build", mb) }
+        assert load_peaks(dir).of("/a", "npm run build", 4) == 900
         for i in 0..400 { q.note(dir, "/$i", "make", 500) }
         assert load_peaks(dir).all.len() == 300 && load_peaks(dir).of("/399", "make", 1) == 500
     }

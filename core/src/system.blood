@@ -118,10 +118,14 @@ pub struct Readings {
     /// How much more programs can take until macOS warns, and until it begins to swap. Below 0 it is beyond that already.
     pub room_mb: i64 = 0
     pub until_swap_mb: i64 = 0
+    /// What one MB less of the model's memory adds to that room.
+    pub gain: f64 = 1.315
     pub compressed_mb: u64 = 0
     pub swap_mb: u64 = 0
     /// What is being taken out of the compressor again, in MB a second.
     pub unpacking: u64 = 0
+    /// What comes back from the swap, in MB a second.
+    pub swapping_in: u64 = 0
     /// What is being written to the swap, in MB a second, and all of it since the first look.
     pub swapping: u64 = 0
     pub swapped_out_mb: u64 = 0
@@ -144,26 +148,36 @@ pub struct Pages {
     pub active: u64 = 0
     pub inactive: u64 = 0
     pub purgeable: u64 = 0
-    /// Copies of files.
+    /// Copies of files, and memory of programs that isn't compressed.
     pub external: u64 = 0
-    /// What the compressor takes, and what is in it.
+    pub internal: u64 = 0
+    /// What the compressor takes, and what is in it and in the swap files.
     pub compressor: u64 = 0
     pub packed: u64 = 0
+    /// What the swap files hold.
+    pub swapped: u64 = 0
 }
 
-/// Files and free pages that macOS keeps, whatever happens. An assumption of docs/LOAD.md, to be checked on the Mac.
-const KEPT_MB: u64 = 460
+/// How much is left until macOS warns, until it swaps, and what one MB less of the model's memory adds to the first.
+@derive(Copy)
+pub struct Room { pub warns: i64, pub swaps: i64, pub gain: f64 }
 
-/// How much programs can still take until macOS warns, and until it swaps. docs/LOAD.md, "The reading that counts": the
-/// kernel compares the compressor with all memory that isn't wired, and warns at 50 %, swaps at 60 % and is critical at 65.7 %
-/// (xnu, doc/vm/memorystatus_notify.md). What is compressed shrinks to a third or two thirds, usually to half.
-pub fn Pages.room(p: Pages) -> (i64, i64) {
+/// docs/LOAD.md, "The reading that counts". The kernel compares the compressor with all memory that isn't wired: it warns at 50 %,
+/// swaps at 60 % and is critical at 65.7 % (xnu, doc/vm/memorystatus_notify.md). Of what isn't compressed it keeps 10/27 for files
+/// (vm_pageout.c), so at the first two points 31.5 and 25.2 % of the whole are left for programs. The ratio is what the
+/// compressor and the swap files hold for each MB of their size.
+pub fn Pages.room(p: Pages) -> Room {
     let unwired = (p.free + p.active + p.inactive + p.compressor).to_f64()
-    let spare = (p.free + p.purgeable + p.external).saturating_sub(KEPT_MB).to_f64()
-    let ratio = if p.compressor < 64 { 2.0 } else { std.num.clamp(p.packed.to_f64() / p.compressor.to_f64(), 1.5, 3.0) }
-    let warns = spare + (ratio - 1.0) * (0.5 * unwired - p.compressor.to_f64())
-    (warns.to_i64(), (warns + (ratio - 1.0) * 0.1 * unwired).to_i64())
+    let used = p.internal.saturating_sub(p.purgeable).to_f64()
+    let packed = p.compressor.to_f64()
+    let ratio = if p.compressor < 100 { 2.0 } else { std.num.clamp(p.packed.to_f64() / (p.compressor + p.swapped).to_f64(), 1.5, 3.0) }
+    let warns = 0.315 * unwired - 60.0 - used + ratio * (0.5 * unwired - packed)
+    let swaps = 0.252 * unwired - 60.0 - used + ratio * (0.6 * unwired - packed)
+    Room { warns: warns.to_i64(), swaps: swaps.to_i64(), gain: 0.315 + 0.5 * ratio }
 }
+
+/// Files and free pages that count as used in `available_mb`, which is only shown.
+const KEPT_MB: u64 = 460
 
 /// What has to be remembered between two readings.
 pub struct Sensor {
@@ -177,6 +191,7 @@ pub struct Sensor {
     busy: u64 = 0
     all: u64 = 0
     swapouts: u64 = 0
+    swapins: u64 = 0
     unpacked: u64 = 0
     first_swapouts: Option<u64> = .None
     at: u64 = 0
@@ -300,24 +315,31 @@ priv fn Sensor.read_mac(mut s: Sensor, mut r: Readings) needs { World } {
     r.total_mb = mac_number(c"hw.memsize") / 1_048_576
     r.cores = std.num.max(1, mac_number(c"hw.ncpu"))
     r.pressure = match mac_number(c"kern.memorystatus_vm_pressure_level") { 4 => .Critical, 2 => .Warning, _ => .Normal }
-    let vm: [u8; 160] = [0; 160]
-    let count: u32 = 40
-    if Kernel.host_stats(s.host, 4, mut vm, mut count) == 0 {
-        // free (with what was read ahead) + purgeable + what is only a copy of a file
-        let p = Pages { free: pages_mb(vm, 0, s.page), active: pages_mb(vm, 4, s.page), inactive: pages_mb(vm, 8, s.page), purgeable: pages_mb(vm, 88, s.page), external: pages_mb(vm, 136, s.page), compressor: pages_mb(vm, 128, s.page), packed: std.bytes.load_u64_le(vm, 144) * s.page / 1_048_576 }
-        r.available_mb = (p.free + p.purgeable + p.external).saturating_sub(KEPT_MB)
-        r.compressed_mb = p.compressor
-        let (warns, swaps) = p.room()
-        r.room_mb = warns
-        r.until_swap_mb = swaps
-        let unpacked = std.bytes.load_u64_le(vm, 96) * s.page / 1_048_576
-        if s.at != 0 && r.at > s.at { r.unpacking = unpacked.saturating_sub(s.unpacked) * 1000 / (r.at - s.at) }
-        s.unpacked = unpacked
-        s.swap_out(std.bytes.load_u64_le(vm, 120) * s.page / 1_048_576, mut r)
-    }
     let swap: [u8; 32] = [0; 32]
     let size: u64 = 32
     if Kernel.sysctl(c"vm.swapusage", mut swap, mut size, .None, 0) == 0 { r.swap_mb = std.bytes.load_u64_le(swap, 16) / 1_048_576 }
+    let vm: [u8; 160] = [0; 160]
+    let count: u32 = 40
+    if Kernel.host_stats(s.host, 4, mut vm, mut count) == 0 {
+        let p = Pages {
+            free: pages_mb(vm, 0, s.page), active: pages_mb(vm, 4, s.page), inactive: pages_mb(vm, 8, s.page), purgeable: pages_mb(vm, 88, s.page), external: pages_mb(vm, 136, s.page),
+            internal: pages_mb(vm, 140, s.page), compressor: pages_mb(vm, 128, s.page), packed: std.bytes.load_u64_le(vm, 144) * s.page / 1_048_576, swapped: r.swap_mb,
+        }
+        r.available_mb = (p.free + p.purgeable + p.external).saturating_sub(KEPT_MB)
+        r.compressed_mb = p.compressor
+        let room = p.room()
+        r.room_mb = room.warns
+        r.until_swap_mb = room.swaps
+        r.gain = room.gain
+        let (unpacked, back) = (std.bytes.load_u64_le(vm, 96) * s.page / 1_048_576, std.bytes.load_u64_le(vm, 112) * s.page / 1_048_576)
+        if s.at != 0 && r.at > s.at {
+            r.unpacking = unpacked.saturating_sub(s.unpacked) * 1000 / (r.at - s.at)
+            r.swapping_in = back.saturating_sub(s.swapins) * 1000 / (r.at - s.at)
+        }
+        s.unpacked = unpacked
+        s.swapins = back
+        s.swap_out(std.bytes.load_u64_le(vm, 120) * s.page / 1_048_576, mut r)
+    }
     let load: [u8; 16] = [0; 16]
     let four: u32 = 4
     if Kernel.host_stats(s.host, 3, mut load, mut four) == 0 {
@@ -346,6 +368,7 @@ priv fn Sensor.read_linux(mut s: Sensor, mut r: Readings) needs { World } {
     // Linux doesn't compress on its own, so its room is what is available.
     r.room_mb = r.available_mb.to_i64() - KEPT_MB.to_i64()
     r.until_swap_mb = r.room_mb
+    r.gain = 1.0
     s.swap_out(line_number(read_or_empty("/proc/vmstat"), "pswpout ") / 256, mut r)
     r.swap_mb = line_number(m, "SwapTotal:").saturating_sub(line_number(m, "SwapFree:")) / 1024
     let stat = read_or_empty("/proc/stat")

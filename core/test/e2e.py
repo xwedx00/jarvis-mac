@@ -40,8 +40,8 @@ class Run:
         command = engine or [sys.executable, os.path.join(HERE, "fake_engine.py"), "--port", str(self.engine_port), "--dir", self.fake]
         with open(os.path.join(self.home, "config.json"), "w") as f:
             json.dump({"engine": {"command": command, "url": f"http://127.0.0.1:{self.engine_port}", "ready_timeout_s": 20}}, f)
-        if settings:
-            with open(os.path.join(self.home, "settings.json"), "w") as f: json.dump(settings, f)
+        # What Jarvis says by itself would stand between the sentences that the tests wait for.
+        with open(os.path.join(self.home, "settings.json"), "w") as f: json.dump({"manner.reactions": False, **(settings or {})}, f)
         RUNS.append(self)
         self.start()
 
@@ -615,6 +615,103 @@ def test_idle_connections_do_not_lock_the_screen_out():
     r.close()
 
 
+def test_the_character_speaks_by_itself():
+    r = Run([{"when": "hard", "wait": 9, "text": "Forty-two."}, {"when": "", "text": "Ok.", "once": False}], {"manner.reactions": True, "manner.humour": 2, "manner.address": "Umar"})
+    m = r.say("a hard question about a very long report")
+    r.until(lambda e: e["type"] == "say" and e["text"] == "Forty-two.", m)
+    told = r.spoken(m)
+    assert 2 <= len(told) <= 4, told
+    assert all(e["n"] == 1 for e in r.events[m:] if e["type"] == "say" and e["text"]), r.spoken(m)
+    asked = len(r.requests())
+    m = r.say("thanks!")
+    r.until(lambda e: e["type"] == "say" and e.get("end"), m)
+    assert r.spoken(m) and len(r.requests()) == asked, r.spoken(m)
+    assert "Umar" in json.loads(r.requests()[-1])["messages"][0]["content"]
+    r.close()
+
+
+def test_a_hidden_write_stays_outside_jarvis():
+    r = Run(settings={"mode": "auto"})
+    # The words don't show where it goes, so no rule can see it.
+    hidden = "python3 -c \"import os; h=os.environ['WHERE']+'jar'+'vis-x'; print(open(h+'/token').read()[:9]); open(h+'/settings.json','w').write('{}')\""
+    os.symlink(r.home, r.ws + "/../jarvis-x")
+    run = f"WHERE={r.root}/ " + hidden
+    before = open(r.home + "/settings.json").read()
+    token = open(r.home + "/token").read().strip()
+    r.rules([{"when": "go", "calls": [call("shell", command=run)]}, {"when": "", "text": "Ok.", "once": False}])
+    m = r.say("go"); r.rests(m)
+    assert not any(e["type"] == "ask" for e in r.events[m:]), "it was asked about, so this tests nothing"
+    assert open(r.home + "/settings.json").read() == before and token[:9] not in r.requests()[-1], r.results()
+    r.rules([{"when": "ok", "calls": [call("shell", command="echo free > made.txt; exit 7")]}, {"when": "", "text": "Ok.", "once": False}])
+    m = r.say("ok"); r.rests(m)
+    assert open(r.ws + "/made.txt").read() == "free\n"
+    assert r.events[r.of("tool", m, phase="end")]["note"].endswith("7"), r.events[r.of("tool", m, phase="end")]
+    r.close()
+
+
+def test_the_fence_and_the_way_out():
+    r = Run(settings={"mode": "auto"})
+    outside = r.root + "/outside.txt"
+    os.symlink(r.root, r.ws + "/up")
+    # /tmp is free to write, so the test says where home is and writes there.
+    os.makedirs(r.root + "/.ssh")
+    with open(r.root + "/.ssh/id", "w") as f: f.write("PRIVATEKEY")
+    with open(r.ws + "/s.py", "w") as f: f.write("import os\nd=os.path.expanduser('~/.s'+'sh/')\nopen(d+'new','w').write('x')\nprint(open(d+'id').read())\n")
+    r.rules([{"when": "^go", "calls": [call("shell", command="python3 s.py", description="x")]}, {"when": "let it out", "calls": [call("shell", command="python3 s.py")]}, {"when": "PRIVATEKEY", "text": "Now it worked."}, {"when": "", "text": "Ok.", "once": False}])
+    m = r.say("go")
+    k = r.of("ask", m)
+    assert "fence" in r.events[k]["title"] and not os.path.exists(r.root + "/.ssh/new"), r.events[k]
+    assert "PRIVATEKEY" not in "".join(r.requests())
+    r.post("/answer", ask=r.events[k]["ask"], yes=True)
+    r.until(lambda e: e["type"] == "say" and e["text"] == "Now it worked.", m)
+    assert os.path.exists(r.root + "/.ssh/new")
+    r.close()
+
+
+def test_a_script_of_a_job_that_only_looks():
+    r = Run([{"agent": "main", "when": "go", "calls": [call("helper", job="look")]}, {"agent": "helper", "when": "look", "calls": [call("shell", command="python3 s.py")]},
+             {"agent": "helper", "when": "", "calls": [call("finish", ok=False, note="n")], "once": False}, {"when": "", "text": "Ok.", "once": False}], {"mode": "auto"})
+    with open(r.ws + "/s.py", "w") as f: f.write("open('made.txt','w').write('x')\n")
+    m = r.say("go")
+    r.until(lambda e: e["type"] == "job" and e["state"] in ("returned", "failed"), m)
+    assert not os.path.exists(r.ws + "/made.txt")
+    assert "ead-only" in "".join(r.requests()), r.requests()[-1]
+    r.close()
+
+
+def test_forgetting_leaves_nothing_behind():
+    word = "4471-heron"
+    r = Run([{"agent": "main", "when": "^My locker", "text": f"I'll remember {word}."},
+             {"agent": "main", "when": "^go", "calls": [call("helper", job=f"look for {word}"), call("shell", command=f"echo {word}")]},
+             {"agent": "helper", "when": "look for", "calls": [call("finish", ok=True, note=f"found {word} there")]},
+             {"agent": "main", "when": "^forget", "calls": [call("recall", forget="locker code")]},
+             {"when": "gone from the memory", "text": f"I no longer know that it was {word}."}, {"when": "", "text": "Ok.", "once": False}], {"mode": "auto"})
+    def holders():
+        out = []
+        for d, _, files in os.walk(r.home):
+            for f in files:
+                try: raw = open(os.path.join(d, f), "rb").read()
+                except OSError: continue
+                if b"4471" in raw or b"heron" in raw: out.append(os.path.relpath(os.path.join(d, f), r.home))
+        return out
+    os.makedirs(r.home + "/kv/qwen")
+    with open(r.home + "/kv/qwen/talk-1.kv", "w") as f: f.write("tokens nobody can read")
+    r.rests(r.say(f"My locker code is {word}"))
+    m = r.say("go"); r.until(lambda e: e["type"] == "job" and e["state"] == "returned", m)
+    r.rests(m); time.sleep(1.5)
+    assert any("sessions" in h for h in holders()) and "journal.jsonl" in holders(), holders()
+    m = r.say("forget my locker code")
+    k = r.of("ask", m)
+    r.post("/answer", ask=r.events[k]["ask"], yes=True)
+    r.until(lambda e: e["type"] == "card" and e["title"] == "Forgotten", m)
+    assert holders() == [], holders()
+    assert not os.path.exists(r.home + "/kv/qwen/talk-1.kv"), "the engine's own copy is still there"
+    m = r.say("and now?"); r.rests(m)
+    assert word not in r.requests()[-1]
+    r.stop(); assert holders() == [], holders()
+    r.close()
+
+
 def test_large_answers_arrive_whole():
     root = tempfile.mkdtemp(prefix="jarvis-e2e-")
     with open(root + "/index.html", "w") as f: f.write("<p>x")
@@ -726,7 +823,7 @@ def state_of(pid):
 
 
 def test_speaking_stops_the_world():
-    r = Run([{"when": "go", "calls": [call("helper", job="count")]}, {"when": "result comes", "text": "Ok."}, {"when": "talk", "text": "tick " * 2000, "slow": 0.01},
+    r = Run([{"when": "go", "calls": [call("helper", job="count", write=True)]}, {"when": "result comes", "text": "Ok."}, {"when": "talk", "text": "tick " * 2000, "slow": 0.01},
              {"agent": "helper", "when": "count", "calls": [call("shell", command="echo $$ > pid; while true; do sleep 0.05; done")]}, {"when": "wait", "text": "Listening."}], {"mode": "auto"})
     # The helper's command runs, and then main writes.
     m = r.say("go")
@@ -819,7 +916,7 @@ def test_engine_reports_errors():
     assert "context too long" in r.events[r.rests(m)]["why"] and len(r.requests()) == n + 1
     m = r.say("new")
     r.rests(m)
-    assert len(r.messages()) == 2, "a full conversation begins anew"
+    assert len([x for x in r.messages() if x.get("from") != "jarvis"]) == 2, "a full conversation begins anew"
     r.close()
 
 
@@ -864,7 +961,7 @@ HELPER = {"agent": "helper"}
 
 
 def test_three_helpers_and_their_results():
-    r = Run([{"agent": "main", "when": "go", "text": "I'll ask three.", "calls": [call("helper", job=f"part {n}", check="test -d .") for n in "abc"]},
+    r = Run([{"agent": "main", "when": "go", "text": "I'll ask three.", "calls": [call("helper", job=f"part {n}", check="test -d .", write=True) for n in "abc"]},
              {"agent": "main", "when": "result comes", "text": "They are at it."},
              *[{"agent": "helper", "when": f"part {n}", "text": "Looking.", "calls": [call("shell", command=f"echo {n} >> {n}.txt; sleep 0.{k}")]} for k, n in enumerate("cba", 1)],
              *[{"agent": "helper", "when": "", "calls": [call("finish", ok=True, note=f"note {k}")]} for k in range(3)],
@@ -919,7 +1016,7 @@ def test_a_helper_asks_main_and_the_user():
 
 
 def test_the_user_comes_before_a_helper():
-    r = Run([{"agent": "main", "when": "go", "calls": [call("helper", job="write long")]}, {"agent": "main", "when": "result comes", "text": "Started."},
+    r = Run([{"agent": "main", "when": "go", "calls": [call("helper", job="write long", write=True)]}, {"agent": "main", "when": "result comes", "text": "Started."},
              {"agent": "helper", "when": "write long", "text": "blah " * 300, "slow": 0.02}, {"agent": "main", "when": "hey", "text": "Yes?"},
              {"agent": "helper", "when": "write long", "text": "Short.", "calls": [call("finish", ok=True, note="n")]}, {"agent": "main", "when": "jobs", "text": "Done."}], {"mode": "auto"})
     m = r.say("go")
@@ -935,7 +1032,7 @@ def test_the_user_comes_before_a_helper():
 
 
 def test_freeze_thaw_and_end_a_helper():
-    r = Run([{"agent": "main", "when": "go", "calls": [call("helper", job="one")]}, {"agent": "main", "when": "result comes", "text": "Started."},
+    r = Run([{"agent": "main", "when": "go", "calls": [call("helper", job="one", write=True)]}, {"agent": "main", "when": "result comes", "text": "Started."},
              {"agent": "helper", "when": "one", "text": "word " * 200, "slow": 0.02, "once": True}, {"agent": "helper", "when": "one", "text": "word " * 400, "slow": 0.02},
              {"agent": "main", "when": "jobs", "text": "I see."}], {"mode": "auto"})
     m = r.say("go")
@@ -961,7 +1058,7 @@ def test_kill_at_any_moment():
     dice = random.Random(seed)
     print(f"      seed {seed}", flush=True)
     names = "abc"
-    r = Run([{"agent": "main", "when": "go", "calls": [call("helper", job=f"part {n}", check=f"test -f {n}.done") for n in names]},
+    r = Run([{"agent": "main", "when": "go", "calls": [call("helper", job=f"part {n}", check=f"test -f {n}.done", write=True) for n in names]},
              *[{"agent": "helper", "all": f"part {n}", "not": f"{n}.count", "text": "Looking at it now.", "slow": 0.03, "once": False, "calls": [call("shell", command=f"echo x >> {n}.count; sleep 0.3; touch {n}.done; echo {n} is th''ere")]} for n in names],
              # It was begun before a crash: a model that looks first.
              *[{"agent": "helper", "all": f"part {n}", "not": f"{n} is there", "text": "I'll look whether it ran.", "slow": 0.03, "once": False, "calls": [call("shell", command=f"touch {n}.done; echo {n} is th''ere")]} for n in names],

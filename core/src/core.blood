@@ -56,6 +56,17 @@ pub struct Core {
     pub mac_news: str = ""
     pub next_look: u64 = 0
     pub base_text: str = ""
+    pub manner: Character
+    pub next_word: u64 = 0
+    /// The fence around commands (fence.blood); questions about commands with their text; and commands with a yes, by session.
+    pub fence: PluginFence = .None
+    pub approving: Vec<(str, str)> = []
+    pub approved: Vec<(str, str)> = []
+    /// Texts that have to vanish from everything that is stored, and how far that is (forget.blood).
+    pub gone: Vec<str> = []
+    pub wipe_kv: bool = false
+    pub wipe_tries: u64 = 0
+    pub next_wipe: u64 = 0
     /// Only for tests: how long a model may say nothing. 0 is the usual.
     pub patience_ms: u64 = 0
     /// The model that answered last, and whether the guard has put the model to sleep.

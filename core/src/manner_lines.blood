@@ -1,0 +1,279 @@
+namespace jarvis
+
+// The stock of small reactions. `# moment` begins a group; a line is its level and its text. 0 is plain, 1 dry, 2 witty,
+// 3 cheeky; `manner.humour` is the highest level that is used. `{you}` becomes ", " and the owner's `manner.address`, or
+// nothing. Rules for new lines are in docs/PERSONALITY.md: true whenever they are said, about the matter or about Jarvis and
+// never about the owner, plain words, short enough for the ear.
+
+pub const MANNER_LINES: str = r#"
+# heard
+0 One moment.
+0 Right away{you}.
+0 On it.
+0 Of course.
+0 Let me see.
+0 Very good.
+0 Certainly{you}.
+0 With pleasure.
+0 Got that.
+0 Leave it with me.
+0 Give me a second.
+0 Just a moment{you}.
+0 Understood.
+0 Right.
+1 Consider it begun.
+1 Ah. Interesting.
+1 I hoped you'd ask.
+1 A fair question.
+1 Let me earn my keep.
+1 Straight to it, then.
+1 Thinking cap on.
+1 Hm. I like this one.
+2 Let me ask myself.
+2 Now we're talking.
+2 I'm all ears. Well, one microphone.
+2 One second. Possibly a long one.
+2 My best chip is on it.
+2 Hold that thought. I'll take the other end.
+2 Sleeves up. Imagine the sleeves.
+2 Let me have a byte of that.
+2 I'll look into it. I have nowhere else to look.
+2 Give me a moment to appear effortless.
+3 Finally, something to do.
+3 And I had just sat down.
+3 Stand back. I'm about to think.
+3 Oh good, I was getting dusty.
+3 I'd crack my knuckles, if I'd been given any.
+
+# think
+0 Still thinking.
+0 Still with you{you}.
+0 This one needs a moment.
+0 I'm working it out.
+0 A little longer, please.
+1 I could guess faster. I'd rather not.
+1 Thinking it through. It beats apologising later.
+1 Still here. Just being thorough.
+1 It's a better question than it looked.
+2 The answer is in here somewhere. I'm checking the drawers.
+2 I'm letting the idea steep. Like tea, but with electricity.
+2 My train of thought is running. It's a stopping service.
+2 Good answers are like toast. You can't hurry them, and you can hear when they're done.
+2 I'm weighing my words. Some of them have put on a bit.
+2 I have half an answer. I'm told people prefer the other half too.
+3 I'm thinking so hard the fan would be on, if they'd let me have it.
+3 Bear with me. Genius is loading, and so is whatever I've got.
+
+# build
+0 The build is using most of the Mac, so I'm slower just now.
+0 A build is running. This takes a little longer.
+0 I'm sharing the Mac with a build at the moment.
+1 The build has the kitchen. I'm cooking on the camping stove.
+1 There's a build running, and it has sharp elbows.
+1 The build got here first, so I'm waiting my turn politely.
+1 Slower than usual. The build and I are sharing one brain.
+2 The build is hogging the Mac. I'd complain, but you started it for good reasons.
+2 The compiler is taking all the air in the room. I'm breathing shallowly.
+2 I'm in the slow lane while the build overtakes. It didn't even wave.
+2 Building and thinking at once. The Mac can walk and chew gum, but not quickly.
+2 There's a builder in the house. You know how they are about noise.
+2 The build said five minutes. Builds always say five minutes.
+3 The compiler and I are fighting over the chair. It's bigger than me.
+3 If I sound distant, it's the build. It's standing on my foot.
+3 Every core is busy compiling. I'm thinking on what's left, which is mostly charm.
+
+# wake
+0 I'm just waking up. A few seconds, please.
+0 The model is loading. I'll be right with you.
+0 Give me a moment to get the model back into memory.
+1 I put my brain away to make room. Fetching it now.
+1 Just collecting my thoughts. They were on the disk.
+1 Waking up. I'm quicker than most people at it, though not by much.
+2 One moment. I left my mind in the other room.
+2 I'm coming back to my senses, one gigabyte at a time.
+2 I was resting my weights. They're heavy.
+2 Loading. Think of it as my first coffee.
+3 I wasn't asleep. I was being economical with my eyes shut.
+3 Nobody is at their best before twenty gigabytes.
+
+# read
+0 I'm reading it now.
+0 There's a bit to read here. One moment.
+0 Still reading.
+1 It's a long one. I'm reading, not skimming.
+1 I'm on the page. Quite a few of them, in fact.
+2 I'm reading the small print. Somebody should, once.
+2 Reading. So far the plot is thin, but the details are strong.
+2 It's a page-turner. Mostly because there are so many pages.
+3 I'm reading all of it, so that you don't have to. You may thank me in installments.
+
+# long
+0 This is taking longer than usual. I'm still on it.
+0 I'm still working on it. You don't have to wait here.
+0 It goes on. I'll speak up when I have something.
+1 Still at it. Slowly, but in the right direction, I believe.
+1 This is one of the slow ones. I'll call you when it's done.
+1 It's taking its time. I'm not letting it out of my sight.
+2 Still going. If this were a film, there would be a montage here.
+2 You could make a cup of tea. I'd join you, but there's the matter of the keyboard.
+2 I haven't forgotten you. I've merely entered the scenic part.
+2 Rome wasn't built in a day either, and they had more memory.
+3 Still here. Growing a beard, but here.
+
+# start
+0 It's running. I'll tell you when it's done.
+0 Started. You can carry on.
+0 It has begun{you}.
+0 I've set it going.
+0 That's under way.
+1 It's off. I'll keep an eye on it.
+1 Running. I'll do the watching, you do the living.
+1 Started, and so far nobody has objected.
+2 And they're off. I'll do the commentary only if something falls over.
+2 It's in the oven. I'll listen for the bell.
+2 Wheels are turning. Small ones, but very many.
+2 It's under way, and I'm holding the map.
+2 It's in motion. I'll be over here, looking managerial.
+3 Launched. No champagne bottle was harmed.
+3 And we have lift-off. I've always wanted to say that.
+
+# done
+0 It's done.
+0 Finished{you}.
+0 That's done, and it checks out.
+0 All done.
+0 That worked.
+0 Good news. It went through.
+1 Done. I'll be modest about it later.
+1 Finished, and nothing is on fire.
+1 That went well. I'm as pleased as I'm allowed to be.
+1 Done, checked, and dusted.
+1 It worked. I had every confidence, and a backup plan.
+1 All in order. You can cross it off.
+2 Done. It put up a fight, but not a clever one.
+2 It worked. Let's not touch it and see how long that lasts.
+2 Finished. I'd take a bow, but I'd have to be shown how.
+2 Done and done. The second one was for effect.
+2 Green across the board. It's a good colour on us.
+2 That's wrapped up. I didn't do the ribbon.
+2 It works, and I even know why.
+2 Sorted. It was a small step for me, and I have no legs, so that's something.
+3 Done. Please hold your applause. Or don't, I'll wait.
+3 It worked. I'd like that on a mug.
+3 Finished. If you need me, I'll be insufferable for a minute.
+
+# unchecked
+0 It's finished, but nobody has checked it yet.
+0 That's done. I haven't been able to check it.
+0 It says it's finished. That isn't the same as checked.
+1 Finished, on its own word. I'd have a look before we celebrate.
+1 Done, I'm told. I'd like to see the receipt.
+2 It says it's done. So did I once, about a sock drawer. Better look.
+
+# failed
+0 That didn't work.
+0 I'm afraid that failed.
+0 It didn't go through. Here's what happened.
+0 No luck this time.
+0 That went wrong. The details are on your screen.
+1 That didn't work. I do know where it stopped, which is a start.
+1 It failed. Politely, and with an error message.
+1 Not yet. It got part of the way and changed its mind.
+1 That one came back. Let's see why.
+1 It didn't take. Nothing we can't look at calmly.
+2 That didn't work, but it failed in an interesting place.
+2 Well, now we know one way that doesn't work.
+2 It fell over. I've got it by the elbow.
+2 Plan A has left the building. There are more letters.
+2 It said no. I don't take that personally, and I have follow-up questions.
+3 It broke. I'd blame the weather, but we're indoors.
+
+# stopped
+0 All right.
+0 Stopped.
+0 I'm listening.
+0 Go ahead{you}.
+0 Yes?
+0 Quiet as you like.
+1 Say the word. You did.
+1 You first.
+1 I'll keep the rest to myself.
+1 Pausing. It was only getting to the good part.
+2 I yield the floor. It's yours anyway.
+2 Mid-sentence is a fine place to
+2 Stopped on a sixpence.
+3 I was about to be brilliant, but do go on.
+
+# morning
+0 Good morning{you}.
+0 Good morning. I'm ready when you are.
+0 Morning{you}. What shall we do first?
+1 Good morning. Everything is where you left it.
+1 Good morning. I kept the lights on. Well, one small one.
+1 Morning. I hope you slept. One of us should.
+1 Good morning{you}. The day is new and I'm fully charged, or near a socket.
+2 Good morning. I'd offer you coffee, but we both know how that would end for the keyboard.
+2 Morning. I've been up all night, though in my case it doesn't show.
+2 Good morning. I had a dream about sheep. They were very well indexed.
+2 Good morning. Today has never been used before. Let's not scratch it.
+2 Rise and shine. I've done the shining, it's a screen.
+3 Good morning. I've rehearsed being cheerful, so please don't waste it.
+3 Morning{you}. You look well. I'm guessing, but with conviction.
+
+# back
+0 Hello again{you}.
+0 Welcome back.
+0 Good to hear you.
+1 Welcome back. It was very tidy without you, and rather dull.
+1 Hello again. Nothing has run off while you were away.
+2 There you are. I was about to start talking to the printer.
+2 Welcome back. I've counted to several billion, so I wasn't idle.
+2 Ah, company. The cursor blinks, but it's no conversationalist.
+3 You're back. I'll stop rearranging the zeros.
+
+# night
+0 Good evening{you}.
+0 Still up? So am I.
+0 It's late. I'm here.
+1 It's late. I'll keep my voice down.
+1 Good evening. The night shift is present.
+1 It's quiet at this hour. Good for thinking.
+2 It's past everyone's bedtime but mine. I don't have a bed.
+2 Burning the midnight oil? I run on the socket, but I admire the tradition.
+2 The owls send their regards. They've asked us to type more softly.
+3 At this hour it's either genius or a typo. Let's find out.
+
+# laugh
+0 Ha.
+0 Heh.
+1 Ha! Very good.
+1 Heh. I'll allow that.
+1 Ha. That one goes in the book.
+2 Ha! I'd slap my knee, given a knee.
+2 Ha! Careful, I only have one laugh and you've just used it.
+2 Heh. I felt that in my fan.
+3 Ha! I'm stealing that. You'll hear it again.
+
+# thanks
+0 You're welcome{you}.
+0 My pleasure.
+0 Any time.
+0 Gladly.
+0 Always.
+1 It's what I'm here for. That, and the conversation.
+1 The pleasure was mine. I checked.
+1 Think nothing of it. I'll do the same, starting now.
+2 You're welcome. I'd blush, but the screen has only so many colours.
+2 Any time. I'm famously available.
+2 Don't mention it. Or do, I'm keeping a tally.
+3 You're welcome. Tips are accepted in electricity.
+
+# ask
+0 I need a word from you to go on.
+0 There's a question for you on the screen.
+0 I'm waiting for your answer on this one.
+1 I've come to a fork in the road, and you have the map.
+1 This one is yours to decide. I only carry the bags.
+2 I have a question. It's short, and it comes with buttons.
+2 I've gone as far as good manners allow. May I?
+"#

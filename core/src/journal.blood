@@ -52,11 +52,42 @@ pub struct Journal {
     pub fresh: Vec<str> = []
 }
 
+/// What the notes of a helper may take: in a job, and in a letter to `main`, which reads every byte of it.
+const NOTE_BYTES: u64 = 4000
+const NOTE_IN_LETTER: u64 = 1000
+const EVIDENCE_IN_LETTER: u64 = 800
+const ASK_BYTES: u64 = 2000
+const ASK_IN_LETTER: u64 = 600
+
 const MOST_ASKED: u64 = 10
 const SENT_BACK: u64 = 2
 const KEPT_JOBS: u64 = 40
+/// So many jobs that are over are carried along before the old ones are left out.
+const MOST_OVER: u64 = 200
 
-pub fn Journal.job(j: Journal, id: str) -> Option<Job> { if j.jobs.find_index({ x => x.id == id }) is .Some(i) { .Some(j.jobs[i].clone()) } else { .None } }
+/// Where a job stands. The newest are asked for most.
+priv fn Journal.at(j: Journal, id: str) -> Option<u64> {
+    let i = j.jobs.len()
+    while i > 0 { i -= 1; if j.jobs[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Leaves out old jobs that are over, unless `main` hasn't heard of them yet.
+pub fn Journal.trim(mut j: Journal) {
+    let over = j.jobs.count({ x => x.is_over() })
+    if over <= KEPT_JOBS { return }
+    let skip = over - KEPT_JOBS
+    let waiting = [l.job.clone() for l in j.letters]
+    let kept: Vec<Job> = []
+    let all = std.mem.replace(mut j.jobs, [])
+    for x in move all { if x.is_over() && skip > 0 && !waiting.contains(x.id) { skip -= 1 } else { kept.push(move x) } }
+    j.jobs = kept
+}
+
+/// Whether it holds much that nobody needs any more.
+pub fn Journal.is_long(j: Journal) -> bool { j.jobs.len() > MOST_OVER && j.jobs.count({ x => x.is_over() }) > MOST_OVER }
+
+pub fn Journal.job(j: Journal, id: str) -> Option<Job> { if j.at(id) is .Some(i) { .Some(j.jobs[i].clone()) } else { .None } }
 
 // --- Writing and reading lines ---
 
@@ -92,8 +123,9 @@ pub fn Journal.apply(mut j: Journal, line: str) {
             fresh.ask_options = texts_of(line, "options")
             fresh.finish_key = field_text(line, "finish_key")
         }
-        j.last_job = std.num.max(j.last_job, number_of(if id.is_empty() { "0" } else { id[1..].clone() }))
-        j.jobs.retain { x => x.id != id }
+        let n = number_of(if id.is_empty() { "0" } else { id[1..].clone() })
+        if n <= j.last_job { j.jobs.retain { x => x.id != id } }
+        j.last_job = std.num.max(j.last_job, n)
         j.jobs.push(fresh)
         return
     }
@@ -105,9 +137,15 @@ pub fn Journal.apply(mut j: Journal, line: str) {
     }
     if kind == "given" { let gone = texts_of(line, "letters"); j.letters.retain { x => !gone.contains(x.id) }; return }
     if kind == "numbers" { j.last_job = field_number(line, "last_job"); j.last_letter = field_number(line, "last_letter"); return }
-    let i = j.jobs.find_index({ x => x.id == id }) ?? return
+    let i = j.at(id) ?? return
     match kind {
-        "start" => { j.jobs[i].attempt = field_number(line, "attempt"); j.jobs[i].state = .Running; j.jobs[i].ask_to = "" },
+        "start" => {
+            j.jobs[i].attempt = field_number(line, "attempt")
+            j.jobs[i].state = .Running
+            j.jobs[i].ask_to = ""
+            if field_flag(line, "afresh") ?? false { j.jobs[i].sent_back = 0; j.jobs[i].asked = 0; j.jobs[i].checked = false }
+        },
+        "pass" => { j.jobs[i].ask_to = field_text(line, "to") },
         "ask" => {
             j.jobs[i].state = .Asking
             j.jobs[i].asked += 1
@@ -139,28 +177,42 @@ priv fn state_named(s: str) -> JobState { match s { "queued" => .Queued, "runnin
 
 fn texts_of(line: str, key: str) -> Vec<str> { if (try std.json.Value.parse(field_raw(line, key) ?? "[]")).ok() is .Some(v) { [if v.at_view(i) is .Some(x) { x.as_str() ?? "" } else { "" } for i in 0..v.len()] } else { [] } }
 
-/// Reads a file of lines, and says how many bytes of it are whole.
-pub fn read_journal(text: str) -> (Journal, u64) {
+/// Every line begins like this, and no text inside a line can hold it, because its quotes stand there with a backslash.
+const BEGINNING: str = "{\"seq\":"
+
+/// Reads a file of lines. Says how many bytes of it are lines, because the last one may be torn, and how many lines before that
+/// can't be read. Such a line costs only itself: when the next one stands right behind its first half, that one counts.
+pub fn read_journal(text: str) -> (Journal, u64, u64) {
     let j = Journal {}
-    let at: u64 = 0
+    let (at, bad, lines): (u64, u64, u64) = (0, 0, 0)
     while at < text.len() {
         let end = text.find_from("\n", at) ?? break
         let line: view str = text[at..end]
-        if !is_object(line) { break }
-        j.apply(line)
+        if is_object(line) { j.apply(line) } else if !line.trim().is_empty() {
+            bad += 1
+            let from: u64 = 1
+            while from < line.len() {
+                from = line.find_from(BEGINNING, from) ?? break
+                let rest: view str = line[from..]
+                if is_object(rest) { j.apply(rest); break }
+                from += 1
+            }
+        }
         at = end + 1
+        lines += 1
+        if lines % 256 == 0 && j.is_long() { j.trim() }
     }
-    (j, at)
+    (j, at, bad)
 }
 
 /// The same knowledge in as few lines as possible. Old jobs that are over are left out.
 pub fn Journal.short(j: Journal) -> str {
     let out = Journal {}
     out.put("numbers", "\"last_job\":${j.last_job},\"last_letter\":${j.last_letter}")
-    let open = j.jobs.count({ x => !x.is_over() })
-    let skip = if j.jobs.len() - open > KEPT_JOBS { j.jobs.len() - open - KEPT_JOBS } else { 0 }
+    let skip = j.jobs.count({ x => x.is_over() }).saturating_sub(KEPT_JOBS)
+    let waiting = [l.job.clone() for l in j.letters]
     for x in j.jobs {
-        if x.is_over() && skip > 0 && !j.letters.any({ l => l.job == x.id }) { skip -= 1; continue }
+        if x.is_over() && skip > 0 && !waiting.contains(x.id) { skip -= 1; continue }
         let state = if x.state == .Checking { "checking" } else { x.state.name() }
         out.put("snapshot", "${x.made()},\"state\":\"$state\",\"attempt\":${x.attempt},\"note\":${q(x.note)},\"evidence\":${q(x.evidence)},\"checked\":${x.checked},\"sent_back\":${x.sent_back},\"asked\":${x.asked},\"to\":${q(x.ask_to)},\"ask\":${q(x.ask_text)},\"options\":${q_list(x.ask_options)},\"finish_key\":${q(x.finish_key)}")
     }
@@ -185,7 +237,8 @@ pub fn Job.agent(x: Job) -> str { "a${if x.id.is_empty() { "" } else { x.id[1..]
 
 /// A new job. The same call gets the same one.
 pub fn Journal.add(mut j: Journal, x: Job) -> str {
-    if !x.key.is_empty() && j.jobs.find_index({ y => y.key == x.key }) is .Some(i) { return j.jobs[i].id.clone() }
+    // Another text under the same key is another call: some engines number theirs anew in each reply.
+    if !x.key.is_empty() && j.jobs.find_index({ y => y.key == x.key && y.text == x.text }) is .Some(i) { return j.jobs[i].id.clone() }
     let id = "j${j.last_job + 1}"
     let made = Job { id: id.clone(), ..x.clone() }
     j.put("job", made.made())
@@ -210,17 +263,17 @@ pub fn Journal.writer_in(j: Journal, folder: str) -> Option<str> {
     .None
 }
 
-/// Starts a job, or starts it again, and gives the number of the attempt.
-pub fn Journal.start(mut j: Journal, id: str) -> u64 {
-    let i = j.jobs.find_index({ x => x.id == id }) ?? return 0
+/// Starts a job, or starts it again, and gives the number of the attempt. `afresh` says that it has all its tries again.
+pub fn Journal.start(mut j: Journal, id: str, afresh: bool = false) -> u64 {
+    let i = j.at(id) ?? return 0
     let n = j.jobs[i].attempt + 1
-    j.put("start", "\"job\":${q(id)},\"attempt\":$n")
+    j.put("start", "\"job\":${q(id)},\"attempt\":$n${if afresh { ",\"afresh\":true" } else { "" }}")
     n
 }
 
 /// Whether an attempt is the one that counts.
 priv fn Journal.current(j: Journal, id: str, attempt: u64) -> Result<u64, str> {
-    let .Some(i) = j.jobs.find_index({ x => x.id == id }) else { return .Err("There is no job $id.") }
+    let .Some(i) = j.at(id) else { return .Err("There is no job $id.") }
     if j.jobs[i].attempt != attempt { return .Err("Refused: this is attempt $attempt of $id, and attempt ${j.jobs[i].attempt} has taken over.") }
     .Ok(i)
 }
@@ -230,9 +283,11 @@ pub enum Finished { Check, Again { text: str }, Refused { why: str } }
 /// The helper says that it is done. The program looks before anybody believes it.
 pub fn Journal.finish(mut j: Journal, id: str, attempt: u64, key: str, ok: bool, note: str) -> Finished {
     let i = match j.current(id, attempt) { .Ok(i) => i, .Err(e) => { return .Refused { why: e.clone() } } }
-    if j.jobs[i].finish_key == key && j.jobs[i].state != .Running { return .Again { text: "Already handed in." } }
+    if j.jobs[i].state == .Checking { return .Refused { why: "Your work is being checked already. One `finish` is enough." } }
+    if j.jobs[i].finish_key == key && j.jobs[i].is_over() { return .Again { text: "Already handed in." } }
     if j.jobs[i].is_over() { return .Refused { why: "$id is over already." } }
-    let said = first_words(note, 200)
+    if j.jobs[i].state == .Asking { return .Refused { why: "Your question isn't answered yet. Call `finish` after the answer." } }
+    let said = cut_to(first_words(note, 200), NOTE_BYTES)
     // One line for both: a crash between "finish" and "end" would make a success of it.
     if !ok { j.end(id, false, "", "It says that the job isn't done.", said, key); return .Again { text: "Handed in as not done." } }
     j.put("finish", "\"job\":${q(id)},\"attempt\":$attempt,\"key\":${q(key)},\"note\":${q(said)}")
@@ -255,11 +310,11 @@ pub fn Journal.looked(mut j: Journal, id: str, attempt: u64, passed: bool, fault
 
 /// Ends a job, with the news for whoever gave it.
 priv fn Journal.end(mut j: Journal, id: str, passed: bool, evidence: str, fault: str, said: str = "", key: str = "") {
-    let i = j.jobs.find_index({ x => x.id == id }) ?? return
+    let i = j.at(id) ?? return
     let x = j.jobs[i]
     let note = if said.is_empty() { x.note.clone() } else { said.clone() }
     let how = if !fault.is_empty() { "NOT done. $fault" } else if passed { "done, and its check passed" } else { "handed in, unchecked" }
-    let text = "[jobs] $id is $how. Job: ${one_line(x.text, 100)}\nNote: ${if note.is_empty() { "none" } else { note }}${if evidence.is_empty() { "" } else { "\nCheck: $evidence" }}"
+    let text = "[jobs] $id is $how. Job: ${one_line(x.text, 100)}\nNote: ${if note.is_empty() { "none" } else { cut_to(note, NOTE_IN_LETTER) }}${if evidence.is_empty() { "" } else { "\nCheck: ${cut_to(evidence, EVIDENCE_IN_LETTER)}" }}"
     let state = if fault.is_empty() { "returned" } else { "failed" }
     j.put("end", "\"job\":${q(id)},\"state\":\"$state\",\"checked\":$passed,\"note\":${q(note)},\"key\":${q(key)},\"evidence\":${q(evidence)},\"letter\":\"jm${j.last_letter + 1}\",\"text\":${q(text)}")
 }
@@ -273,11 +328,19 @@ pub fn Journal.give_up(mut j: Journal, id: str, why: str) {
 pub fn Journal.ask(mut j: Journal, id: str, attempt: u64, to: str, text: str, options: Vec<str>) -> Result<(), str> {
     let i = match j.current(id, attempt) { .Ok(i) => i, .Err(e) => { return .Err(e.clone()) } }
     if j.jobs[i].is_over() { return .Err("$id is over already.") }
+    if j.jobs[i].state == .Asking { return .Err("Only one question at a time: this one wasn't asked. Ask it after the answer to the first, or put both into one.") }
+    if j.jobs[i].state == .Checking { return .Err("Your work is being checked already, so this wasn't asked.") }
     if j.jobs[i].asked >= MOST_ASKED { return .Err("You have asked $MOST_ASKED times. Go on with what you know, or call `finish` with ok=false.") }
-    j.put("ask", "\"job\":${q(id)},\"attempt\":$attempt,\"to\":${q(to)},\"text\":${q(text)},\"options\":${q_list(options)}")
-    if to == "main" { j.put("letter", "\"job\":${q(id)},\"letter\":\"jm${j.last_letter + 1}\",\"text\":${q("[jobs] $id asks you: $text${if options.is_empty() { "" } else { " (${std.text.join(options, " / ")})" }}\nAnswer with `helper`, id: \"$id\" and the answer as job. If only the user knows, ask them.")}") }
+    j.put("ask", "\"job\":${q(id)},\"attempt\":$attempt,\"to\":${q(to)},\"text\":${q(cut_to(text, ASK_BYTES))},\"options\":${q_list(options)}")
+    if to == "main" { j.put("letter", "\"job\":${q(id)},\"letter\":\"jm${j.last_letter + 1}\",\"text\":${q("[jobs] $id asks you: ${cut_to(text, ASK_IN_LETTER)}${if options.is_empty() { "" } else { " (${std.text.join(options, " / ")})" }}\nAnswer with `helper`, id: \"$id\" and the answer as job. If only the user knows, ask them.")}") }
     .Ok(())
 }
+
+/// Hands a question that `main` left open to the user.
+pub fn Journal.pass_on(mut j: Journal, id: str) { if j.job(id) is .Some(x) && x.state == .Asking { j.put("pass", "\"job\":${q(id)},\"to\":\"user\"") } }
+
+/// News for `main` that no job brings.
+pub fn Journal.tell_main(mut j: Journal, text: str) { j.put("letter", "\"job\":\"\",\"letter\":\"jm${j.last_letter + 1}\",\"text\":${q(text)}") }
 
 /// The answer to a helper's question. False when none is open.
 pub fn Journal.answered(mut j: Journal, id: str, text: str) -> bool {
@@ -297,5 +360,10 @@ pub fn Journal.given(mut j: Journal, ids: Vec<str>) {
     if !left.is_empty() { j.put("given", "\"letters\":${q_list(left)}") }
 }
 
-/// Lines to be written, each with its end.
-pub fn Journal.take_fresh(mut j: Journal) -> str { std.text.join(["$l\n" for l in std.mem.replace(mut j.fresh, [])], "") }
+/// Lines to be written, each with its end. They stay until `written` says that they are on the disk.
+pub fn Journal.unwritten(j: Journal) -> str { std.text.join(["$l\n" for l in j.fresh], "") }
+
+pub fn Journal.written(mut j: Journal) { j.fresh = [] }
+
+/// The first bytes of a text, with a sign when there was more.
+priv fn cut_to(s: str, most: u64) -> str { if s.len() <= most { s.clone() } else { "${head(s, most)} ... (cut)" } }

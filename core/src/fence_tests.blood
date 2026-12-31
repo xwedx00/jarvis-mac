@@ -1,0 +1,20 @@
+namespace jarvis
+
+fn at(text: str, s: str) -> u64 { text.find(s) ?? 1_000_000 }
+
+test "what a command may touch" {
+    let main = command_plan("/Users/a/.jarvis", "/Users/a", "/Users/a/Jarvis", true)
+    let mac = mac_profile(main)
+    // The last rule that fits counts: nothing is written, then the caches are, then Jarvis's folder is hidden.
+    assert at(mac, "(deny file-write*)") < at(mac, "allow file-read-data file-write* (subpath \"/Users/a/.npm\")")
+    assert at(mac, "(subpath \"/Users/a/.npm\")") < at(mac, "(deny file-read-data file-write* (subpath \"/Users/a/.jarvis\"))")
+    assert mac.contains("(deny file-read-data file-write* (subpath \"/Users/a/.ssh\"))") && !mac.contains("deny network")
+    assert mac.contains("(allow file-read-data file-write* (subpath \"/Users/a/Jarvis\"))")
+    let look = mac_profile(command_plan("/Users/a/.jarvis", "/Users/a", "/Users/a/Jarvis", false))
+    assert look.contains("(deny file-write* (subpath \"/Users/a/Jarvis\"))") && !look.contains("(allow file-read-data file-write* (subpath \"/Users/a/Jarvis\"))")
+}
+
+test "commands that bring a program along" {
+    for t in ["python3 -c 'x'", "node -e 'x'", "echo x | python3", "python3 - < a", "cd a && perl -pe 's/a/b/' f", "env A=1 python3 -c x", "osascript -e x", "deno eval x"] { assert has_inline_code(t) }
+    for t in ["python3 build.py", "node server.js", "npm test", "ls -c", "python3 -m http.server"] { assert !has_inline_code(t) }
+}

@@ -1,7 +1,7 @@
 namespace jarvis
 
 // The fence around a plugin that runs here: it writes only where it said it would, uses the network and other apps only
-// when it said so, and never reads the user's keys. On a Mac this is `sandbox-exec`, on Linux `bwrap`. Both hold for all that
+// when it said so, and never reads the user's keys. One with the network sees nothing of the user's that it didn't name. On a Mac this is `sandbox-exec`, on Linux `bwrap`. Both hold for all that
 // the plugin starts. The profile for the Mac has not run on a Mac yet; the one for Linux is tested.
 
 @derive(Copy, Eq, Show)
@@ -32,62 +32,151 @@ pub fn is_protected(path: str, w: PluginPlaces) -> bool needs { std.sys.Fs } {
     protected_paths(w).any({ f => is_inside(p, std.text.lower(f)) })
 }
 
-/// The folders that a plugin writes in besides its own, with links resolved.
-priv fn Plugin.writes_in(p: Plugin, w: PluginPlaces) -> Vec<str> needs { std.sys.Fs } {
+/// Everything that a fence has to know, with links resolved.
+pub struct FencePlan {
+    /// Where the plugin stores things.
+    pub own: str
+    /// Its program, which it reads and never writes.
+    pub code: Vec<str> = []
+    pub writes: Vec<str> = []
+    pub reads: Vec<str> = []
+    /// Never seen.
+    pub hidden: Vec<str> = []
+    /// Whether it sees nothing of the user's but what is named above. So it is for all with the network.
+    pub narrow: bool = false
+    pub net: bool = false
+    pub apps: bool = false
+    pub home: str = ""
+    pub cwd: str = ""
+}
+
+/// Where developers have the programs that run plugins, below the home folder.
+priv const TOOL_HOMES: [str; 11] = [".local/share/mise", ".config/mise", ".nvm/versions", ".bun/bin", ".volta", ".cargo/bin", ".local/bin", ".local/share/uv", ".pyenv", ".asdf", ".rbenv"]
+
+/// The folders of a program that the system didn't bring, with what belongs to it: `X/bin/python` needs `X/lib`. Both where it
+/// is called and where links lead from there, because programs look for their parts from either.
+priv fn tool_homes(program: str, home: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
-    for path in p.may.write { if !is_protected(path, w) { out.push(link_free(path)) } }
+    for path in [program.clone(), link_free(program)] {
+        if is_system(path) { continue }
+        let folder = std.path.parent(path) ?? continue
+        let above = std.path.parent(folder) ?? continue
+        let whole = folder.ends_with("/bin") && above != home && above != "$home/.local" && above.split("/").len() > 2
+        if whole { out.push(above) } else if folder != home { out.push(folder) }
+    }
     out
 }
 
-/// What of the folder of Jarvis a plugin may read: the plugins themselves, and what is its own.
-priv fn Plugin.reads_in(p: Plugin, w: PluginPlaces) -> Vec<str> needs { std.sys.Fs } {
-    let out = [link_free(plugins_dir(w.dir)), link_free("${w.dir}/ocb/plugins")]
-    if !p.dir.is_empty() { out.push(link_free(p.dir)) }
+/// The folders that a plugin may read of the user's, besides its own.
+pub fn Plugin.reads_in(p: Plugin, w: PluginPlaces) -> Vec<str> needs { std.sys.Fs } {
+    let all = [if r == WORKSPACE { w.workspace.clone() } else { r.clone() } for r in p.may.reads]
+    for r in p.more_read { all.push(r.clone()) }
+    [link_free(r) for r in all if !is_protected(r, w)]
+}
+
+pub fn Plugin.writes_in(p: Plugin, w: PluginPlaces) -> Vec<str> needs { std.sys.Fs } {
+    let all = p.may.write.clone()
+    for x in p.more_write { all.push(x.clone()) }
+    [link_free(x) for x in all if !is_protected(x, w)]
+}
+
+/// All of the user's that one with the network sees.
+pub fn Plugin.seen_places(p: Plugin, w: PluginPlaces) -> Vec<str> needs { std.sys.Fs } {
+    let out = p.reads_in(w)
+    for x in p.writes_in(w) { out.push(x.clone()) }
+    for x in p.code { out.push(x.clone()) }
+    out.push(link_free(plugin_data_dir(w.dir, p.name)))
     out
+}
+
+pub fn Plugin.is_narrow(p: Plugin) -> bool { p.may.net && !p.may.free }
+
+/// Whether it already sees a place, given without links.
+pub fn Plugin.sees(p: Plugin, path: str, w: PluginPlaces) -> bool needs { std.sys.Fs } {
+    if p.is_narrow() { p.seen_places(w).any({ f => is_inside(path, f) }) } else { !is_protected(path, w) }
+}
+
+pub fn Plugin.fence_plan(p: Plugin, w: PluginPlaces, programs: Vec<str>) -> FencePlan needs { World } {
+    make_private_dir("${w.dir}/plugin-data") ?? ()
+    make_private_dir(plugin_data_dir(w.dir, p.name)) ?? ()
+    make_private_dir("${plugin_data_dir(w.dir, p.name)}/tmp") ?? ()
+    for path in p.may.write { if !is_protected(path, w) { std.sys.Fs.make_dir_all(path) ?? () } }
+    let own = link_free(plugin_data_dir(w.dir, p.name))
+    let reads = p.reads_in(w)
+    if p.may.net {
+        for t in TOOL_HOMES { let path = "${w.home}/$t"; if is_folder(path) { reads.push(link_free(path)) } }
+        for x in programs { for folder in tool_homes(x, w.home) { reads.push(folder.clone()) } }
+    }
+    // Of the protected folders only the plugin's own program is let through.
+    let inside = [link_free(plugins_dir(w.dir)), link_free("${w.dir}/ocb/plugins/npm"), link_free("${w.dir}/skills")]
+    let code = [c.clone() for c in p.code if !is_protected(c, w) || c == link_free(p.dir) || inside.any({ f => is_inside(c, f) && c != f })]
+    let cwd = link_free(p.cwd)
+    // It can't stand in a folder that it doesn't see.
+    if !p.sees(cwd, w) { cwd = own.clone() }
+    FencePlan { own, code, writes: p.writes_in(w), reads, hidden: protected_paths(w), narrow: p.may.net, net: p.may.net, apps: p.may.apps, home: w.home.clone(), cwd }
 }
 
 /// A text of Apple's sandbox language.
 priv fn sandbox_text(path: str) -> str { "\"${path.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
 
-/// Of two rules that fit, the last one counts. So the protected folders come after what may be written, which can be the
-/// whole home folder, and what is the plugin's own (`own`) comes last.
-pub fn mac_profile(own: str, writes: Vec<str>, reads: Vec<str>, hidden: Vec<str>, may: PluginMay) -> str {
-    let out = "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write* (subpath \"/dev\") (subpath \"/private/var/folders\"))\n"
-    for w in writes { out.push("(allow file-write* (subpath ${sandbox_text(w)}))\n") }
-    for h in hidden { out.push("(deny file-read* file-write* (subpath ${sandbox_text(h)}))\n") }
-    for r in reads { out.push("(allow file-read* (subpath ${sandbox_text(r)}))\n") }
-    out.push("(allow file-read* file-write* (subpath ${sandbox_text(own)}))\n")
-    if !may.net { out.push("(deny network*)\n") }
-    if !may.apps { out.push("(deny appleevent-send)\n") }
+priv fn sandbox_rules(out: str, how: str, paths: Vec<str>) -> str {
+    let all = out.clone()
+    for p in paths { all.push("($how (subpath ${sandbox_text(p)}))\n") }
+    all
+}
+
+/// Of two rules that fit, the last one counts: first what may be written and read, then what is never seen, then what is the
+/// plugin's own. That something is there, and how large, stays visible (`file-read-metadata`), because programs look at every
+/// folder on the way to their own files.
+pub fn mac_profile(f: FencePlan) -> str {
+    let out = "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write* (subpath \"/dev\"))\n"
+    if f.narrow { out = sandbox_rules(out, "deny file-read-data", ["/Users", "/Volumes", "/private/tmp", "/private/var/folders", f.home.clone()]) }
+    else { out = sandbox_rules(out, "allow file-write*", ["/private/var/folders"]) }
+    out = sandbox_rules(out, "allow file-read-data", f.reads)
+    out = sandbox_rules(out, "allow file-read-data file-write*", f.writes)
+    out = sandbox_rules(out, "deny file-read-data file-write*", f.hidden)
+    out = sandbox_rules(out, "allow file-read-data", f.code)
+    out = sandbox_rules(out, "deny file-write*", f.code)
+    out = sandbox_rules(out, "allow file-read-data file-write*", [f.own.clone()])
+    if !f.net { out.push("(deny network*)\n") }
+    if !f.apps { out.push("(deny appleevent-send)\n") }
     out
 }
 
-pub fn linux_words(own: str, writes: Vec<str>, reads: Vec<str>, hidden: Vec<str>, may: PluginMay, cwd: str) -> Vec<str> needs { std.sys.Fs } {
-    let out: Vec<str> = [LINUX_FENCE, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--die-with-parent"]
-    for w in writes { if is_folder(w) { out.append_cloned(["--bind", w.clone(), w.clone()]) } }
-    for h in hidden { if is_folder(h) { out.append_cloned(["--tmpfs", h.clone()]) } else if std.sys.Fs.exists(h) ?? false { out.append_cloned(["--ro-bind", "/dev/null", h.clone()]) } }
-    for r in reads { if is_folder(r) { out.append_cloned(["--ro-bind", r.clone(), r.clone()]) } }
-    if is_folder(own) { out.append_cloned(["--bind", own.clone(), own.clone()]) }
-    if !may.net { out.push("--unshare-net") }
-    if is_folder(cwd) { out.append_cloned(["--chdir", cwd.clone()]) }
+/// What of the system a narrow one sees. All else isn't even there.
+priv const LINUX_SYSTEM: [str; 11] = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/nix", "/run/systemd/resolve", "/run/NetworkManager", "/var/lib/ca-certificates"]
+
+pub fn linux_words(f: FencePlan) -> Vec<str> needs { std.sys.Fs } {
+    // Its own numbers for processes: over /proc it would see the files and variables of all others.
+    let out: Vec<str> = [LINUX_FENCE, "--die-with-parent", "--unshare-pid"]
+    if f.narrow {
+        out.append_cloned(["--tmpfs", "/"])
+        for s in LINUX_SYSTEM { out.append_cloned(["--ro-bind-try", s.clone(), s.clone()]) }
+        out.append_cloned(["--dir", "/tmp"])
+    } else { out.append_cloned(["--ro-bind", "/", "/"]) }
+    out.append_cloned(["--dev", "/dev", "--proc", "/proc"])
+    for r in f.reads { if f.narrow { out.append_cloned(["--ro-bind-try", r.clone(), r.clone()]) } }
+    for w in f.writes { out.append_cloned(["--bind-try", w.clone(), w.clone()]) }
+    let empty: Vec<str> = []
+    for h in f.hidden {
+        // What isn't there can't be covered, and in a narrow one only what lies in something shown has to be.
+        if f.narrow && !f.reads.any({ r => is_inside(h, r) }) && !f.writes.any({ r => is_inside(h, r) }) { continue }
+        if is_folder(h) { out.append_cloned(["--tmpfs", h.clone()]); empty.push(h.clone()) } else if std.sys.Fs.exists(h) ?? false { out.append_cloned(["--ro-bind", "/dev/null", h.clone()]) }
+    }
+    for c in f.code { out.append_cloned(["--ro-bind-try", c.clone(), c.clone()]) }
+    out.append_cloned(["--bind", f.own.clone(), f.own.clone()])
+    // An empty place that takes what is written and forgets it would look like success.
+    if f.narrow { empty.push("/") }
+    for e in empty { out.append_cloned(["--remount-ro", e.clone()]) }
+    if !f.net { out.push("--unshare-net") }
+    if is_folder(f.cwd) { out.append_cloned(["--chdir", f.cwd.clone()]) }
     out.push("--")
     out
 }
 
-/// What stands before the command of a plugin. Makes the folders that it writes in.
-pub fn Plugin.fence_words(p: Plugin, w: PluginPlaces, kind: PluginFence) -> Vec<str> needs { World } {
-    make_private_dir("${w.dir}/plugin-data") ?? ()
-    make_private_dir(plugin_data_dir(w.dir, p.name)) ?? ()
-    make_private_dir("${plugin_data_dir(w.dir, p.name)}/tmp") ?? ()
-    if p.may.free { return [] }
-    for path in p.may.write { if !is_protected(path, w) { std.sys.Fs.make_dir_all(path) ?? () } }
-    let own = link_free(plugin_data_dir(w.dir, p.name))
-    let (writes, reads, hidden) = (p.writes_in(w), p.reads_in(w), protected_paths(w))
-    match kind {
-        .None => [],
-        .Mac => [MAC_FENCE, "-p", mac_profile(own, writes, reads, hidden, p.may)],
-        .Linux => linux_words(own, writes, reads, hidden, p.may, link_free(p.cwd)),
-    }
+/// What stands before the command of a plugin.
+pub fn FencePlan.words(f: FencePlan, kind: PluginFence) -> Vec<str> needs { std.sys.Fs } {
+    match kind { .None => [], .Mac => [MAC_FENCE, "-p", mac_profile(f)], .Linux => linux_words(f) }
 }
 
 /// A program that Jarvis is started by a window has a bare PATH. These are where developers have theirs.
@@ -102,14 +191,16 @@ pub fn wide_path(home: str) -> str needs { World } {
     out
 }
 
-/// The folder that a plugin was kept from writing in, when that is what a failure is about, or "". A guess from its words:
-/// programs quote the path, or put it before a colon.
-pub fn denied_folder(text: str) -> str needs { std.sys.Fs } {
+/// The folder that a plugin was kept from, when that is what a failure is about, or "". A guess from its words: programs quote
+/// the path, or put it before a colon. For one that sees
+/// only `seen` it is also what it takes for missing.
+pub fn denied_folder(text: str, seen: Option<Vec<str>>) -> str needs { std.sys.Fs } {
     let signs = ["Operation not permitted", "Read-only file system", "EROFS", "EPERM", "EACCES", "Permission denied"]
-    if !signs.any({ s => text.contains(s) }) { return "" }
+    let missing = ["No such file or directory", "ENOENT", "no such file"]
     let short = head(text, 8000).replace("\"", "'").replace("`", "'")
     for line in short.split("\n") {
-        if !signs.any({ s => line.contains(s) }) { continue }
+        let denied = signs.any({ s => line.contains(s) })
+        if !denied && !missing.any({ s => line.contains(s) }) { continue }
         let words = line.split("'")
         for word in line.split(" ") { words.push(word.clone()) }
         for w in words {
@@ -117,6 +208,12 @@ pub fn denied_folder(text: str) -> str needs { std.sys.Fs } {
             while path.ends_with(":") || path.ends_with(",") || path.ends_with(")") { path = path[..path.len() - 1].clone() }
             if !path.starts_with("/") || path.len() < 3 || path.contains("/../") { continue }
             let at = std.path.normalize(path)
+            if !denied {
+                let there = (std.sys.Fs.exists(at) ?? false) || is_folder(std.path.parent(at) ?? "/")
+                let .Some(places) = seen else { continue }
+                let real = link_free(at)
+                if !there || places.any({ f => is_inside(real, f) }) { continue }
+            }
             // What is not there yet is made in the first folder above that is.
             while !is_folder(at) { at = std.path.parent(at) ?? return "" }
             return link_free(at)

@@ -1,0 +1,5 @@
+jarvis-core contains code from other projects.
+
+ocb (https://github.com/DanielOu1208/ocb), commit e74da8054840bad4ebf21724f10aae27fe0c1462
+  MIT License, Copyright (c) 2026 ocb contributors. The licence is in ocb/LICENSE, our changes are in ocb/CHANGES.md.
+  In: ocb/

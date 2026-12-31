@@ -60,6 +60,9 @@ pub struct Keeper {
     wish: Orders = Orders {}
     done: Option<Orders> = .None
     sent: Orders = Orders {}
+    /// Which experts Qwen uses (`engine.routing`): as it was told, and as the last order said.
+    routing: str = ""
+    routing_sent: str = ""
     stopped: bool = false
     link: Option<Link> = .None
     body: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -162,7 +165,8 @@ pub fn Keeper.tend(mut k: Keeper, mut poll: std.sys.Poller, s: Settings) -> Vec<
         } else if k.link.is_some() && now.saturating_sub(k.asked) >= LINK_MS { k.drop_link(mut poll) }
     }
     if k.part == .Ready && k.is_ours() && k.link.is_none() && now >= k.next_ask {
-        let settled = if k.done is .Some(d) { d == k.wish } else { k.wish == Orders {} }
+        k.routing_sent = if k.command.is_empty() && !k.outside { s.text("engine.routing") } else { k.routing.clone() }
+        let settled = (if k.done is .Some(d) { d == k.wish } else { k.wish == Orders {} }) && k.routing_sent == k.routing
         if !settled { k.send_orders(mut poll) }
         // It does what it was told between two tokens, so it is asked until that has happened.
         else if k.pending || k.filling || (k.wish.hold && !k.still) { k.next_ask = now + PROBE_MS; k.ask(mut poll, "GET", "/v1/memory", "", true); k.looks = true }
@@ -183,7 +187,7 @@ pub fn Keeper.on_event(mut k: Keeper, mut poll: std.sys.Poller) -> Vec<News> nee
     if k.asks {
         // Without `/v1/memory` it is another server, and there is nothing to order.
         if good || (state is .Ended && l.reply.status == 404) {
-            if !k.looks { k.done = .Some(k.sent) }
+            if !k.looks { k.done = .Some(k.sent); k.routing = k.routing_sent.clone() }
             k.cache = field_number(k.body, "cache_mib")
             k.still = field_flag(k.body, "still") ?? !good
             k.pending = field_flag(k.body, "pending") ?? false
@@ -214,8 +218,10 @@ priv fn Keeper.begin(mut k: Keeper, s: Settings, now: u64, mut news: Vec<News>) 
         }
         if !(std.sys.Fs.exists(m.file) ?? false) { k.give_up("the file of ${m.name} is missing: ${m.file}", mut news); return }
         k.ready_timeout_ms = std.num.max(10, s.number("engine.ready_s")) * 1000
-        argv = m.command(k.dir, s, k.port, Manner { loops: k.want.loops, lean: k.want.lean, cache: k.wish.cache })
+        argv = m.command(k.dir, s, k.port, StartAs { loops: k.want.loops, lean: k.want.lean, cache: k.wish.cache })
         env = m.environment(s)
+        k.routing = s.text("engine.routing")
+        k.routing_sent = k.routing.clone()
         k.model = m.name.clone()
         if m.engine == "smol" { std.sys.Fs.make_dir_all("${k.dir}/kv/${m.name}") ?? () }
     }
@@ -306,7 +312,8 @@ priv fn Keeper.ask(mut k: Keeper, mut poll: std.sys.Poller, method: str, path: s
 priv fn Keeper.send_orders(mut k: Keeper, mut poll: std.sys.Poller) needs { World } {
     k.sent = k.wish
     let cache = if k.wish.cache == 0 { "" } else { "\"cache_mib\":${k.wish.cache}," }
-    k.ask(mut poll, "POST", "/v1/memory", "{$cache\"pause_ms\":${k.wish.rest},\"hold\":${k.wish.hold}}", true)
+    let routing = if k.routing_sent == k.routing { "" } else { "\"routing\":${q(k.routing_sent)}," }
+    k.ask(mut poll, "POST", "/v1/memory", "{$cache$routing\"pause_ms\":${k.wish.rest},\"hold\":${k.wish.hold}}", true)
 }
 
 priv fn Keeper.drop_link(mut k: Keeper, mut poll: std.sys.Poller) needs { World } {

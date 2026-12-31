@@ -72,12 +72,12 @@ test "Dory's template and command" {
     assert good.contains("if args_value is boolean or args_value is none or args_value is mapping or (") && cured_template(good).is_none()
     let s = Settings {}
     let m = Model { name: "dory", family: "dory2", file: "/m/d.gguf", bytes: 2184753088, kv_bytes: 24576, kv_more: 12288, context: 262144, args: ["--chat-template-file", "/m/d.jinja"] }
-    let c = std.text.join(m.command("/j", s, 8080, Manner { loops: 2 }), " ")
+    let c = std.text.join(m.command("/j", s, 8080, StartAs { loops: 2 }), " ")
     assert c.starts_with("/j/bin/dory/llama-server -m /m/d.gguf") && c.contains("--override-kv dory2.num_loops=int:2,dory2.recurrent_kv_cache_mode=str:last_loop --chat-template-file /m/d.jinja") && c.contains("--temp 1.0 ") && c.contains("--top-p 0.95 ")
     let mb = m.needs_mb(s, false)
     assert mb > 2600 && mb < 2800 && mb - m.needs_mb(s, true) == 96
     let q = Model { name: "q", file: "/m/q.gguf", engine: "smol" }
-    assert std.text.join(q.command("/j", s, 8080, Manner { cache: 260 }), " ").contains("--cache-mib 3264") && q.command("/j", s, 8080, Manner { cache: 260 }).contains("--cache-now-mib") && !q.command("/j", s, 8080, Manner {}).contains("--cache-now-mib")
+    assert std.text.join(q.command("/j", s, 8080, StartAs { cache: 260 }), " ").contains("--cache-mib 2800") && q.command("/j", s, 8080, StartAs { cache: 260 }).contains("--cache-now-mib") && !q.command("/j", s, 8080, StartAs {}).contains("--cache-now-mib")
     let all: Vec<Model> = [m.clone(), Model { name: "q", family: "qwen4moe", file: "/m/q.gguf", engine: "smol" }]
     let l = limits_for(all, s, false)
     assert l.has_big && l.has_small && l.small_mb == mb

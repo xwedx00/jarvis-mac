@@ -1,6 +1,7 @@
 namespace jarvis
 
-// Questions to the user. They can be answered with a click, by typing or by voice.
+// Questions to the user. They can be answered with a click, by typing or by voice. A click names its question; words don't, so
+// `judge` decides what they belong to.
 
 @derive(Eq, Show)
 pub struct Choice { pub key: str, pub text: str, pub why: str = "" }
@@ -23,36 +24,200 @@ pub struct Ask {
     pub free: bool = false
     /// The process that stands still until this is answered.
     pub paused: i32 = 0
+    /// When it came on the screen, and when it was read out last; 0 is not yet. Reading takes `takes` milliseconds.
+    pub shown: u64 = 0
+    pub spoken: u64 = 0
+    pub takes: u64 = 0
+    pub readings: u64 = 0
 }
 
 pub fn AskKind.name(k: AskKind) -> str { match k { .Allow => "allow", .Choose => "choose", .Tell => "tell" } }
 
 pub fn Ask.fields(a: Ask) -> str {
     let options = ["{\"key\":${q(o.key)},\"text\":${q(o.text)}${if o.why.is_empty() { "" } else { ",\"why\":${q(o.why)}" }}}" for o in a.options]
-    "\"ask\":${a.n},\"id\":${q(a.agent)},\"kind\":\"${a.kind.name()}\",\"title\":${q(a.title)},\"detail\":${q(a.detail)},\"options\":[${std.text.join(options, ",")}],\"always\":${q(a.always)},\"free\":${a.free}"
+    "\"ask\":${a.n},\"id\":${q(a.agent)},\"kind\":\"${a.kind.name()}\",\"title\":${q(a.title)},\"detail\":${q(a.detail)},\"options\":[${std.text.join(options, ",")}],\"always\":${q(a.always)},\"free\":${a.free},\"say\":${q(if a.is_strict() { a.phrase() } else { "" })}"
+}
+
+const STRICT_TITLE: str = "Needs your yes every time"
+
+/// Whether it asks for something that is never free. A mere yes isn't enough there: the words have to name what is done.
+pub fn Ask.is_strict(a: Ask) -> bool { a.kind == .Allow && (a.title.starts_with(STRICT_TITLE) || a.call.starts_with("forget:")) }
+
+pub fn Ask.from_helper(a: Ask) -> bool { a.call.starts_with("job:") }
+
+/// The deed that the words for a strict question have to name.
+priv fn Ask.deed(a: Ask) -> str {
+    if a.call.starts_with("forget:") { return "forget" }
+    if a.title.contains("git push") { return "push" }
+    if a.title.contains("delete") { return "delete" }
+    "run"
+}
+
+/// What the user can say to allow a strict question.
+pub fn Ask.phrase(a: Ask) -> str { match a.deed() { "forget" => "yes, forget it", "push" => "yes, push it", "delete" => "yes, delete it", _ => "yes, run it" } }
+
+/// The question as it is read out. What a strict one allows is always named.
+pub fn Ask.aloud(a: Ask) -> str {
+    let title = a.title.trim().trim_matches(".!?: ")
+    let names = [o.text.clone() for o in a.options]
+    if a.kind != .Allow {
+        let who = if a.from_helper() { "A helper asks: " } else { "" }
+        return "$who${a.title.trim()}${if names.is_empty() { "" } else { " ${std.text.join(names, ", or ")}?" }}"
+    }
+    let what = one_line(a.detail, if a.is_strict() { 160 } else { 60 })
+    let end = if a.is_strict() { "Say: ${a.phrase()}. Or say no." } else if names.len() > 1 && names[0] != "Yes" { "Yes: ${names[0]}. No: ${names[1]}." } else { "Yes or no?" }
+    "$title${if what.is_empty() { "" } else { ": $what" }}. $end"
 }
 
 /// What the user decided.
 @derive(Eq, Show)
 pub struct Decision { pub yes: bool = false, pub key: str = "", pub text: str = "", pub always: bool = false }
 
-/// What spoken or typed words mean for a question, or nothing when they are about something else.
-pub fn Ask.understand(a: Ask, words: str) -> Option<Decision> {
-    let w = std.text.lower(words.trim().trim_matches(".!?, "))
-    if a.kind == .Allow {
-        if w is "always" | "yes always" | "yes, always" | "always allow" && !a.always.is_empty() { return .Some(Decision { yes: true, key: "always", always: true }) }
-        if w is "yes" | "yeah" | "yep" | "yes please" | "yes, please" | "sure" | "ok" | "okay" | "go ahead" | "do it" | "yes do it" | "yes, do it" | "allow" | "allow it" | "fine" { return .Some(Decision { yes: true, key: "yes" }) }
-        if w is "no" | "nope" | "no thanks" | "no, thanks" | "don't" | "don't do it" | "no don't" | "no, don't" | "deny" { return .Some(Decision { key: "no" }) }
-        return .None
+// --- What words mean ---
+
+/// The words without signs, capitals and politeness.
+priv fn said_words(words: str) -> Vec<str> {
+    let low = std.text.lower(words).replace("’", "'")
+    let out: Vec<str> = []
+    let word = ""
+    for ch in low.chars() {
+        let u: u32 = ch
+        if u >= 128 || u == 39 || (u >= 48 && u <= 57) || (u >= 97 && u <= 122) { std.text.push_char(mut word, ch); continue }
+        if !word.is_empty() { out.push(std.mem.replace(mut word, "")) }
     }
-    // Who asks back or gives an order means something else.
-    if words.trim().ends_with("?") { return .None }
+    if !word.is_empty() { out.push(word) }
+    let short = [w.clone() for w in out if !(w is "please" | "jarvis" | "thanks")]
+    if short.is_empty() { out } else { short }
+}
+
+priv fn is_yes(w: str) -> bool { w is "yes" | "yes do it" | "yes do that" | "yes go ahead" | "yes allow it" | "yes you may" | "yes sure" | "go ahead" | "do it" | "allow it" | "yeah" | "yep" | "yup" | "sure" | "ok" | "okay" | "allow" | "fine" | "of course" | "ok do it" | "okay do it" }
+priv fn is_no(w: str) -> bool { w is "no" | "nope" | "no thanks" | "no thank you" | "don't" | "don't do it" | "no don't" | "no don't do it" | "deny" | "better not" }
+priv fn is_always(w: str) -> bool { w is "always" | "yes always" | "always allow" }
+
+priv fn number_said(w: str) -> Option<u64> {
     let names: Vec<str> = ["one", "two", "three", "four", "five", "six"]
     let order: Vec<str> = ["first", "second", "third", "fourth", "fifth", "sixth"]
+    for i in 0..6u64 { for k in [names[i].clone(), "${i + 1}", order[i].clone()] { if w == k || w == "option $k" || w == "number $k" || w == "the $k" || w == "the $k one" || w == "the $k option" { return .Some(i) } } }
+    .None
+}
+
+/// Whether words could answer any question: they name nothing that belongs to one of them.
+priv fn is_bare(w: str) -> bool { is_yes(w) || is_no(w) || is_always(w) || number_said(w).is_some() }
+
+/// Words that may stand around what counts without changing it.
+priv fn is_filler(w: str) -> bool {
+    w is "the" | "a" | "an" | "one" | "i" | "i'd" | "i'll" | "i'm" | "think" | "like" | "want" | "take" | "prefer" | "choose" | "pick" | "go" | "for" | "with" | "use" | "let's" | "make" | "it" | "should" | "be" | "say" | "would" | "is" | "that" | "option" | "yes" | "yeah" | "ok" | "okay" | "then" | "maybe" | "just" | "and" | "my" | "answer"
+}
+
+/// The option that words name, when they name exactly one and say nothing else.
+priv fn Ask.option_said(a: Ask, said: Vec<str>) -> Option<u64> {
+    let w = std.text.join(said, " ")
+    if number_said(w) is .Some(i) && i < a.options.len() { return .Some(i) }
+    for i in 0..a.options.len() { if !w.is_empty() && (w == std.text.lower(a.options[i].key) || w == std.text.join(said_words(a.options[i].text), " ")) { return .Some(i) } }
+    let found: Option<u64> = .None
     for i in 0..a.options.len() {
-        let o = a.options[i]
-        let number = i < 6 && (w == names[i] || w == "option ${names[i]}" || w == "option ${i + 1}" || w == "${i + 1}" || w == order[i] || w == "the ${order[i]}" || w == "the ${order[i]} one" || w == "number ${names[i]}")
-        if number || w == std.text.lower(o.key) || w == std.text.lower(o.text) { return .Some(Decision { yes: true, key: o.key.clone(), text: o.text.clone() }) }
+        let own = said_words(a.options[i].text)
+        if own.is_empty() { continue }
+        let short = own.len() > 1 && ((is_yes(w) && own[0] == "yes") || (is_no(w) && own[0] == "no"))
+        let named = own.all({ o => said.contains(o) }) && said.all({ s => own.contains(s) || is_filler(s) })
+        if !short && !named { continue }
+        if found.is_some() { return .None }
+        found = .Some(i)
     }
-    if a.free && !w.is_empty() { .Some(Decision { yes: true, text: words.trim() }) } else { .None }
+    found
+}
+
+/// Whether words name the deed of a strict question, and nothing that isn't in it.
+priv fn Ask.names_deed(a: Ask, said: Vec<str>) -> bool {
+    let deed = a.deed()
+    if said.len() < 2 || !(said[0] is "yes" | "yeah") { return false }
+    let its = said_words("${a.title} ${a.detail}")
+    let other = if deed == "delete" { "remove" } else { "" }
+    said.any({ w => w == deed || w == other }) && said.all({ w => w == deed || w == other || is_filler(w) || w is "you" | "may" | "can" | "do" | "them" | "this" | "all" || its.contains(w) })
+}
+
+/// What words mean for a question when they plainly fit it, or nothing.
+pub fn Ask.matches(a: Ask, words: str) -> Option<Decision> {
+    let said = said_words(words)
+    let w = std.text.join(said, " ")
+    // Who asks back means something else.
+    if words.trim().ends_with("?") { return .None }
+    if a.kind == .Allow {
+        if is_always(w) && !a.always.is_empty() { return .Some(Decision { yes: true, key: "always", always: true }) }
+        if is_yes(w) || (a.is_strict() && a.names_deed(said)) { return .Some(Decision { yes: true, key: "yes" }) }
+        if is_no(w) { return .Some(Decision { key: "no" }) }
+        return .None
+    }
+    let i = a.option_said(said) ?? return .None
+    .Some(Decision { yes: true, key: a.options[i].key.clone(), text: a.options[i].text.clone() })
+}
+
+/// Whether words begin like an order or a question to Jarvis.
+priv fn sounds_new(words: str) -> bool {
+    if words.trim().ends_with("?") || std.text.lower(words).contains("jarvis") { return true }
+    let w = said_words(words)
+    if w.is_empty() { return true }
+    w[0] is "stop" | "wait" | "cancel" | "tell" | "show" | "open" | "close" | "read" | "write" | "run" | "start" | "find" | "search" | "remind" | "call" | "send" | "play" | "what" | "what's" | "who" | "when" | "where" | "why" | "how" | "can" | "could" | "hey" | "hello" | "forget" | "remember"
+}
+
+/// Whom words are for.
+@derive(Eq, Show)
+pub enum Heard {
+    /// Something new, for the agent that is spoken to.
+    New
+    Answer { at: u64, d: Decision }
+    /// A yes to something strict that isn't clear enough, or that nobody has heard yet: the question is put again.
+    Again { at: u64 }
+}
+
+/// What `main` said last, when, and whether it was a question that is still open.
+@derive(Copy)
+pub struct Floor { pub at: u64 = 0, pub question: bool = false }
+
+/// So soon after a question began nobody has understood it yet.
+const TOO_SOON_MS: u64 = 1500
+/// So long after a question was put a strict one can be answered with words, and a helper's with free ones.
+const STRICT_MS: u64 = 30_000
+const FREE_MS: u64 = 20_000
+
+/// Decides whom words are for. `aloud` says that questions are read out here.
+pub fn judge(asks: Vec<Ask>, words: str, now: u64, aloud: bool, floor: Floor) -> Heard {
+    if asks.is_empty() || words.trim().is_empty() { return .New }
+    // What `main` put on the screen is what it spoke of, so its words don't stand beside that.
+    let main_said = if asks.any({ a => a.agent == "main" }) { 0 } else { floor.at }
+    let read = aloud && asks.any({ a => a.spoken > 0 })
+    let put = [if read { a.spoken } else { a.shown } for a in asks]
+    let last: Option<u64> = .None
+    for i in 0..asks.len() { if put[i] > 0 && (if last is .Some(l) { put[i] >= put[l] } else { true }) { last = .Some(i) } }
+    let fits = [i for i in 0..asks.len() if asks[i].matches(words).is_some()]
+    if !fits.is_empty() {
+        let at = fits[0]
+        let bare = is_bare(std.text.join(said_words(words), " "))
+        if bare {
+            // It belongs to the last question that can have been understood.
+            let best: Option<u64> = .None
+            for i in 0..asks.len() { if put[i] > 0 && now.saturating_sub(put[i]) >= TOO_SOON_MS && (if best is .Some(b) { put[i] >= put[b] } else { true }) { best = .Some(i) } }
+            if best is .None {
+                if floor.question && main_said > 0 { return .New }
+                // Everything is new: the one that came first was put first.
+                for i in 0..asks.len() { if put[i] > 0 && (if best is .Some(b) { put[i] < put[b] } else { true }) { best = .Some(i) } }
+            }
+            at = best ?? fits[0]
+            if main_said > put[at] || !fits.contains(at) { return .New }
+        } else { for i in fits { if put[i] >= put[at] { at = i } } }
+        let d = asks[at].matches(words) ?? return .New
+        if !d.yes || !asks[at].is_strict() { return .Answer { at, d } }
+        let from = if aloud { asks[at].spoken } else { asks[at].shown }
+        let age = now.saturating_sub(from)
+        // While it is still being read, a yes may be for what `main` asked before.
+        if bare && floor.question && main_said > 0 && age < asks[at].takes { return .New }
+        if bare || from == 0 || age < TOO_SOON_MS || age > asks[at].takes + STRICT_MS { return .Again { at } }
+        return .Answer { at, d }
+    }
+    if aloud && last is .Some(l) && asks[l].from_helper() && asks[l].free && asks[l].spoken > main_said && now.saturating_sub(asks[l].spoken) <= asks[l].takes + FREE_MS && !sounds_new(words) {
+        return .Answer { at: l, d: Decision { yes: true, text: words.trim() } }
+    }
+    // Its own question: whatever it is, `main` hears it.
+    if !words.trim().ends_with("?") { for i in 0..asks.len() { if asks[i].free && !asks[i].from_helper() { return .Answer { at: i, d: Decision { yes: true, text: words.trim() } } } } }
+    .New
 }

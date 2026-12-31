@@ -1,0 +1,248 @@
+namespace jarvis
+
+// The character. Two things: what the model is told about it, and the small reactions that the program says by itself, at
+// once and without the model, so that there is never silence. Reasons and how to change it: docs/PERSONALITY.md.
+//
+// Pure: time, chance and settings come from outside. The lines are in `manner_lines.blood`.
+
+/// What has happened, or what is being waited for.
+@derive(Copy, Eq, Show)
+pub enum Occasion { Heard, Think, Build, Wake, Read, Long, Start, Done, Unchecked, Failed, Stopped, Morning, Back, Night, Laugh, Thanks, Ask }
+
+/// Why the model hasn't said anything yet.
+@derive(Copy, Eq, Show)
+pub enum WaitCause { Thinking, Building, Waking, Reading }
+
+/// How the user's words sound. Only the last two allow a joke while nobody has read them yet.
+@derive(Copy, Eq, Show)
+pub enum ManMood { Grave, Personal, Work, Fun }
+
+pub struct ManLine { pub moment: Occasion, pub level: u64, pub text: str }
+
+const MAN_DAY_MS: u64 = 86_400_000
+/// A plain "One moment." may come back after this, a joke only on another day.
+const MAN_PLAIN_MS: u64 = 3_600_000
+/// When a wait gets a word, counted from the end of the user's words. A model that answers before the first is not talked over.
+const MAN_WAITS: [u64; 4] = [900, 7_000, 20_000, 60_000]
+/// The voice needs about this long for a letter.
+const MAN_LETTER_MS: u64 = 62
+/// So long after a joke the next reaction is a plain or dry one, at `manner.humour` 2 and 3.
+const MAN_REST_MS: [u64; 2] = [120_000, 30_000]
+/// So long after grave words nothing is funny.
+const MAN_GRAVE_MS: u64 = 1_800_000
+
+pub struct Character {
+    /// `manner.humour`, `manner.address`, `manner.reactions`.
+    pub humour: u64 = 2
+    pub address: str = ""
+    pub reactions: bool = true
+    lines: Vec<ManLine> = man_lines(MANNER_LINES)
+    /// What was said when, by its text, so that a new version with other lines still knows it.
+    said: Map<str, u64> = Map.new()
+    chance: std.rand.Rng
+    wit_at: u64 = 0
+    grave_until: u64 = 0
+    /// The wait for the model: since when, how often it got a word, and when it was looked at last.
+    waits: bool = false
+    began: u64 = 0
+    looked: u64 = 0
+    step: u64 = 0
+    greeted: bool = false
+    mood: ManMood = .Work
+}
+
+pub fn Character.new(seed: u64) -> Character { Character { chance: std.rand.seeded(seed) } }
+
+/// Takes the owner's settings over. True when the system text has to be written anew.
+pub fn Character.follow(mut m: Character, s: Settings) -> bool {
+    let (humour, address) = (std.num.min(s.number("manner.humour"), 3), s.text("manner.address"))
+    let other = humour != m.humour || address != m.address
+    m.humour = humour
+    m.address = address
+    m.reactions = s.flag("manner.reactions")
+    other
+}
+
+// --- What the model is told ---
+
+const MAN_TONE: str = "Your manner: a cultivated joker, dry, warm and loyal. "
+const MAN_DRY: str = "Answer first; now and then add a dry remark about the matter, never one you've used."
+const MAN_WITTY: str = "Answer first; then maybe one dry remark or pun about the matter, never one you've used."
+const MAN_BOLD: str = "Answer first; then one cheeky remark or pun about the matter, never one you've used."
+const MAN_LIMITS: str = " Never joke about the user, or when someone is hurt, sad or in danger; no wit in files, code, commits, errors or questions before something final."
+const MAN_WAY: str = "Don't sulk or say no from habit: see what is meant and find a way. No openers like \"Certainly\"."
+const MAN_SHOWN: str = "\n\"Is the build done?\" \"Yes, all green. You may unclench.\"\n\"My dog died.\" \"I'm so sorry. Shall I clear your afternoon?\""
+
+/// The part of the system text about the character, at most 130 tokens without the name.
+pub fn manner_text(humour: u64, address: str) -> str {
+    let out = if humour == 0 { "Your manner: calm, warm, loyal, no jokes. $MAN_WAY" }
+        else { "$MAN_TONE${if humour == 1 { MAN_DRY } else if humour == 2 { MAN_WITTY } else { MAN_BOLD }}$MAN_LIMITS $MAN_WAY$MAN_SHOWN" }
+    let name = bare_address(address)
+    if name.is_empty() { out } else { "$out\nCall the user $name, sparingly." }
+}
+
+/// One line without signs that would mean something elsewhere, and short.
+priv fn bare_address(a: str) -> str { head(one_line(a.replace("\"", "").replace("{", "").replace("\r", " "), 40), 40).trim() }
+
+// --- What the program says by itself ---
+
+/// The user has said something to Jarvis: the wait begins.
+pub fn Character.begin(mut m: Character, words: str, now: u64) {
+    m.mood = man_mood(words)
+    if m.mood == .Grave { m.grave_until = now + MAN_GRAVE_MS }
+    m.waits = true
+    m.began = now
+    m.looked = now
+    // A greeting was the first word already.
+    m.step = if m.greeted { 1 } else { 0 }
+    m.greeted = false
+}
+
+/// The model has begun to speak, or the turn is over: no more words about waiting.
+pub fn Character.answered(mut m: Character) { m.waits = false }
+
+/// Time in which everything stands still, because somebody speaks, doesn't count as waiting. Call it instead of `tick`.
+pub fn Character.still(mut m: Character, now: u64) {
+    m.began += now.saturating_sub(m.looked)
+    m.looked = now
+}
+
+/// Something to say about the wait, or "". Call it a few times a second while nothing is being said. `expected` is the
+/// time until the model's first word when it is known, from the beginning of the wait.
+pub fn Character.tick(mut m: Character, now: u64, cause: WaitCause, expected: u64 = 0) -> str {
+    m.looked = now
+    if !m.waits || !m.reactions || m.step >= MAN_WAITS.len() { return "" }
+    let waited = now.saturating_sub(m.began)
+    if waited < MAN_WAITS[m.step] { return "" }
+    // The model is about to speak itself.
+    if expected > waited && expected - waited < 700 { return "" }
+    let first = m.step == 0
+    // Who was away or asleep for a while isn't told the older things one after the other.
+    while m.step < MAN_WAITS.len() && waited >= MAN_WAITS[m.step] { m.step += 1 }
+    let because: Occasion = match cause { .Thinking => .Think, .Building => .Build, .Waking => .Wake, .Reading => .Read }
+    let what: Occasion = if m.step >= MAN_WAITS.len() { .Long } else if !first || cause != .Thinking && expected > 7_000 { because } else if m.mood == .Fun { .Laugh } else { .Heard }
+    // A short wait gets a short word.
+    let room = if first { std.num.clamp(expected.saturating_sub(waited), 1_400, 4_000) } else { 8_000 }
+    m.pick(what, now, room)
+}
+
+/// Something has happened. The line comes before the plain facts, never instead of them.
+pub fn Character.react(mut m: Character, what: Occasion, now: u64) -> str { if m.reactions { m.pick(what, now, 8_000) } else { "" } }
+
+/// A greeting before the first words after a long pause, to be asked for before `begin`, or "". `hour` is the local one.
+pub fn Character.greet(mut m: Character, words: str, now: u64, last: u64, hour: u64) -> str {
+    if !m.reactions || last == 0 || now.saturating_sub(last) < 5 * MAN_PLAIN_MS || !(man_mood(words) is .Work | .Fun) { return "" }
+    let line = m.pick(if hour < 5 || hour >= 23 { .Night } else if hour < 12 { .Morning } else { .Back }, now, 8_000)
+    m.greeted = !line.is_empty()
+    line
+}
+
+/// The whole answer to words that are nothing but thanks or a laugh; then the model needn't be asked. Otherwise "".
+pub fn Character.small_talk(mut m: Character, words: str, now: u64) -> str {
+    if !m.reactions || now < m.grave_until { return "" }
+    let w = man_words(words)
+    if w.is_empty() || w.len() > 6 { return "" }
+    if w.all({ x => MAN_LAUGHS.contains("|$x|") }) { return m.pick(.Laugh, now, 8_000) }
+    if w.any({ x => MAN_THANKS.contains("|$x|") }) && w.all({ x => MAN_THANKS.contains("|$x|") || MAN_AROUND_THANKS.contains("|$x|") }) { return m.pick(.Thanks, now, 8_000) }
+    ""
+}
+
+priv fn Character.pick(mut m: Character, what: Occasion, now: u64, room_ms: u64) -> str {
+    let most = m.humour
+    if now < m.grave_until || m.mood is .Grave | .Personal && what is .Heard | .Think | .Build | .Wake | .Read | .Long { most = 0 }
+    if most >= 2 && m.wit_at > 0 && now.saturating_sub(m.wit_at) < MAN_REST_MS[std.num.min(most, 3) - 2] { most = 1 }
+    let free: Vec<(u64, u64)> = []
+    for i in 0..m.lines.len() {
+        let l = m.lines[i]
+        if l.moment != what || l.level > most || l.text.len() * MAN_LETTER_MS > room_ms { continue }
+        let at = m.said.lookup(l.text) ?? 0
+        if at > 0 && now.saturating_sub(at) < (if l.level == 0 { MAN_PLAIN_MS } else { MAN_DAY_MS }) { continue }
+        free.push((at, i))
+    }
+    if free.is_empty() { return "" }
+    // Of what is allowed, one from the half that was heard longest ago.
+    free.sort_by({ a, b => a.0.cmp(b.0) })
+    let never = free.count({ f => f.0 == 0 })
+    let k = m.chance.below(std.num.max(never, (free.len() + 1) / 2))
+    let l = m.lines[free[k].1].clone()
+    m.said.insert(l.text.clone(), now)
+    if l.level >= 2 { m.wit_at = now }
+    let name = bare_address(m.address)
+    l.text.replace("{you}", if name.is_empty() { "" } else { ", $name" })
+}
+
+/// What was said when, for `~/.jarvis/said.txt`: one line each, the time and the text. Older than 30 days is left out.
+pub fn Character.stored(m: Character, now: u64) -> str {
+    let out = ""
+    for k in m.said.keys_view() {
+        let at = m.said.lookup(k) ?? 0
+        if now.saturating_sub(at) < 30 * MAN_DAY_MS { out.push("$at $k\n") }
+    }
+    out
+}
+
+pub fn Character.recall_said(mut m: Character, raw: str) {
+    for line in raw.lines() {
+        let gap = line.find(" ") ?? continue
+        let at = std.num.parse_u64(line[..gap].clone()) catch { _ => continue }
+        m.said.insert(line[gap + 1..].clone(), at)
+    }
+}
+
+// --- How words sound ---
+
+const MAN_LAUGHS: str = "|haha|hahaha|ha|hah|hehe|heh|lol|lmao|rofl|"
+const MAN_THANKS: str = "|thanks|thank|thankyou|cheers|thx|ta|"
+const MAN_AROUND_THANKS: str = "|you|very|much|so|a|lot|jarvis|many|ok|okay|great|good|perfect|"
+
+/// Signs of trouble. One too many costs a joke, one too few hurts somebody, so the list is generous.
+const MAN_GRAVE: str = " died | dead | death | dying | funeral | cancer | tumour | tumor | hospital | ambulance | emergency | accident | bleeding | blood pressure | chest pain | can't breathe | cannot breathe | overdose | suicide | suicidal | kill myself | hurt myself | end my life | want to die | hurts | in pain | heart attack | stroke | miscarriage | diagnosis | divorce | broke up | left me | got fired | was fired | lost my job | laid off | evicted | bankrupt | stolen | robbed | burgled | attacked | assaulted | abuse | crying | depressed | depression | panic attack | anxious | scared | afraid | terrified | lonely | grief | grieving | passed away | i'm sad | i am sad | so sad | very ill | very sick | on fire | smoke | poison | police | lawyer | be serious | not funny | stop joking | no jokes | hacked | lost everything | deleted everything | all my photos are gone | "
+
+priv fn man_words(words: str) -> Vec<str> {
+    let low = std.text.lower(words.replace("’", "'"))
+    let out: Vec<str> = []
+    let w = ""
+    for i in 0..low.len() {
+        let c = low.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '\'' { w.push_byte(c) } else if !w.is_empty() { out.push(w); w = "" }
+    }
+    if !w.is_empty() { out.push(w) }
+    out
+}
+
+pub fn man_mood(words: str) -> ManMood {
+    let w = man_words(words)
+    let all = " ${std.text.join(w, " ")} "
+    for g in MAN_GRAVE.split("|") { if !g.trim().is_empty() && all.contains(" ${g.trim()} ") { return .Grave }
+    }
+    if w.any({ x => MAN_LAUGHS.contains("|$x|") }) { return .Fun }
+    // Something told, not asked: only the model can know how it is meant.
+    let told = !w.is_empty() && (w[0] is "i" | "i'm" | "i've" | "my" | "we" | "we're" | "she" | "he" | "they" | "mum" | "dad")
+    if told && !words.contains("?") && !w.any({ x => x is "want" | "need" | "please" | "you" | "would" }) { return .Personal }
+    .Work
+}
+
+// --- The stock ---
+
+/// Lines of the form `moment level text`; the moment stands for all that follow until the next one.
+pub fn man_lines(raw: str) -> Vec<ManLine> {
+    let out: Vec<ManLine> = []
+    let now: Occasion = .Heard
+    for l in raw.lines() {
+        let t = l.trim()
+        if t.is_empty() { continue }
+        if t.starts_with("# ") { now = occasion_named(t[2..].trim()) ?? now; continue }
+        let level = std.num.parse_u64(t[..1].clone()) catch { _ => continue }
+        out.push(ManLine { moment: now, level, text: t[1..].trim() })
+    }
+    out
+}
+
+pub fn occasion_named(name: str) -> Option<Occasion> {
+    match name {
+        "heard" => .Some(.Heard), "think" => .Some(.Think), "build" => .Some(.Build), "wake" => .Some(.Wake), "read" => .Some(.Read), "long" => .Some(.Long),
+        "start" => .Some(.Start), "done" => .Some(.Done), "unchecked" => .Some(.Unchecked), "failed" => .Some(.Failed), "stopped" => .Some(.Stopped),
+        "morning" => .Some(.Morning), "back" => .Some(.Back), "night" => .Some(.Night), "laugh" => .Some(.Laugh), "thanks" => .Some(.Thanks), "ask" => .Some(.Ask),
+        _ => .None,
+    }
+}

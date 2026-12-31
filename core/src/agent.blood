@@ -5,7 +5,8 @@ namespace jarvis
 @derive(Copy, Eq, Show)
 pub enum Doing { Idle, InLine, Thinking, Writing, Tool, Asking }
 
-pub struct ToolRun { pub call: str, pub name: str, pub began: u64, pub args: str = "{}", pub shown: str = "" }
+/// `key` names the call for the screen. `call` is what the engine calls it, and that may come again in a later answer.
+pub struct ToolRun { pub key: str = "", pub call: str, pub name: str, pub began: u64, pub args: str = "{}", pub shown: str = "" }
 
 pub struct Agent {
     pub id: str

@@ -24,7 +24,7 @@ example `"args": ["--threads", "4"]`.
 
 1. **The core reads it.** Add a line to `TABLE` in `core/src/settings.blood`: key, kind, usual value, range or choices, one sentence. Then use it: `c.set.number("a.b")`, `flag`, `real` or
    `text`. The memory guard gets its values through `Limits` and `limits_of` in `core/src/guard.blood`, the engines through `Model.command` and `Model.environment` in `core/src/models.blood`.
-   Keys that begin with `engine.` or `small.` load that model again (`built_in`, `load_of_setting`).
+   Keys that begin with `engine.` or `small.` load that model again, except those that `built_in` names (`r.restart = ...`).
 2. **The page shows it.** Add an entry to `core/settings.schema.json`, with the same type, usual value and range as in the table. The fields:
 
    | Field | |
@@ -83,6 +83,39 @@ Whether the core sends the sentences of an answer to the voice. Switched off, I 
 - On: sentence by sentence while the answer is written.
 - **Where:** `core/src/core.blood`, `c.set.flag("voice")`
 - **Why this value:** On, because this is an assistant one talks to. Source: the owner's wish: docs/REQUIREMENTS.md, point 1.
+
+### manner.humour
+
+**My humour** · int, usual `2`, from 0 to 3 · counts at once
+
+How much Jarvis jokes: 0 not at all, 1 a dry remark now and then, 2 witty, 3 cheeky. It chooses the sentence about wit in the system text and is the highest level of the lines that the program says by itself.
+
+- **When:** 0 or 1 for a day of concentrated work or with guests in the room.
+- More: better company. Answers get a few words longer, and a small model misses more often than a large one.
+- When somebody is hurt, sad or in danger there is no joke at any level; files, code and error details never hold one.
+- **Where:** `core/src/manner.blood`, `s.number("manner.humour")`
+- **Why this value:** 2, because the owner asked for a sophisticated joker (docs/REQUIREMENTS.md, point 20). How it works: docs/PERSONALITY.md.
+
+### manner.address
+
+**What I call you** · text, usual `""` · counts at once
+
+A name or a title that Jarvis uses now and then, for example "Captain". At most 40 bytes on one line.
+
+- Empty: Jarvis uses no name and never guesses one, nor a "sir" or "madam".
+- **Where:** `core/src/manner.blood`, `s.text("manner.address")`
+- **Why this value:** empty, because only the owner knows how they want to be called. Source: chosen by us: docs/PERSONALITY.md.
+
+### manner.reactions
+
+**I react at once** · bool, usual `true` · counts at once
+
+Small remarks that the program says without the model: that it heard you, why it takes longer, that something is done or has failed, a greeting after a night.
+
+- On: no silence. A model that answers within 0.9 s is not talked over, and no joke comes twice within a day.
+- Off: only answers, questions and errors are spoken.
+- **Where:** `core/src/manner.blood`, `s.flag("manner.reactions")`
+- **Why this value:** on, because the large model may need many seconds for its first word. Source: the owner's wish: docs/REQUIREMENTS.md, point 20.
 
 ### workspace
 
@@ -196,15 +229,15 @@ Goes with every request to Qwen as `reasoning_effort`. Our engine ends the think
 
 ### engine.routing
 
-**How exactly the large model works** · choice, usual `"auto"`, one of `auto`, `exact`, `balanced`, `fast` · counts when Qwen is loaded again, which happens at once if it is loaded
+**How exactly the large model works** · choice, usual `"auto"`, one of `auto`, `exact`, `balanced`, `fast` · counts at once
 
-`--routing`: which experts a token gets. `exact`: all that the model asks for. `fast`: only those in memory, the rest is left out. `balanced`: as fast, but a missing expert with at least 5 % of the token's weight is read. `auto`: fast while the experts in memory cover 95 % of the weight, exact below 92 %. The engine can also change it while it runs (`routing` in `POST /v1/memory`); the core does not use that yet and loads the model again.
+`--routing`: which experts a token gets. `exact`: all that the model asks for. `fast`: only those in memory, the rest is left out. `balanced`: as fast, but a missing expert with at least 5 % of the token's weight is read. `auto`: fast while the experts in memory cover 95 % of the weight, exact below 92 %. A change reaches the running engine between two tokens (`routing` in `POST /v1/memory`).
 
 - **When:** `exact` when the quality of an answer is in doubt. `balanced` for more speed with nearly the same quality.
 - `exact`: nothing is ever left out, and the answers do not depend on the size of the cache. 13 to 18 tokens a second with 2,800 MB (calculated).
 - `balanced`: 20 to 22 (calculated).
 - `fast`: 27, but worse answers when less than about 95 % is in memory: at 91 to 93 % a perplexity of 7.9 to 10.3 instead of 5.3.
-- **Where:** `core/src/models.blood`, `engine.routing`
+- **Where:** `core/src/keeper.blood`, `engine.routing`; at the start `core/src/models.blood`
 - **Why this value:** `auto` is fast only where the author found hardly any loss. Source: speeds calculated, the loss of quality measured by the engine's author on one text, the limit of 95 % is a choice: engine/docs/memory-and-speed.md.
 
 ### model.big
@@ -513,7 +546,7 @@ When macOS writes more than this to the swap each second, the cache goes to its 
 
 ### guard.unpack_mb_s
 
-**Emergency from this much unpacking** · int, usual `800` MB a second, from 50 to 20000 · counts at once · advanced
+**Emergency from this much unpacking** · int, usual `1000` MB a second, from 50 to 20000 · counts at once · advanced
 
 The same emergency when so much is taken out of compressed memory each second.
 
@@ -521,7 +554,7 @@ The same emergency when so much is taken out of compressed memory each second.
 - 50: a change of the browser tab can be enough.
 - 20,000: switched off in practice.
 - **Where:** `core/src/guard.blood`, `l.unpacking`
-- **Why this value:** 800 is a guess that has to be checked on the Mac. Source: chosen by us, not measured; docs/LOAD.md only says that the rate is high when the Mac thrashes.
+- **Why this value:** when programs need twice as long as usual, a compressor of 2,000 MB a second gives back 1,000. Source: calculated from an assumed speed, docs/LOAD.md; to be checked on the Mac.
 
 ### guard.rest_ms
 
@@ -661,15 +694,15 @@ An agent can ask for more time with a command (`timeout`). It never gets more th
 
 ### engine.cache_mib
 
-**Memory for its experts when the Mac is free** · int, usual `3264` MB, from 260 to 65536 · counts when Qwen is loaded again, which happens at once if it is loaded
+**Memory for its experts when the Mac is free** · int, usual `2800` MB, from 260 to 65536 · counts when Qwen is loaded again, which happens at once if it is loaded
 
 The largest size of the cache for Qwen's experts (`--cache-mib`). The guard makes it smaller when others need the memory.
 
-- **When:** Lower it to about 2,800 when you always have a browser open. Raise it with 16 GB or more.
+- **When:** Lower it when you always have a heavy browser open. Raise it with 16 GB or more.
 - 260: 4 to 7 tokens a second (calculated). The engine needs 1.8 GB besides.
-- On 8 GB more than about 3,300 makes macOS swap. All experts together are 7,236 MB, more is never used.
+- On 8 GB 3,264 leaves only 0.4 GB until macOS warns, and more makes it swap. All experts together are 7,236 MB, more is never used.
 - **Where:** `core/src/models.blood`, `engine.cache_mib`
-- **Why this value:** 3,264 is the size with which the author reached 27 tokens a second in about 5 GB. Source: measured by the engine's author on an M1 with 8 GB; the steps are calculated: docs/LOAD.md, "The engine".
+- **Why this value:** 2,800 leaves about 1.1 GB for other programs until macOS warns. The author reached 27 tokens a second with 3,264. Source: measured by the engine's author on an M1 with 8 GB; the room is calculated: docs/LOAD.md, "Thresholds for the guard".
 
 ### engine.context
 
@@ -783,11 +816,11 @@ These belong to the Mac app, not to the core. They are kept in the app's own set
 
 ## Not connected yet
 
-Keys that are in the table without an effect, and values that would be worth a setting. None of the lines were tried. When one is connected, move it to its group above.
+Values that would be worth a setting. None of the lines were tried. When one is connected, move it to its group above.
 
 In the core:
 
-- `helpers.direct_messages`: in the table, no effect. The tool `ask` of a helper only knows `main` and `user` (`tools_of` in `core/src/prompt.blood`, `ask_to` in `core/src/jobs.blood` and `core/src/journal.blood`). It has to be built first; until then the key should leave the table, because the page shows every key of the table.
+- `helpers.direct_messages`, off: helpers may write to each other. The tool `ask` of a helper only knows `main` and `user` (`tools_of` in `core/src/prompt.blood`, `ask_to` in `core/src/jobs.blood` and `core/src/journal.blood`). It has to be built first and is not in the table.
 - `memory.learn_after_s`: 300, from 30 to 86400: after so much quiet I read the day's talk and learn from it. In `core/src/remember.blood`, `tend_memory`: compare with `c.number_or("memory.learn_after_s", 300) * 1000` instead of `c.learn_after`, unless `JARVIS_TEST_LEARN_MS` is set.
 - `memory.question_fit`: 0.35, from 0 to 1, and `memory.statement_fit`, 0.72: how well a line from the memory has to fit to a question, and to anything else. In `core/src/base.blood`, `write_base`, two more fields of `MemoryLimits`: `question: c.set.real("memory.question_fit"), statement: c.set.real("memory.statement_fit")`.
 - `plugins.idle_s`: 300, from 10 to 86400: a plugin ends after so long without use. `plugins.start_s`, 30, from 5 to 600: how long it may take to start. `plugins.result_lines`, 150, and `plugins.result_bytes`, 6000: how much of a result the model reads. In `core/src/main.blood`, where `Plugins.open` is called: `PluginLimits { idle_ms: p.set.number("plugins.idle_s") * 1000, start_ms: p.set.number("plugins.start_s") * 1000, lines: p.set.number("plugins.result_lines"), bytes: p.set.number("plugins.result_bytes") }`. They then count from the next start of Jarvis.

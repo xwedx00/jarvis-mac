@@ -72,7 +72,7 @@ test "months that are over get an index, and a damaged one is made anew" {
         d.add(.You, "Ilse plays the oboe", clock_at("2026-01-10 08:00"))?
         d.add(.You, "Ilse sold the oboe", clock_at("2026-02-10 08:00"))?
         assert d.is_behind()
-        assert !d.tend()
+        while d.tend() {}
         d.add(.You, "Ilse wants the oboe back", clock_at("2026-03-10 08:00"))?
         while d.tend() {}
         let all: Vec<str> = ["Ilse plays the oboe", "Ilse sold the oboe", "Ilse wants the oboe back"]
@@ -146,5 +146,63 @@ test "a long text is found by its last words" {
         let hits = days_found(mut d, ["marzipan"], "2026-04-01")
         assert hits.len() == 1
         assert hits[0].ends_with("marzipan.") && hits[0].len() < 700
+    }
+}
+
+/// A month with so much talk that it takes several steps.
+priv fn full_month(entries: u64) needs { std.sys.Fs } {
+    let words: Vec<str> = ["oboe", "marzipan", "ladder", "harbour", "violet", "engine", "piano", "copper", "window", "rowing"]
+    let first = clock_at("2026-01-01").day
+    for day in 0i64..28 {
+        let text = "# day\n\n"
+        for e in 0..entries {
+            let n = day.to_u64() * 31 + e * 7
+            text.push("${clock_text(e % 1440)} you: ${words[n % 10]} number$n ${words[(n / 3) % 10]} and ${words[(n / 7) % 10]} once more, with a few words to fill the line\n")
+        }
+        std.sys.Fs.write("/m/days/${day_text(first + day)}.md", std.bytes.of_str(text)) ?? ()
+    }
+}
+
+test "an index made in steps finds exactly what stands in the files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m/days")?
+        full_month(300)
+        std.sys.write_text("/m/days/2026-01-29.md", "")?
+        let e = Days.open("/m", clock_at("2026-02-10").day)
+        let steps: u64 = 1
+        while e.tend() { steps += 1 }
+        assert steps > 6
+        assert is_whole(std.sys.Fs.read("/m/index/2026-01.idx")?)
+        let all: Vec<str> = []
+        for day in e.all_days() { for x in e.entries(day) { all.push(x.text.clone()) } }
+        for word in ["oboe", "marzipan", "rowing", "once", "number7", "number500", "line"] {
+            let there = [x.clone() for x in all if " $x ".contains(" $word ")]
+            there.sort()
+            assert days_found(mut e, [word.clone()], "2026-02-10") == there
+        }
+        assert e.count() == 28 * 300
+        assert !Days.open("/m", clock_at("2026-02-10").day).is_behind()
+    }
+}
+
+test "a day that changes while its month is made begins the month again" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m/days")?
+        full_month(300)
+        let e = Days.open("/m", clock_at("2026-02-10").day)
+        for _ in 0..3 { assert e.tend() }
+        std.sys.write_text("/m/days/2026-01-01.md", "# 2026-01-01\n\n08:00 you: a zeppelin over the town\n")?
+        while e.tend() {}
+        assert days_found(mut e, ["zeppelin"], "2026-02-10") == ["a zeppelin over the town"]
+        assert e.count() == 27 * 300 + 1
+        // The same for something that is cut out in the middle of the work.
+        std.sys.Fs.remove("/m/index/2026-01.idx")?
+        let f = Days.open("/m", clock_at("2026-02-10").day)
+        for _ in 0..3 { assert f.tend() }
+        let day = clock_at("2026-01-01").day
+        f.cut(day, f.entries(day))?
+        while f.tend() {}
+        assert days_found(mut f, ["zeppelin"], "2026-02-10").is_empty()
+        assert is_whole(std.sys.Fs.read("/m/index/2026-01.idx")?)
     }
 }

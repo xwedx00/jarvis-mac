@@ -2,7 +2,7 @@
 """Fixed tasks for the real program with a real model behind it, each checked by a program, not by a model.
 Development only; needs Python, and Node for three of the tasks.
 
-    real_model.py PATH_TO_JARVIS --engine http://127.0.0.1:8080 [--only WORD ...] [--seconds 180] [--times 1] [--out FILE.json]
+    real_model.py PATH_TO_JARVIS --engine http://127.0.0.1:8080 [--only WORD ...] [--seconds 180] [--longest 0] [--times 1] [--out FILE.json]
     real_model.py --compare BEFORE.json AFTER.json
 
 The engine has to run already. Each task gets a fresh home and the same workspace path, so an engine that reuses what it
@@ -345,10 +345,10 @@ second_turn.task["play"] = then_stop
 
 # --- Running them ---
 
-def run(t, binary, engine, root, seconds, settings):
+def run(t, binary, engine, root, seconds, settings, longest=0):
     j = Jarvis(binary, engine, root, settings, t["seed"])
     if t["allow"]: j.allow = t["allow"]
-    began, limit = time.time(), max(seconds, t["seconds"] or 0)
+    began, limit = time.time(), min(max(seconds, t["seconds"] or 0), longest or 1_000_000)
     try:
         if t["play"]: m, ended = t["play"](j, t, limit)
         else:
@@ -394,6 +394,7 @@ def main():
     p.add_argument("--engine", default="http://127.0.0.1:8080")
     p.add_argument("--only", nargs="*", default=[])
     p.add_argument("--seconds", type=int, default=180, help="for each task; some have more")
+    p.add_argument("--longest", type=int, default=0, help="no task gets more seconds than this, whatever it says itself")
     p.add_argument("--times", type=int, default=1)
     p.add_argument("--settings", default="{}", help="JSON for settings.json")
     p.add_argument("--dir", help="where home and workspace lie; the same place each time lets the engine reuse the system text")
@@ -408,7 +409,7 @@ def main():
     for _ in range(a.times):
         for t in TASKS:
             if a.only and not any(w in t["name"] for w in a.only): continue
-            try: r = run(t, os.path.abspath(a.jarvis), a.engine, root, a.seconds, json.loads(a.settings))
+            try: r = run(t, os.path.abspath(a.jarvis), a.engine, root, a.seconds, json.loads(a.settings), a.longest)
             except (RuntimeError, AssertionError, OSError) as e: r = {"name": t["name"], "ok": False, "fault": f"the program: {e}", "seconds": 0, "turns": 0, "read": 0, "reused": 0, "wrote": 0, "tools": [], "bad_calls": []}
             rows.append(r)
             show(r)

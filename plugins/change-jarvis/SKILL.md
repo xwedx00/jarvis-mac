@@ -14,10 +14,10 @@ First decide what it is:
 ## A plugin
 
 1. `jarvis plugins new NAME program` writes one that works to `~/.jarvis/plugins/NAME`. Instead of `program`: `skill` for instructions, `mcp` for a server.
-2. Change `plugin.json` (`about`, `tools`, `may`) and the file beside it. Ask for as little in `may` as it needs: `write` names folders, `net` is the network, `apps` other apps.
+2. Change `plugin.json` (`about`, `tools`, `may`) and the file beside it. Ask for as little in `may` as it needs: `write` names folders, `net` is the network, `apps` other apps. With `net` it sees only its own files; `reads` names more, such as `"workspace"`.
 3. `jarvis plugins check NAME` says what is wrong. Repeat until it says `ok`.
 4. `jarvis plugins use NAME.TOOL '{"field": "value"}'` calls it as you would. Look at what comes back.
-5. It works from now on, without a restart: `use {name: "NAME"}`. Its first use asks the user. Tell them in one sentence what it does.
+5. It works from now on, without a restart: `use {name: "NAME"}`. Its first use asks the user, and so does the first one after each change of its files. Tell them in one sentence what it does or what you changed.
 
 Everything about plugins is in `docs/PLUGINS.md` of the source.
 

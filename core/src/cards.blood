@@ -39,7 +39,8 @@ pub fn Core.look_at(c: Core, ref: str) -> Result<(str, Vec<u8>), str> needs { Wo
         return .Ok(("text/plain; charset=utf-8", std.bytes.of_str("${x.text}\n\n${x.note}\n\n${if x.check.is_empty() { "" } else { "$$ ${x.check}\n" }}${x.evidence}\n")))
     }
     if !c.cards.any({ k => k.open is .Some(o) && o.ref == ref }) { return .Err("no card shows that") }
-    let st = std.sys.Fs.stat(ref) ?? return .Err("it isn't there any more")
+    let path = if ref.starts_with("/") { ref.clone() } else { "${c.set.text("workspace")}/$ref" }
+    let st = std.sys.Fs.stat(path) ?? return .Err("it isn't there any more")
     if !(st.kind is .File) || st.len > 5_242_880 { return .Err("it can't be shown here") }
-    .Ok((type_of(ref), std.sys.Fs.read(ref) ?? []))
+    .Ok((type_of(path), std.sys.Fs.read(path) ?? []))
 }

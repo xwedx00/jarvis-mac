@@ -60,6 +60,7 @@ pub fn remove_plugin(w: PluginPlaces, p: Plugin) -> str needs { World } {
     change_notes(w.dir) { mut n =>
         n.off.retain { x => x != p.name }
         n.wider.retain { x => x.0 != p.name }
+        n.reads.retain { x => x.0 != p.name }
         let _ = n.yes.remove(p.name)
         let _ = n.source.remove(p.name)
     }
@@ -181,8 +182,10 @@ priv fn settle_plugin(w: PluginPlaces, from: str, folder: str, flags: Vec<str>) 
     if p.kind == .Skill { out_line("It is ready."); return "" }
     if flags.contains("--ask-later") { return "" }
     if !flags.contains("--yes") && !person_says_yes("Allow this?") { out_line("It is there, but may not start yet. Its first use asks again."); return "" }
+    p.code = p.code_places(w)
+    let seal = "${p.wish_seal()}.${seal_of(p.code, true)}"
     out_line("It is ready.")
-    change_notes(w.dir) { mut n => n.yes.insert(name.clone(), short_hash(p.wishes())) }
+    change_notes(w.dir) { mut n => n.yes.insert(name.clone(), seal.clone()) }
 }
 
 priv fn person_says_yes(question: str) -> bool needs { World } {

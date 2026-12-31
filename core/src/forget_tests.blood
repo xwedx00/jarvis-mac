@@ -1,0 +1,9 @@
+namespace jarvis
+
+test "a text is found again whatever stands around its words" {
+    let gone: Vec<str> = [bare_words(std.bytes.of_str("My locker code is 4471.")), bare_words(std.bytes.of_str("tea"))]
+    for t in ["{\"text\":\"my locker\\ncode is \\\"4471\\\"\"}", "I like Tea!", "MY LOCKER CODE IS 4471"] { assert holds_one(bare_words(std.bytes.of_str(t)), gone) }
+    for t in ["instead", "code is 44712", ""] { assert !holds_one(bare_words(std.bytes.of_str(t)), gone) }
+    assert bare_words([]) == " "
+    assert codes_in("code 4471-heron, since 2026-12-31, room 12, tel 0300 1234567") == ["4471", "0300", "1234567"]
+}

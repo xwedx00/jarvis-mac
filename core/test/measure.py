@@ -10,7 +10,7 @@ def resident(pid):
     with open(f"/proc/{pid}/status") as f: return next(int(l.split()[1]) / 1024 for l in f if l.startswith("VmRSS"))
 
 
-r = Run([{"agent": "main", "when": "many", "calls": [call("helper", job=f"job {n}") for n in range(6)]}, {"agent": "main", "when": "", "text": "Fine, thank you. " * 5, "once": False},
+r = Run([{"agent": "main", "when": "many", "calls": [call("helper", job=f"job {n}") for n in range(6)]}, {"agent": "main", "when": "", "text": "Fine, thank you. " + "".join(f"This is thing {n}. " for n in range(8)), "once": False},
          {"agent": "helper", "when": "job", "text": "Working. " * 40, "slow": 0.01, "calls": [call("shell", command="seq 1 20000; sleep 6")], "once": False},
          {"agent": "helper", "when": "", "calls": [call("finish", ok=True, note="n")], "once": False}], {"mode": "auto", "max_agents": 7})
 print(f"binary               {os.path.getsize(e2e.JARVIS) / 1e6:6.1f} MB")

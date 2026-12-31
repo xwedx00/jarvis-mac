@@ -1,0 +1,17 @@
+namespace jarvis
+
+test "a hand-over is short and holds what matters" {
+    assert past_text([], []).is_empty()
+    let state: Vec<str> = []
+    for i in 0..30u64 { state.push("j$i (running): compare the quotes of the painters and say which one is the cheapest, with all paths") }
+    let long = ""
+    for _ in 0..400u64 { long.push("a word and ") }
+    let said: Vec<(str, str)> = [("user", "Compare the three quotes"), ("Jarvis", long.clone()), ("user", "Leave out the second"), ("Jarvis", long)]
+    let t = past_text(state, said)
+    assert t.len() <= PAST_BYTES && t.contains("j0 (running)") && t.contains(" more") && t.contains("Leave out the second") && t.contains("Compare the three")
+}
+
+test "the report about a command" {
+    let body = "{\"data\":[{\"text\":${q("<background-result kind=\"shell\" id=\"sh_1\" state=\"completed\" command=\"make >log\">\nBUILD \"OK\"\nline\n</background-result>")}}]}"
+    assert report_in(body, "sh_1") == .Some("BUILD \"OK\"\nline") && report_in(body, "sh_2") == .None
+}

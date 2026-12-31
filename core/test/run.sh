@@ -11,3 +11,4 @@ nice -n 10 "$blood" check
 nice -n 10 "$blood" test
 [ $# -gt 0 ] && binary=$1 || binary=$("$root/scripts/build_core.sh" --dev | tail -1)
 nice -n 10 python3 -I "$here/e2e.py" "$binary"
+nice -n 10 python3 -I "$here/e2e_jobs.py" "$binary"

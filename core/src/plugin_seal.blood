@@ -1,0 +1,102 @@
+namespace jarvis
+
+// The user's yes to a plugin holds for what it wanted and for what its files were. Both are in its seal. When a file that it runs
+// changes, whoever did that, the next start asks again. What a plugin stores isn't part of it: that lies in `plugin-data`.
+
+/// The most that is read for a seal, and the most files. Of what goes beyond the first, size and time count.
+const SEAL_BYTES: u64 = 67_108_864
+const SEAL_FILES: u64 = 20_000
+
+priv struct Sealing { hash: std.crypto.Sha256, files: u64 = 0, bytes: u64 = 0, read: bool }
+
+/// Takes in a file or folder. With `read` what is in the files, else only what a change of them can't hide: the system sets the
+/// time of the last change itself.
+priv fn Sealing.take(mut s: Sealing, path: str, name: str, deep: u64) needs { std.sys.Fs } {
+    if s.files > SEAL_FILES || deep > 16 { s.files = SEAL_FILES + 1; return }
+    s.hash.update(std.bytes.of_str("$name\0"))
+    let real = link_free(path)
+    // Where a link leads counts, too.
+    if real != path { s.hash.update(std.bytes.of_str("$real\0")) }
+    let st = std.sys.Fs.stat(real) ?? { s.hash.update(b"gone\0"); return }
+    if st.kind is .Dir {
+        let names = [e.name.clone() for e in std.sys.Fs.list(real) ?? [] if !(e.name is ".git" | ".DS_Store")]
+        names.sort()
+        for n in names { s.take("$real/$n", n, deep + 1) }
+        s.hash.update(b"end\0")
+        return
+    }
+    if !(st.kind is .File) { return }
+    s.files += 1
+    s.bytes += st.len
+    if s.read && s.bytes <= SEAL_BYTES {
+        if (try std.sys.Fs.read(real)).ok() is .Some(b) { s.hash.update(std.bytes.of_str("${b.len()} ${st.mode & 0o111}\0")); s.hash.update(b); return }
+    }
+    s.hash.update(std.bytes.of_str("${st.len} ${st.inode} ${st.changed.ns}\0"))
+}
+
+/// The seal of files and folders, or "" when there are too many to watch over.
+pub fn seal_of(places: Vec<str>, read: bool) -> str needs { std.sys.Fs } {
+    let s = Sealing { hash: std.crypto.Sha256.new(), read }
+    for p in places { s.take(p, p, 0) }
+    if s.files > SEAL_FILES { "" } else { std.enc.hex_32(s.hash.finish())[..32].clone() }
+}
+
+/// What it wants, with the values that it is given: one of them can be what is run.
+pub fn Plugin.wish_seal(p: Plugin) -> str { short_hash("${p.wishes()}\n${pairs_text(p.env)}\n${pairs_text(p.headers)}\n${p.cwd}") }
+
+// --- Which files it runs ---
+
+/// Folders that hold so much else that only the one file in them counts.
+priv fn is_broad(folder: str, w: PluginPlaces) -> bool {
+    let named = ["", "/Desktop", "/Documents", "/Downloads", "/.local/bin", "/bin", "/.config"]
+    folder.split("/").len() <= 2 || folder == w.workspace || folder == w.dir || named.any({ n => folder == "${w.home}$n" }) || is_system(folder)
+}
+
+/// What belongs to the system or to a package manager. It isn't watched over.
+priv fn is_system(path: str) -> bool { ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/nix", "/System", "/Library", "/dev"].any { s => is_inside(path, s) } }
+
+/// The folder that belongs to a program file, or the file alone.
+priv fn home_of_code(file: str, w: PluginPlaces) -> str {
+    // A package needs those that lie beside it.
+    if file.contains("/node_modules/") { return file.split("/node_modules/")[0].clone() }
+    let folder = std.path.parent(file) ?? file.clone()
+    if is_broad(folder, w) { file.clone() } else { folder }
+}
+
+/// Whether an argument that is a folder holds the program, and not what it should work with: `uv --directory X`, `node X`.
+priv fn Plugin.is_code_folder(p: Plugin, k: u64, folder: str) -> bool needs { std.sys.Fs } {
+    let told = k == 1 || p.command[k - 1] is "--directory" | "--project" | "--dir" | "--cwd" | "-C" | "--prefix"
+    told && ["package.json", "pyproject.toml", "__main__.py", "index.js"].any { f => std.sys.Fs.exists("$folder/$f") ?? false }
+}
+
+/// The folders among the arguments of a server that it should work with.
+pub fn Plugin.folders_given(p: Plugin, w: PluginPlaces) -> Vec<str> needs { World } {
+    let out: Vec<str> = []
+    for k in 1..p.command.len() {
+        let a = p.command[k]
+        if !(a.starts_with("/") || a.starts_with("~/")) { continue }
+        let path = path_from(a, p.cwd, w.home)
+        if is_folder(path) && !p.is_code_folder(k, path) { out.push(path) }
+    }
+    out
+}
+
+/// All that is its own program: its folder, and the files that its command names.
+pub fn Plugin.code_places(p: Plugin, w: PluginPlaces) -> Vec<str> needs { World } {
+    let out: Vec<str> = []
+    if !p.dir.is_empty() { out.push(link_free(p.dir)) }
+    if !p.entry.is_empty() { out.push(if is_folder(p.entry) && !p.entry.contains("/node_modules/") { link_free(p.entry) } else { home_of_code(link_free(p.entry), w) }) }
+    for k in 0..p.command.len() {
+        let path = path_from(p.command[k], p.cwd, w.home)
+        if k == 0 && !p.command[0].contains("/") { continue }
+        // A link is followed also when nothing is at its end, so that has to be asked by itself.
+        if !(std.sys.Fs.exists(path) ?? false) { continue }
+        let real = link_free(path)
+        if is_system(real) || real == "/" { continue }
+        if !is_folder(real) { out.push(home_of_code(real, w)) } else if p.is_code_folder(k, real) { out.push(real) }
+    }
+    // One that lies in another is there already.
+    let alone: Vec<str> = []
+    for x in out { if !alone.any({ y => is_inside(x, y) }) { alone.push(x.clone()) } }
+    alone
+}

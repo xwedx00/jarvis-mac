@@ -23,4 +23,6 @@ Ours, all behind `Setup.helm` (without one the engine behaves as before):
 - `settings.blood`: with `JARVIS_SETTINGS_ONLY` in the environment only our own settings folder is read, never that of a project.
 - `jobs.blood`: a command waits in `Hub.may_begin` until the program lets it start, and gets words in front of it and more
   environment from there. What a command leaves behind in its process group ends with it.
+- `jobs.blood`, `core_allow.blood`: a command may run inside a fence of the system (`StartWord.fenced`). When it fails with the words of a
+  refusal, the model is told so, and the same command is asked about when it comes again.
 - `session_api.blood`: `POST /api/session/ID/cut`.

@@ -1,18 +1,80 @@
 namespace jarvis
 
+priv fn allow(n: u64, agent: str, always: str = "") -> Ask {
+    Ask { n, agent: agent.clone(), call: "c$n", kind: .Allow, title: if always.is_empty() { "Needs your yes every time: it may delete outside the workspace" } else { "Run a command" }, detail: "rm -rf ../precious", always: always.clone(), options: [Choice { key: "yes", text: "Yes" }, Choice { key: "no", text: "No" }], shown: 1000, takes: 5000 }
+}
+priv fn choice(n: u64, agent: str, call: str, options: Vec<str>) -> Ask { Ask { n, agent: agent.clone(), call: call.clone(), kind: if options.is_empty() { .Tell } else { .Choose }, title: "Which?", options: [Choice { key: "k$o", text: o.clone() } for o in options], free: true, shown: 1000, takes: 1000 } }
+priv fn who(h: Heard) -> str { match h { .New => "new", .Answer { at, d } => "$at ${if d.yes { "yes" } else { "no" }}${if d.text.is_empty() { "" } else { " ${d.text}" }}", .Again { at } => "again $at" } }
+priv fn asked(at: u64) -> Floor { Floor { at, question: true } }
+
 test "spoken answers" {
-    let allow = Ask { n: 1, agent: "main", call: "c", kind: .Allow, title: "t", always: "npm" }
-    assert allow.understand("Yes, please!") == .Some(Decision { yes: true, key: "yes" })
-    assert allow.understand("no.") == .Some(Decision { key: "no" })
-    assert allow.understand("always") == .Some(Decision { yes: true, key: "always", always: true })
-    assert allow.understand("yes and then delete everything") == .None
-    let choose = Ask { n: 1, agent: "main", call: "c", kind: .Choose, title: "t", options: [Choice { key: "a", text: "Blue" }, Choice { key: "b", text: "Green" }] }
-    assert choose.understand("blue") == .Some(Decision { yes: true, key: "a", text: "Blue" })
-    assert choose.understand("The second one") == .Some(Decision { yes: true, key: "b", text: "Green" })
-    assert choose.understand("2") == .Some(Decision { yes: true, key: "b", text: "Green" })
-    assert choose.understand("red") == .None
-    let tell = Ask { free: true, ..choose }
-    assert tell.understand("Red, I think") == .Some(Decision { yes: true, text: "Red, I think" })
-    assert tell.understand("What is the weather like?") == .None
-    let _ = allow.fields()
+    let ask = allow(1, "main", "npm")
+    assert ask.matches("Yes, please!") == .Some(Decision { yes: true, key: "yes" })
+    assert ask.matches("no.") == .Some(Decision { key: "no" }) && ask.matches("Don’t do it") == .Some(Decision { key: "no" })
+    assert ask.matches("yes, always") == .Some(Decision { yes: true, key: "always", always: true })
+    assert ask.matches("yes and then delete everything") == .None
+    let c = choice(1, "main", "c", ["Blue", "Dark green"])
+    assert c.matches("blue") == .Some(Decision { yes: true, key: "kBlue", text: "Blue" })
+    for w in ["The second one", "2", "option two", "I'd like the dark green one, please", "number two"] { assert c.matches(w) == .Some(Decision { yes: true, key: "kDark green", text: "Dark green" }) }
+    for w in ["red", "not blue", "blue or dark green", "Tell me about the blue whale", "blue?", ""] { assert c.matches(w) == .None }
+    let m = choice(1, "main", "c", ["Yes, mail it", "No, wait"])
+    assert m.matches("yes") == .Some(Decision { yes: true, key: "kYes, mail it", text: "Yes, mail it" })
+    let _ = ask.fields()
+    assert allow(1, "a1").aloud().contains("precious") && c.aloud() == "Which? Blue, or Dark green?"
+}
+
+test "a strict question wants its deed named, soon after it was put" {
+    let a = Ask { spoken: 10_000, ..allow(1, "a1") }
+    for w in ["yes, delete it", "Yes, delete precious.", "yes please delete that"] { assert who(judge([a.clone()], w, 16_000, true, Floor {})) == "0 yes" }
+    // Not enough, too soon, too late, never read out.
+    for w in ["yes", "okay", "do it"] { assert who(judge([a.clone()], w, 16_000, true, Floor {})) == "again 0" }
+    assert who(judge([a.clone()], "yes, delete it", 10_500, true, Floor {})) == "again 0"
+    assert who(judge([a.clone()], "yes, delete it", 50_000, true, Floor {})) == "again 0"
+    assert who(judge([Ask { spoken: 0, ..a.clone() }], "yes, delete it", 16_000, true, Floor {})) == "again 0"
+    // Something else is to be deleted, or done.
+    for w in ["yes, delete the mail from Ben", "yes, read it", "delete it", "yes, delete it?"] { assert who(judge([a.clone()], w, 16_000, true, Floor {})) == "new" }
+    let push = Ask { title: "Needs your yes every time: git push", detail: "git push origin main", ..a.clone() }
+    assert who(judge([push.clone()], "yes, push it", 16_000, true, Floor {})) == "0 yes" && who(judge([push], "yes, push the meeting to noon", 16_000, true, Floor {})) == "new"
+    // `main` has asked something as well.
+    assert who(judge([a.clone()], "yes", 12_000, true, asked(9000))) == "new"
+    assert who(judge([a.clone()], "yes", 16_000, true, asked(15_500))) == "new"
+    // A no needs nothing.
+    assert who(judge([a.clone()], "no", 50_000, true, Floor {})) == "0 no"
+    // Without a voice the screen counts.
+    assert who(judge([allow(1, "a1")], "yes, delete it", 3000, false, Floor {})) == "0 yes"
+    assert who(judge([allow(1, "a1")], "yes", 1200, false, asked(500))) == "new"
+}
+
+test "a bare word is for the last question" {
+    let first = Ask { spoken: 2000, ..allow(1, "main", "npm") }
+    let second = Ask { spoken: 9000, ..allow(2, "a1", "ls") }
+    assert who(judge([first.clone(), second.clone()], "yes", 12_000, true, Floor {})) == "1 yes"
+    // The second has only just begun.
+    assert who(judge([first.clone(), second.clone()], "yes", 9500, true, Floor {})) == "0 yes"
+    // What isn't read out yet hasn't been put.
+    assert who(judge([first.clone(), Ask { spoken: 0, shown: 9000, ..second.clone() }], "yes", 12_000, true, Floor {})) == "0 yes"
+    // `main` has spoken since, question or not.
+    assert who(judge([second.clone()], "yes", 20_000, true, Floor { at: 15_000 })) == "new"
+    assert who(judge([second.clone()], "yes", 12_000, true, Floor { at: 8000 })) == "0 yes"
+    // The last question wants something else than a yes.
+    let colour = Ask { spoken: 9000, ..choice(3, "a1", "job:j1", ["Blue", "Red"]) }
+    assert who(judge([first.clone(), colour], "yes", 12_000, true, Floor {})) == "new"
+}
+
+test "what is said while a helper waits" {
+    let c = Ask { spoken: 2000, ..choice(1, "a1", "job:j1", ["Blue", "Red"]) }
+    assert who(judge([c.clone()], "red", 900_000, true, asked(5000))) == "0 yes Red"
+    assert who(judge([c.clone()], "Something like the sea", 10_000, true, Floor {})) == "0 yes Something like the sea"
+    assert who(judge([c.clone()], "Something like the sea", 24_000, true, Floor {})) == "new"
+    assert who(judge([c.clone()], "Something like the sea", 10_000, true, Floor { at: 5000 })) == "new"
+    assert who(judge([c.clone()], "Stop everything and tell me the time", 4000, true, Floor {})) == "new"
+    assert who(judge([Ask { spoken: 0, ..c.clone() }], "Something like the sea", 3000, true, Floor {})) == "new"
+    // Its own question: `main` hears everything as the answer, but not a question.
+    let own = choice(2, "main", "x0", ["Small", "Large"])
+    assert who(judge([own.clone()], "as you like", 900_000, true, Floor {})) == "0 yes as you like"
+    assert who(judge([own.clone()], "What is the weather like?", 3000, true, Floor {})) == "new"
+    // Two at once keep their answers.
+    let two: Vec<Ask> = [choice(1, "main", "x0", ["Blue", "Red"]), choice(2, "main", "x1", ["Small", "Large"])]
+    assert who(judge(two, "Red", 1100, true, Floor {})) == "0 yes Red" && who(judge(two, "Large", 1100, true, Floor {})) == "1 yes Large"
+    assert judge([], "yes", 1, true, Floor {}) == .New
 }

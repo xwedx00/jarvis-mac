@@ -12,11 +12,14 @@ pub enum PluginKind { Skill, Mcp, OpenCode, Program }
 
 pub fn PluginKind.word(k: PluginKind) -> str { match k { .Skill => "skill", .Mcp => "mcp", .OpenCode => "opencode", .Program => "program" } }
 
-/// What a plugin says it may do. All of them may read the user's files, except the protected ones.
+/// What a plugin says it may do. One that uses the network sees only its own files and what `reads` names. One without may
+/// read what the user can read. Neither ever sees the protected folders.
 @derive(Eq, Show)
 pub struct PluginMay {
     /// Folders it writes in, besides the one that is its own.
     pub write: Vec<str> = []
+    /// Folders that one with the network reads, too. `workspace` stands for the one that is worked in.
+    pub reads: Vec<str> = []
     pub net: bool = false
     /// Whether it may control other apps of the Mac.
     pub apps: bool = false
@@ -53,6 +56,11 @@ pub struct Plugin {
     /// Whether `tools` is what it has: from its description, or because it was asked before.
     pub known: bool = false
     pub may: PluginMay = PluginMay {}
+    /// The files and folders that it runs, as `code_places` finds them.
+    pub code: Vec<str> = []
+    /// Folders that the user allowed later, beyond what it says.
+    pub more_write: Vec<str> = []
+    pub more_read: Vec<str> = []
     /// Whether it is started for each call, with the call as its last argument, and what it prints is the answer.
     pub once: bool = false
     pub seconds: u64 = 60
@@ -69,10 +77,12 @@ pub struct Plugin {
 /// What is kept about plugins in `~/.jarvis/plugins.json`.
 pub struct PluginNotes {
     pub off: Vec<str> = []
-    /// What the user has allowed for good: the plugin, and the print of what it wanted then.
+    /// What the user has allowed for good: the plugin, and the seal of what it wanted and what its files were then.
     pub yes: Map<str, str> = Map.new()
     /// Folders beyond what a plugin says it may write in.
     pub wider: Vec<(str, str)> = []
+    /// The same for reading.
+    pub reads: Vec<(str, str)> = []
     /// How often each was used. It decides who is named at the start when there are many.
     pub used: Map<str, u64> = Map.new()
     /// Where those came from that were added by command.
@@ -93,18 +103,29 @@ pub fn read_notes(raw: str) -> PluginNotes {
     for (key, value) in texts_by_name(v, "yes") { n.yes.insert(key.clone(), value.clone()) }
     for (key, value) in texts_by_name(v, "source") { n.source.insert(key.clone(), value.clone()) }
     if v.get_view("used") is .Some(u) { for k in engine.fields_of(u) { n.used.insert(k.clone(), ocb.num_at(u, k)) } }
-    if v.get_view("wider") is .Some(w) { for k in engine.fields_of(w) { for path in ocb.texts_at(w, k) { n.wider.push((k.clone(), path.clone())) } } }
+    n.wider = folders_by_name(v, "wider")
+    n.reads = folders_by_name(v, "reads")
     n
+}
+
+priv fn folders_by_name(v: std.json.Value, field: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if v.get_view(field) is .Some(w) { for k in engine.fields_of(w) { for path in ocb.texts_at(w, k) { out.push((k.clone(), path.clone())) } } }
+    out
+}
+
+priv fn folders_json(all: Vec<(str, str)>) -> str {
+    let names: Vec<str> = []
+    for w in all { if !names.contains(w.0) { names.push(w.0.clone()) } }
+    let rows = ["${q(name)}:${q_list([w.1.clone() for w in all if w.0 == name])}" for name in names]
+    "{${std.text.join(rows, ",")}}"
 }
 
 pub fn PluginNotes.json(n: PluginNotes) -> str {
     let yes = ["${q(k)}:${q(n.yes.lookup(k) ?? "")}" for k in n.yes.keys_view()]
     let source = ["${q(k)}:${q(n.source.lookup(k) ?? "")}" for k in n.source.keys_view()]
     let used = ["${q(k)}:${n.used.lookup(k) ?? 0}" for k in n.used.keys_view()]
-    let names: Vec<str> = []
-    for w in n.wider { if !names.contains(w.0) { names.push(w.0.clone()) } }
-    let wider = ["${q(name)}:${q_list([w.1.clone() for w in n.wider if w.0 == name])}" for name in names]
-    "{\n  \"off\": ${q_list(n.off)},\n  \"yes\": {${std.text.join(yes, ",")}},\n  \"wider\": {${std.text.join(wider, ",")}},\n  \"source\": {${std.text.join(source, ",")}},\n  \"used\": {${std.text.join(used, ",")}}\n}\n"
+    "{\n  \"off\": ${q_list(n.off)},\n  \"yes\": {${std.text.join(yes, ",")}},\n  \"wider\": ${folders_json(n.wider)},\n  \"reads\": ${folders_json(n.reads)},\n  \"source\": {${std.text.join(source, ",")}},\n  \"used\": {${std.text.join(used, ",")}}\n}\n"
 }
 
 /// Changes the notes on disk. The file is locked meanwhile, because the command line changes it, too.
@@ -246,7 +267,9 @@ pub fn find_plugins(w: PluginPlaces, notes: PluginNotes) -> Vec<Plugin> needs { 
     for p in late { add_plugin(mut all, p.clone()) }
     for p in mut all {
         if notes.off.contains(p.name) { p.off = true }
-        for x in notes.wider { if x.0 == p.name { p.may.write.push(x.1.clone()) } }
+        for x in notes.wider { if x.0 == p.name { p.more_write.push(x.1.clone()) } }
+        for x in notes.reads { if x.0 == p.name { p.more_read.push(x.1.clone()) } }
+        p.code = p.code_places(w)
         let tree = ""
         if !p.dir.is_empty() { plugin_tree_stamp(p.dir, 2, mut tree) }
         p.print = short_hash("${p.wishes()}\n$tree\n${pairs_text(p.env)}\n${pairs_text(p.headers)}")
@@ -325,10 +348,18 @@ priv fn Plugin.take_common(mut p: Plugin, v: std.json.Value, base: str, w: Plugi
     if ocb.num_at(v, "seconds") > 0 { p.seconds = std.num.min(ocb.num_at(v, "seconds"), 3600) }
     if ocb.num_at(v, "mb") > 0 { p.mb = std.num.min(ocb.num_at(v, "mb"), 2000) }
     if v.get_view("may") is .Some(m) {
-        p.may = PluginMay { write: [path_from(x, base, w.home) for x in ocb.texts_at(m, "write")], net: ocb.flag_at(m, "net"), apps: ocb.flag_at(m, "apps"), free: ocb.flag_at(m, "free") }
+        p.may = PluginMay { write: [path_from(x, base, w.home) for x in ocb.texts_at(m, "write")], reads: reads_from(m, base, w.home), net: ocb.flag_at(m, "net"), apps: ocb.flag_at(m, "apps"), free: ocb.flag_at(m, "free") }
         if m.get_view("write") is .Some(x) && !x.is_array() { p.fault = "`may.write` has to be a list of folders" }
     }
 }
+
+/// `reads` is one folder or a list of them.
+priv fn reads_from(may: std.json.Value, base: str, home: str) -> Vec<str> {
+    let given: Vec<str> = if ocb.text_at(may, "reads").is_empty() { ocb.texts_at(may, "reads") } else { [ocb.text_at(may, "reads")] }
+    [if x == WORKSPACE { x.clone() } else { path_from(x, base, home) } for x in given]
+}
+
+const WORKSPACE: str = "workspace"
 
 /// A tool as `plugin.json` describes it. `input` is a JSON Schema, or short: {"title": "text", "count?": "number", "how": "a|b"}.
 priv fn plugin_tool_from(t: std.json.Value) -> PluginTool {
@@ -372,7 +403,9 @@ priv fn read_settings_file(path: str, opencode: bool, w: PluginPlaces) -> Vec<Pl
             p.take_common(s, if base.starts_with(w.dir) || base.contains("/.config/") { w.workspace } else { base }, w)
             if p.command.is_empty() && p.url.is_empty() { continue }
             // Folders among its arguments are what it was told to work with.
-            if s.get_view("may").is_none() && !p.command.is_empty() { p.may.write = [path_from(a, p.cwd, w.home) for a in p.command.slice(1, p.command.len()) if (a.starts_with("/") || a.starts_with("~/")) && is_folder(path_from(a, p.cwd, w.home))] }
+            if s.get_view("may").is_none() && !p.command.is_empty() { p.may.write = p.folders_given(w) }
+            // Where it was told to start is a place that it works in.
+            if !ocb.text_at(s, "cwd").is_empty() && s.get_view("may").is_none() { p.may.reads.push(p.cwd.clone()) }
             if s.get_view("enabled") is .Some(e) && e.as_bool() == .Some(false) { p.off = true }
             if ocb.flag_at(s, "disabled") { p.off = true }
             out.push(p)
@@ -591,7 +624,8 @@ pub fn split_target(all: Vec<Plugin>, given: str) -> Option<(u64, str)> {
 
 // --- For the person ---
 
-/// What a plugin does and may do, in lines for the person who has to say yes. Without the values of its environment.
+/// What a plugin does and may do, in lines for the person who has to say yes. Without the values of its environment, and
+/// without what was allowed later.
 pub fn Plugin.wishes(p: Plugin) -> str {
     let out: Vec<str> = []
     if p.kind == .Skill { return "Text that the model reads. It runs nothing by itself." }
@@ -603,16 +637,10 @@ pub fn Plugin.wishes(p: Plugin) -> str {
         if p.may.free { out.push("Runs WITHOUT a fence: it may do whatever you may") }
         else {
             out.push("Writes in: ${if p.may.write.is_empty() { "its own folder only" } else { std.text.join(p.may.write, ", ") }}")
-            out.push(if p.may.net { "Uses the network, and can read your files" } else { "No network" })
+            out.push(if p.may.net { "Uses the network. Reads of yours: ${if p.may.reads.is_empty() { "nothing but its own files" } else { std.text.join([if r == WORKSPACE { "the workspace" } else { r.clone() } for r in p.may.reads], ", ") }}" } else { "No network. Can read your files, but not your keys" })
             if p.may.apps { out.push("Controls other apps") }
         }
     }
     if p.theirs { out.push("It came with the project, not from you: ${p.from}") }
     std.text.join(out, "\n")
-}
-
-pub fn Plugin.json(p: Plugin, notes: PluginNotes, state: str, mb: u64) -> str {
-    let tools = ["{\"name\":${q(t.name)},\"about\":${q(one_line(t.about, 200))},\"asks\":${t.asks}}" for t in p.tools]
-    let allowed = p.kind == .Skill || notes.yes.lookup(p.name) == .Some(short_hash(p.wishes()))
-    "{\"name\":${q(p.name)},\"kind\":\"${p.kind.word()}\",\"about\":${q(p.about)},\"version\":${q(p.version)},\"on\":${!p.off},\"fault\":${q(p.fault)},\"state\":\"$state\",\"mb\":$mb,\"used\":${notes.used.lookup(p.name) ?? 0},\"allowed\":$allowed,\"wishes\":${q(p.wishes())},\"from\":${q(p.from)},\"source\":${q(notes.source.lookup(p.name) ?? "")},\"theirs\":${p.theirs},\"known\":${p.known},\"tools\":[${std.text.join(tools, ",")}]}"
 }

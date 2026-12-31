@@ -61,7 +61,8 @@ priv fn Hub.permit_one(h: Hub, r: Run, message: str, call: str, gate: Gate) -> L
     if gate.action.is_empty() || (h.setup.auto && !ocb.flag_at(std.json.Value.parse(gate.metadata) ?? std.json.Value.Null, "required")) { return .Free }
     let dir = r.place.root.clone()
     // Ours: some things are asked about every time.
-    let strict = h.setup.helm.is_some() && gate.action == "shell" && !jarvis.never_free(ocb.text_at(std.json.Value.parse(gate.metadata) ?? std.json.Value.Null, "command"), dir, r.place.home).is_empty()
+    let command = if gate.action == "shell" { ocb.text_at(std.json.Value.parse(gate.metadata) ?? std.json.Value.Null, "command") } else { "" }
+    let strict = h.setup.helm.is_some() && gate.action == "shell" && (h.was_fenced(r.sid, command) || !jarvis.never_free(command, dir, r.place.home).is_empty())
     if !strict && allowed(gate, saved_rules(r.place.data, dir)) { return .Free }
     let ask = Ask { id: Parts.new_id("per"), sid: r.sid.clone(), slot: r.slot, message: message.clone(), call: call.clone(), directory: dir.clone(), gate: gate.clone() }
     let id = ask.id.clone()

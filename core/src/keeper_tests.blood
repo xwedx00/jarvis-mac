@@ -69,6 +69,10 @@ test "two engines, one at a time" {
         k.set_cache(1000)
         k.set_rest(50)
         assert turn_until(mut k, mut poll, s, 2000, mut news, { k => k.cache == 1000 })
+        // Another way of choosing the experts takes effect at once.
+        assert s.merge("{\"engine.routing\":\"exact\"}").is_ok()
+        assert turn_until(mut k, mut poll, s, 2000, mut news, { k => k.routing == "exact" })
+        assert read_or_empty("$dir/log").contains("\"routing\": \"exact\"")
         // Speaking: it is told, not stopped with a signal.
         let began = now_ms()
         k.hold(mut poll, true)

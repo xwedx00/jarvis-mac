@@ -122,15 +122,14 @@ priv fn Core.on_event(mut c: Core, kind: str, found: Option<view std.json.Value>
         "session.step.streamed" => { if id == "main" && !c.agents[i].muted { for s in c.agents[i].speech.finish() { let _ = c.speak(i, s) } } },
         "session.step.cut" => { c.agents[i].doing = .InLine },
         "session.step.ended" => c.on_step_ended(i, d),
-        "session.tool.input.started" => { c.agents[i].runs.push(ToolRun { call: text_in(d, "id"), name: tool_said(text_in(d, "name")), began: now_ms() }) },
+        "session.tool.input.started" => { c.agents[i].runs.push(ToolRun { key: "${c.agents[i].turns + 1}-${text_in(d, "id")}", call: text_in(d, "id"), name: tool_said(text_in(d, "name")), began: now_ms() }) },
         "session.tool.called" => {
             let k = c.agents[i].runs.find_index({ r => r.call == text_in(d, "id") }) ?? return
             let args = if d.get_view("input") is .Some(x) { x.encode() } else { "{}" }
             c.agents[i].doing = .Tool
             c.agents[i].runs[k].began = now_ms()
             c.agents[i].runs[k].args = args.clone()
-            if !c.count_call(i, c.agents[i].runs[k].name.clone(), args) { c.end_answer(i, "it called `${c.agents[i].runs[k].name}` again and again with the same words"); return }
-            c.tell("tool", "\"id\":${q(id)},\"call\":${q(c.agents[i].runs[k].call)},\"name\":${q(c.agents[i].runs[k].name)},\"args\":$args,\"phase\":\"start\"")
+            c.tell("tool", "\"id\":${q(id)},\"call\":${q(c.agents[i].runs[k].key)},\"name\":${q(c.agents[i].runs[k].name)},\"args\":$args,\"phase\":\"start\"")
         },
         "session.tool.progress" => {
             let k = c.agents[i].runs.find_index({ r => r.call == text_in(d, "id") }) ?? return
@@ -139,7 +138,7 @@ priv fn Core.on_event(mut c: Core, kind: str, found: Option<view std.json.Value>
             if all.is_empty() || all == before { return }
             let more = if all.starts_with(before) { all[before.len()..].clone() } else { all.clone() }
             c.agents[i].runs[k].shown = all
-            c.tell("tool", "\"id\":${q(id)},\"call\":${q(c.agents[i].runs[k].call)},\"name\":${q(c.agents[i].runs[k].name)},\"phase\":\"out\",\"out\":${q(more)}")
+            c.tell("tool", "\"id\":${q(id)},\"call\":${q(c.agents[i].runs[k].key)},\"name\":${q(c.agents[i].runs[k].name)},\"phase\":\"out\",\"out\":${q(more)}")
         },
         "session.tool.success" | "session.tool.failed" => c.on_tool_ended(i, kind == "session.tool.success", d),
         "session.retry.scheduled" => {
@@ -190,8 +189,8 @@ priv fn Core.on_tool_ended(mut c: Core, i: u64, ok: bool, d: std.json.Value) nee
     // It goes on without being waited for, and its real end is told when it comes.
     if run.name == "run" && ok && d.get_view("metadata") is .Some(m) && text_in(m, "status") == "running" {
         let shell = text_in(m, "shellID")
-        c.tell("tool", "\"id\":${q(id)},\"call\":${q(run.call)},\"name\":\"run\",\"phase\":\"background\",\"shell\":${q(shell)}")
-        for x in mut c.shells { if x.id == shell { x.call = run.call.clone() } }
+        c.tell("tool", "\"id\":${q(id)},\"call\":${q(run.key)},\"name\":\"run\",\"phase\":\"background\",\"shell\":${q(shell)}")
+        for x in mut c.shells { if x.id == shell { x.call = run.key.clone() } }
         if c.agents[i].runs.is_empty() { c.agents[i].doing = .InLine }
         return
     }
@@ -199,15 +198,18 @@ priv fn Core.on_tool_ended(mut c: Core, i: u64, ok: bool, d: std.json.Value) nee
     if ok && run.name == "run" && d.get_view("content") is .Some(parts) && parts.at_view(0) is .Some(first) {
         let all = plain_output(text_in(first, "text"))
         let more = if all.starts_with(run.shown) { all[run.shown.len()..].clone() } else if run.shown.is_empty() { all.clone() } else { "" }
-        if !more.is_empty() { c.tell("tool", "\"id\":${q(id)},\"call\":${q(run.call)},\"name\":\"run\",\"phase\":\"out\",\"out\":${q(tail(more, 4000))}") }
+        if !more.is_empty() { c.tell("tool", "\"id\":${q(id)},\"call\":${q(run.key)},\"name\":\"run\",\"phase\":\"out\",\"out\":${q(tail(more, 4000))}") }
     }
     if d.get_view("metadata") is .Some(m) {
         if m.get_view("exit") is .Some(e) && e.as_i64() is .Some(code) { note = "exit $code"; good = ok && code == 0 }
-        if m.get_view("files") is .Some(files) { for x in 0..files.len() { if files.at_view(x) is .Some(f) { note = c.tell_diff(id, run.call, f) } } }
+        if m.get_view("files") is .Some(files) { for x in 0..files.len() { if files.at_view(x) is .Some(f) { note = c.tell_diff(id, run.key, f) } } }
     }
     if !ok && d.get_view("error") is .Some(e) { note = one_line(text_in(e, "message"), 160) }
-    c.tell("tool", "\"id\":${q(id)},\"call\":${q(run.call)},\"name\":${q(run.name)},\"phase\":\"end\",\"ok\":$good,\"ms\":${now_ms().saturating_sub(run.began)},\"note\":${q(note)}")
+    c.tell("tool", "\"id\":${q(id)},\"call\":${q(run.key)},\"name\":${q(run.name)},\"phase\":\"end\",\"ok\":$good,\"ms\":${now_ms().saturating_sub(run.began)},\"note\":${q(note)}")
     if c.agents[i].runs.is_empty() { c.agents[i].doing = .InLine }
+    // Looking again and again is right as long as something changes.
+    let result = if d.get_view("content") is .Some(x) { x.encode() } else if d.get_view("error") is .Some(e) { text_in(e, "message") } else { "" }
+    if !c.count_call(i, run.name, "${run.args} ${head(result, 4000)}") { c.end_answer(i, "it called `${run.name}` again and again with the same words and the same result"); return }
     if run.name == "use" { c.agents[i].outside = true }
     if good && run.name is "write" | "edit" { c.note_deed("changed ${field_text(run.args, "path")}") }
     if run.name == "run" { c.note_deed("ran `${field_text(run.args, "command")}`: ${if note.is_empty() { "done" } else { note }}") }
@@ -299,6 +301,10 @@ priv fn Core.on_permission(mut c: Core, d: std.json.Value) needs { World } {
     let command = if d.get_view("metadata") is .Some(m) { text_in(m, "command") } else { "" }
     let guarded = low.contains("/.ssh") || low.contains("/.jarvis") || low.contains(std.text.lower(c.dir))
     let strict = if action is "shell" | "bash" { never_free(if command.is_empty() { things } else { command }, c.agents[i].workspace, c.home) } else if guarded { "Needs your yes every time: a protected folder" } else { "" }
+    if action is "shell" | "bash" && strict.is_empty() {
+        if c.helm.was_fenced(sid, command) { strict = "The fence stopped this. Let it run without one?" }
+        else if (c.fence is .None) && c.set.text("mode") == "auto" && has_inline_code(command) { strict = "Needs your yes: it brings its own program, and there is no fence here" }
+    }
     // A helper that may only look isn't let change anything, and nobody has to be asked about that.
     if action is "shell" | "bash" && !c.agents[i].may_write {
         let what = changes_something(if command.is_empty() { things } else { command })
@@ -312,6 +318,7 @@ priv fn Core.on_permission(mut c: Core, d: std.json.Value) needs { World } {
     let options: Vec<Choice> = [Choice { key: "yes", text: "Yes" }, Choice { key: "no", text: "No" }]
     if !always.is_empty() { options.push(Choice { key: "always", text: "Always", why: always.clone() }) }
     c.agents[i].doing = .Asking
+    if action is "shell" | "bash" { c.approving.push((request.clone(), command.clone())); if c.approving.len() > 50 { let _ = c.approving.remove(0) ?? return } }
     c.open_ask(Ask { n: 0, agent: c.agents[i].id.clone(), call: request, kind: .Allow, title, detail: head(if command.is_empty() { things } else { command }, 4000), options, always })
 }
 
@@ -347,6 +354,12 @@ pub fn Core.answer(mut c: Core, n: u64, d: Decision) -> bool needs { World } {
     if c.agents[i].doing == .Asking { c.agents[i].doing = .Tool }
     if a.kind == .Allow {
         let decision = if !d.yes { "reject" } else if d.always && !a.always.is_empty() { "always" } else { "once" }
+        // A lasting yes is one to the program, not to what it does this time, so it stays inside the fence.
+        if c.approving.find_index({ x => x.0 == a.call }) is .Some(n) {
+            let (_, command) = c.approving.remove(n) ?? ("", "")
+            if decision == "once" { c.approved.push((sid.clone(), command)) }
+            if c.approved.len() > 50 { let _ = c.approved.remove(0) ?? ("", "") }
+        }
         // Without words the engine would end the whole turn at a no.
         let said = if d.yes { "" } else if d.text.is_empty() { ",\"message\":\"The user said no. Don't try it another way.\"" } else { ",\"message\":${q("The user said no: ${d.text}")}" }
         c.call("post", "/api/session/$sid/permission/${a.call}/reply", "{\"decision\":\"$decision\"$said}", .Nothing)

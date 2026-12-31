@@ -4,7 +4,7 @@ namespace jarvis
 // `memory/days/2026-12-31.md`, that is only ever added to. Everything else can be made from these files again:
 // each month that is over has an index beside them, `memory/index/2026-11.idx`; the index of the present month
 // lives in memory and is read from the days at the start. So a crash can't break it, and a damaged or missing index
-// is made anew, a month at a time (`Days.tend`).
+// is made anew, in steps of under 10 ms (`Days.tend`).
 //
 // Why months, and why a whole index is read for each search: 60 files of 100 to 250 KB are read faster than thousands of
 // small pieces, nothing has to stay in memory, and no file is ever changed after it was written.
@@ -332,10 +332,11 @@ priv fn piece_end(text: [u8], from: u64) -> u64 {
     text.len()
 }
 
-/// Takes in the file of a day.
-priv fn Shelf.take_file(mut s: Shelf, w: Words, file: [u8], day: i64) {
-    let at: u64 = 0
-    while at < file.len() {
+/// Takes in the file of a day from `begin` on, whole entries only, until about `most` bytes are read. Gives back where it stopped.
+priv fn Shelf.take_file(mut s: Shelf, w: Words, file: [u8], day: i64, begin: u64, most: u64) -> u64 {
+    let at = begin
+    let stop = begin.saturating_add(most)
+    while at < file.len() && at < stop {
         let end = std.bytes.find_byte(file, at, file.len(), '\n')
         if opening(file[at..end]) is .Some(o) {
             // The lines that go on belong to it.
@@ -345,51 +346,95 @@ priv fn Shelf.take_file(mut s: Shelf, w: Words, file: [u8], day: i64) {
         }
         at = end + 1
     }
+    at
 }
 
 const MAGIC: u32 = 0x3158_4449
 const HEAD: u64 = 32
 const STAMP: u64 = 24
 
+/// The index of a month in the making. The loop that calls for it also serves the screen and the microphone, so the work is
+/// cut into short steps: read some text and sort its marks, join some of the sorted runs, put it all together.
+priv struct Making {
+    shelf: Shelf
+    /// The day that is read next, its file and the place in it.
+    day: i64
+    file: std.bytes.Bytes = std.bytes.Bytes.new()
+    at: u64 = 0
+    /// The marks of each step in order, and how far each run is joined.
+    runs: Vec<Vec<u64>> = []
+    heads: Vec<u64> = []
+    terms: std.bytes.Bytes = std.bytes.Bytes.new()
+    places: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The word that is being joined, how many places it has, and its last row.
+    hash: u64 = 0
+    many: u64 = 0
+    before: u64 = 0
+}
+
+/// What one step may do: 6 ms of processor time as a rule and 9 at most, measured on the Linux laptop with 200 lines a day.
+const STEP_BYTES: u64 = 131_072
+const STEP_MARKS: u64 = 65_536
+
+/// Sorts what was read in this step.
+priv fn Making.end_run(mut k: Making) {
+    if k.shelf.marks.is_empty() { return }
+    let run = std.mem.replace(mut k.shelf.marks, [])
+    run.sort()
+    k.runs.push(run)
+    k.heads.push(0)
+}
+
+/// Joins up to `most` marks into the lists of the words. True when nothing is left.
+priv fn Making.join(mut k: Making, most: u64) -> bool {
+    for _ in 0..most {
+        let best: u64 = std.u64.MAX
+        let from: u64 = 0
+        for i in 0..k.runs.len() {
+            if k.heads[i] < k.runs[i].len() && k.runs[i][k.heads[i]] < best { best = k.runs[i][k.heads[i]]; from = i }
+        }
+        if best == std.u64.MAX { k.end_word(); return true }
+        k.heads[from] += 1
+        let hash = best >> 32
+        if k.many == 0 || hash != k.hash {
+            k.end_word()
+            k.hash = hash
+            k.before = 0
+            k.terms.push_u32_le(hash.to_u32())
+            k.terms.push_u32_le(k.places.len().to_u32())
+        }
+        let row = (best >> 8) & 0xff_ffff
+        let step = row - k.before
+        while step >= 128 { k.places.push_byte((step & 127 | 128).to_u8()); step = step >> 7 }
+        k.places.push_byte(step.to_u8())
+        k.places.push_byte((best & 0xff).to_u8())
+        k.before = row
+        k.many += 1
+    }
+    false
+}
+
+priv fn Making.end_word(mut k: Making) {
+    if k.many > 0 { k.terms.push_u32_le(k.many.to_u32()) }
+    k.many = 0
+}
+
 /// The finished index: head, stamps of the files, rows, terms (hash, place, how many) in order, places. All numbers
 /// little-endian.
-priv fn Shelf.seal(mut s: Shelf) -> std.bytes.Bytes {
-    s.marks.sort()
-    s.sorted = s.marks.len()
-    let terms = std.bytes.Bytes.new()
-    let places = std.bytes.Bytes.with_capacity(s.marks.len() * 3)
-    let i: u64 = 0
-    while i < s.marks.len() {
-        let hash = s.marks[i] >> 32
-        terms.push_u32_le(hash.to_u32())
-        terms.push_u32_le(places.len().to_u32())
-        let j = i
-        let before: u64 = 0
-        while j < s.marks.len() && s.marks[j] >> 32 == hash {
-            let k = (s.marks[j] >> 8) & 0xff_ffff
-            let step = k - before
-            while step >= 128 { places.push_byte((step & 127 | 128).to_u8()); step = step >> 7 }
-            places.push_byte(step.to_u8())
-            places.push_byte((s.marks[j] & 0xff).to_u8())
-            before = k
-            j += 1
-        }
-        terms.push_u32_le((j - i).to_u32())
-        i = j
-    }
-    let body = std.bytes.Bytes.with_capacity(s.stamps.len() * STAMP + s.rows.len() + terms.len() + places.len())
-    for t in s.stamps { body.push_u64_le(t.day.to_u64()); body.push_u64_le(t.len); body.push_u64_le(t.changed.to_u64()) }
-    body.push_bytes(s.rows)
-    body.push_bytes(terms)
-    body.push_bytes(places)
-    let out = std.bytes.Bytes.with_capacity(HEAD + body.len())
+priv fn Making.whole(k: Making) -> std.bytes.Bytes {
+    let s = k.shelf
+    let out = std.bytes.Bytes.with_capacity(HEAD + s.stamps.len() * STAMP + s.rows.len() + k.terms.len() + k.places.len())
     out.push_u32_le(MAGIC)
     out.push_u32_le(s.stamps.len().to_u32())
     out.push_u32_le(s.count().to_u32())
-    out.push_u32_le((terms.len() / 12).to_u32())
-    out.push_u64_le(places.len())
-    out.push_u64_le(std.hash.xxh64(body, 0))
-    out.push_bytes(body)
+    out.push_u32_le((k.terms.len() / 12).to_u32())
+    out.push_u64_le(k.places.len())
+    out.push_u64_le(0)
+    for t in s.stamps { out.push_u64_le(t.day.to_u64()); out.push_u64_le(t.len); out.push_u64_le(t.changed.to_u64()) }
+    out.push_bytes(s.rows)
+    out.push_bytes(k.terms)
+    out.push_bytes(k.places)
+    out.put_u64_le(24, std.hash.xxh64(out.view_range(HEAD, out.len()), 0))
     out
 }
 
@@ -556,6 +601,8 @@ pub struct Days {
     volumes: Vec<Volume> = []
     /// The months whose index has to be made.
     missing: Vec<u64> = []
+    /// The one that is being made.
+    making: Option<Making> = .None
     /// Why, for `check`.
     pub remarks: Vec<str> = []
     tally: Tally = Tally {}
@@ -620,14 +667,15 @@ priv fn Days.read_index(mut d: Days, month: u64, stamps: Vec<Stamp>) -> Result<u
     .Ok(p.count)
 }
 
-/// Reads all days of a month from their files.
+/// How the files of a month look now.
+priv fn Days.stamps(d: Days, month: u64) -> Vec<Stamp> needs { std.sys.Fs } { [s for day in first_day(month)..first_day(month + 1) if d.stamp(day) is .Some(s)] }
+
+/// Reads all days of the present month from their files.
 priv fn Days.shelve(d: Days, month: u64) -> Shelf needs { std.sys.Fs } {
     let s = Shelf { month }
-    let first = first_day(month)
-    for day in first..first_day(month + 1) {
-        let stamp = d.stamp(day) ?? continue
-        let file = std.sys.Fs.read(d.file(day)) ?? continue
-        s.take_file(d.words, file, day)
+    for stamp in d.stamps(month) {
+        let file = std.sys.Fs.read(d.file(stamp.day)) ?? []
+        let _ = s.take_file(d.words, file, stamp.day, 0, std.u64.MAX)
         s.stamps.push(Stamp { len: file.len(), ..stamp })
     }
     s
@@ -639,21 +687,49 @@ priv fn Days.read_month(mut d: Days) needs { std.sys.Fs } {
     d.now.sorted = d.now.marks.len()
 }
 
-/// Does one piece of the work that waits, at most one month. True when there is more.
+/// Does one step of the work that waits. True when there is more.
 pub fn Days.tend(mut d: Days) -> bool needs { std.sys.Fs } {
-    if d.missing.is_empty() { return false }
+    if d.missing.is_empty() { d.making = .None; return false }
     let month = d.missing[0]
-    let s = d.shelve(month)
-    let count = s.count()
-    let bytes = s.seal()
-    let written = try { write_private(d.index_file(month), bytes)?; true } catch { std.sys.IoError { .. } => false }
+    let held = std.mem.replace(mut d.making, .None)
+    let k = match move held {
+        .Some(old) if old.shelf.month == month => old,
+        _ => Making { shelf: Shelf { month }, day: first_day(month) },
+    }
+    if d.step(mut k) { d.making = .Some(k); return true }
+    // Somebody changed a day while its month was read, or took something out of it: begin again.
+    if k.shelf.stamps != d.stamps(month) { return true }
+    let written = try { write_private(d.index_file(month), k.whole())?; true } catch { std.sys.IoError { .. } => false }
     d.missing.retain { m => m != month }
     if written {
         d.volumes.retain { v => v.month != month }
-        d.volumes.push(Volume { month, count })
+        d.volumes.push(Volume { month, count: k.shelf.count() })
         d.volumes.sort_by_key { v => v.month }
     } else { d.remarks.push("${month_name(month)}: the index can't be written") }
     !d.missing.is_empty()
+}
+
+/// Reads or joins a little more. False when the index only has to be written.
+priv fn Days.step(d: Days, mut k: Making) -> bool needs { std.sys.Fs } {
+    let end = first_day(k.shelf.month + 1)
+    if k.day >= end { return !k.join(STEP_MARKS) }
+    let left = STEP_BYTES
+    while k.day < end && left > 0 {
+        if k.at == 0 {
+            k.file.clear()
+            let .Some(stamp) = d.stamp(k.day) else { k.day += 1; continue }
+            // A file that can't be read counts as empty, else its month would never be finished.
+            std.sys.Fs.read_into(d.file(k.day), mut k.file) catch { std.sys.IoError { .. } => { k.file.clear() } }
+            let len = if k.file.is_empty() { stamp.len } else { k.file.len() }
+            k.shelf.stamps.push(Stamp { len, ..stamp })
+        }
+        let to = k.shelf.take_file(d.words, k.file, k.day, k.at, left)
+        left -= std.num.min(left, to - k.at)
+        k.at = to
+        if to >= k.file.len() { k.day += 1; k.at = 0 }
+    }
+    k.end_run()
+    true
 }
 
 pub fn Days.is_behind(d: Days) -> bool { !d.missing.is_empty() }
@@ -695,6 +771,7 @@ pub fn Days.add(mut d: Days, who: Who, text: str, at: Moment) needs { std.sys.Fs
     std.sys.Fs.write_all(fd, all)?
     if month_of(at.day) != d.now.month {
         // A line for a month that is over, for example when old talks are taken in.
+        d.making = .None
         d.volumes.retain { v => v.month != month_of(at.day) }
         if !d.missing.contains(month_of(at.day)) { d.missing.push(month_of(at.day)); d.missing.sort() }
         return
@@ -800,6 +877,7 @@ pub fn Days.cut(mut d: Days, day: i64, gone: Vec<Entry>) needs { std.sys.Fs } fa
     write_private(d.file(day), out)?
     let month = month_of(day)
     // The old index still knows the words, so it goes at once and not when there is time.
+    d.making = .None
     std.sys.Fs.remove(d.index_file(month)) ?? ()
     d.stale(month)
 }

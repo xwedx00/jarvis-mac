@@ -18,16 +18,17 @@ test "readings of this computer" {
 }
 
 test "the room until macOS warns" {
-    // docs/LOAD.md: 8,192 MB, 1,300 wired, Qwen with 2,800 or 255 MiB of cache, 1,850 in use by macOS and the assistant.
-    for (engine, warns, swaps) in [(4635u64, 1080i64, 1310i64), (2090, 4900, 5380), (0, 8030, 8720)] {
+    // docs/LOAD.md, "Where it tips over": 8,192 MB, 1,300 wired, 1,850 in use by macOS and the assistant, and Qwen with 2,800 or
+    // 388 MiB of cache, or nothing. What tools may take until the warning.
+    for (engine, warns, swaps) in [(4635u64, 1080i64, 1310i64), (2223, 4180, 4870), (0, 7150, 8050)] {
         let unwired = 8192 - 1300 - engine
-        let used: u64 = 1850
-        // What doesn't fit beside the 460 MB that macOS keeps is compressed to half.
-        let over = (used + 460).saturating_sub(unwired)
-        let (w, s) = (Pages { free: unwired - used + over, active: used - over * 2, compressor: over, packed: over * 2 }).room()
-        assert w > warns - 40 && w < warns + 40 && s > swaps - 120 && s < swaps + 120
+        let r = (Pages { free: 60, active: 1850, inactive: unwired - 1910, internal: 1850 }).room()
+        assert r.warns > warns - 90 && r.warns < warns + 90 && r.swaps > swaps - 200 && r.swaps < swaps + 200 && r.gain == 1.315
     }
     // Twice as much compressed as macOS likes: beyond all limits.
-    let (w, s) = (Pages { free: 460, active: 500, compressor: 2000, packed: 4000 }).room()
-    assert w < 0 && s < 0
+    let r = (Pages { free: 460, active: 500, internal: 400, compressor: 2000, packed: 4000 }).room()
+    assert r.warns < 0 && r.swaps < 0
+    // What lies in the swap files must not look like better compression.
+    let a = (Pages { free: 400, active: 1500, internal: 1200, compressor: 1000, packed: 4000, swapped: 1000 }).room()
+    assert a.gain == 1.315
 }

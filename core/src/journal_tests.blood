@@ -40,8 +40,8 @@ test "a crash after every single line, and in the middle of each" {
     let text = "${std.text.join(lines, "\n")}\n"
     for cut in 0..text.len() + 1 {
         if !text.is_char_boundary(cut) { continue }
-        let (j, good) = read_journal(text[..cut])
-        assert good <= cut
+        let (j, good, bad) = read_journal(text[..cut])
+        assert good <= cut && bad == 0
         // Only whole lines count, and all of them do.
         assert j.seq == text[..cut].count("\n")
         let before = [l.clone() for l in text[..good].clone().split("\n") if !l.is_empty()]
@@ -56,7 +56,7 @@ test "a crash after every single line, and in the middle of each" {
         over.sort()
         assert over == ["j1", "j2", "j3"]
         // Reading everything again gives the same.
-        let (again, _) = read_journal("${std.text.join(all, "\n")}\n")
+        let (again, _, _) = read_journal("${std.text.join(all, "\n")}\n")
         assert again.jobs == j.jobs
     }
 }
@@ -67,7 +67,10 @@ test "the same call twice" {
     assert j.add(job("c1", false)) == a && j.jobs.len() == 1
     let n = j.start(a)
     assert j.finish(a, n, "k", true, "x") is .Check
-    assert j.finish(a, n, "k", true, "x") is .Again { .. }
+    // While it is checked, neither the same nor another one counts.
+    assert j.finish(a, n, "k", true, "x") is .Refused { .. }
+    assert j.finish(a, n, "k2", true, "y") is .Refused { .. }
+    assert j.ask(a, n, "main", "?", []).is_err()
     assert j.looked(a, n, true, "", "exit 0") is .Returned
     assert j.looked(a, n, true, "", "exit 0") is .Gone
     assert j.finish(a, n, "k", true, "x") is .Again { .. }
@@ -153,13 +156,111 @@ test "a short journal says the same" {
     let a = j.add(job("c9", true))
     let n = j.start(a)
     let _ = j.ask(a, n, "main", "which?", ["a", "b"])
-    let (s, _) = read_journal(j.short())
+    let (s, _, _) = read_journal(j.short())
     assert s.jobs == j.jobs && s.letters == j.letters && s.last_job == j.last_job
     for i in 0..100u64 { let x = j.add(job("m$i", false)); let _ = j.start(x); j.give_up(x, "no"); let (_, ids) = j.post(); j.given(ids) }
-    let (t, _) = read_journal(j.short())
+    let (t, _, _) = read_journal(j.short())
     // The newest that are over, and all that aren't.
     assert t.jobs.len() == KEPT_JOBS + 1 && t.last_job == j.last_job && t.job(a).is_some()
     let next = j.add(job("new", false))
     let same = t.add(job("new", false))
     assert next == same
+}
+
+test "a call id that comes again with other words means another job" {
+    let j = Journal {}
+    let a = j.add(job("c1", false))
+    assert j.add(Job { text: "something else", ..job("c1", false) }) != a && j.jobs.len() == 2
+}
+
+test "one question at a time, and none stays with main for ever" {
+    let j = Journal {}
+    let a = j.add(job("c1", false))
+    let n = j.start(a)
+    assert j.ask(a, n, "main", "which wall?", []).is_ok()
+    assert j.ask(a, n, "main", "which colour?", []).is_err() && j.finish(a, n, "k", true, "x") is .Refused { .. }
+    j.pass_on(a)
+    let (again, _, _) = read_journal(j.unwritten())
+    let .Some(x) = again.job(a) else { assert false; return }
+    assert x.state == .Asking && x.ask_to == "user" && x.ask_text == "which wall?" && x.asked == 1
+    assert j.answered(a, "left")
+}
+
+test "who is sent back has all tries again" {
+    let j = Journal {}
+    let a = j.add(job("c1", false))
+    for _ in 0..2u64 {
+        let n = j.start(a, true)
+        for i in 0..3u64 {
+            assert j.finish(a, n, "k$n$i", true, "done!") is .Check
+            let back = j.looked(a, n, false, "the check failed", "exit 1") is .Back { .. }
+            assert back == (i < 2)
+        }
+    }
+    let (again, _, _) = read_journal(j.unwritten())
+    assert again.jobs == j.jobs
+}
+
+test "letters are short" {
+    let j = Journal {}
+    let a = j.add(job("c1", false))
+    let n = j.start(a)
+    let long = ""
+    for _ in 0..3000u64 { long.push("QUJD line\n") }
+    assert j.ask(a, n, "main", long, []).is_ok() && j.answered(a, "x")
+    assert j.finish(a, n, "k", true, long.replace(" ", "").replace("\n", "")) is .Check
+    assert j.looked(a, n, true, "", long) is .Returned
+    assert j.letters.len() == 2
+    for l in j.letters { assert l.text.len() < 2200 }
+    let .Some(x) = j.job(a) else { assert false; return }
+    assert x.note.len() > 3000
+}
+
+test "a torn line costs only itself" {
+    let whole = Journal {}
+    live_on(mut whole)
+    let lines = whole.fresh.clone()
+    for k in 0..lines.len() - 1 {
+        for glued in [false, true] {
+            let text = ""
+            for i in 0..lines.len() { if i == k { text.push(head(lines[i], 25)); if !glued { text.push("\n") } } else { text.push("${lines[i]}\n") } }
+            let (j, good, bad) = read_journal(text)
+            assert good == text.len() && bad == 1 && j.seq == whole.seq
+            // All that is known of the other jobs is as before.
+            let hit = field_text(lines[k], "job")
+            for x in whole.jobs { if x.id != hit { assert j.job(x.id) == .Some(x.clone()) } }
+        }
+    }
+}
+
+test "what can't be written stays" {
+    let j = Journal {}
+    let _ = j.add(job("c1", false))
+    let text = j.unwritten()
+    assert !text.is_empty() && j.unwritten() == text
+    j.written()
+    assert j.unwritten().is_empty()
+}
+
+test "a long journal keeps the newest" {
+    let j = Journal {}
+    let text = ""
+    for i in 0..700u64 {
+        let a = j.add(job("c$i", false))
+        let _ = j.start(a)
+        j.give_up(a, "no")
+        let (_, ids) = j.post()
+        j.given(ids)
+        text.push(j.unwritten())
+        j.written()
+        if j.is_long() { j.trim() }
+    }
+    let open = j.add(job("open", false))
+    text.push(j.unwritten())
+    let (r, _, _) = read_journal(text)
+    assert r.jobs.len() <= MOST_OVER + 100 && r.job(open).is_some() && r.job("j700").is_some() && r.job("j1").is_none() && r.last_job == 701
+    r.trim()
+    assert r.jobs.len() == KEPT_JOBS + 1
+    let (s, _, _) = read_journal(r.short())
+    assert s.jobs == r.jobs
 }

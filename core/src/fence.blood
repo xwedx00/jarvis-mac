@@ -1,0 +1,80 @@
+namespace jarvis
+
+// A fence of the system around commands that nobody was asked about: `sandbox-exec` on macOS, `bwrap` on Linux. The rules in
+// `rules.blood` read the words of a command, and a script or `python3 -c` can hide what it does from them. Inside the fence no
+// program sees Jarvis's own folder or ~/.ssh, and it writes only to the workspace, to temporary folders and to the caches of
+// tools. A job that may only look can't write to the workspace either. The network stays open. What the user has said yes to
+// runs without it, and a command that fails because of it is asked about when it comes again.
+
+/// Where tools keep what they have downloaded, below the home folder. No programs and no settings lie there.
+const TOOL_CACHES: [str; 18] = ["Library/Caches", "Library/Logs", "Library/Developer/Xcode/DerivedData", "Library/pnpm/store", ".cache", ".npm", ".pnpm-store", ".local/share/pnpm/store", ".yarn/berry", ".bun/install/cache",
+    ".cargo/registry", ".cargo/git", ".cargo/.package-cache", ".cargo/.package-cache-mutate", ".cargo/.global-cache", ".gradle/caches", ".m2/repository", "go/pkg"]
+
+/// Programs that put a fence of their own around what they start. macOS allows no fence in a fence.
+fn brings_its_own(command: str) -> bool {
+    let line = read_line(command)
+    std.os.macos() && !line.hidden && line.parts.len() == 1 && (leaf(line.parts[0].program()) is "swift" | "xcodebuild" | "xcrun" | "sandbox-exec")
+}
+
+/// What a command may touch. All paths are without links, because the system judges those.
+pub fn command_plan(dir: str, home: str, workspace: str, may_write: bool) -> FencePlan {
+    let writes = ["$home/$c" for c in TOOL_CACHES]
+    if std.os.macos() { writes.push("/private/tmp"); writes.push("/private/var/tmp") } else { writes.push("/tmp"); writes.push("/var/tmp") }
+    // Of Jarvis's folder only this can be read: skills come with programs, and outputs were made for the model.
+    let code: Vec<str> = ["$dir/skills", "$dir/plugins", "$dir/ocb/${engine.KEPT_OUTPUTS}", "$dir/ocb/running"]
+    if !may_write { code.push(workspace.clone()) }
+    FencePlan { own: if may_write { workspace.clone() } else { "$dir/scratch" }, code, writes, hidden: ["$home/.ssh", dir.clone()], net: true, home: home.clone(), cwd: workspace.clone() }
+}
+
+/// The words in front of a command. Unlike plugins, commands keep the numbers of their processes, because the guard and
+/// `kill` need them.
+pub fn command_fence(kind: PluginFence, f: FencePlan) -> Vec<str> needs { World } {
+    let words = f.words(kind)
+    if !(kind is .Linux) { return words }
+    let out: Vec<str> = []
+    let skip: u64 = 0
+    for w in words {
+        if skip > 0 { skip -= 1; continue }
+        if w == "--unshare-pid" { continue }
+        if w == "--proc" { skip = 1; continue }
+        out.push(w.clone())
+    }
+    out
+}
+
+/// Tries the fence once with a program that does nothing. One that doesn't work would stop every command.
+pub fn working_fence(dir: str, home: str) -> PluginFence needs { World } {
+    let kind = fence_here()
+    let here = link_free(dir)
+    make_private_dir("$here/scratch") ?? ()
+    let words = command_fence(kind, command_plan(here, link_free(home), "$here/scratch", true))
+    if words.is_empty() { return .None }
+    let cmd = std.sys.command(words[0].clone())
+    cmd.args = words.slice(1, words.len())
+    cmd.args.push(if std.os.macos() { "/usr/bin/true" } else { "/bin/true" })
+    let o = std.sys.run_bytes(cmd, 10_000) catch { std.sys.IoError { .. } => return .None }
+    if o.status == (std.sys.Exit.Code { code: 0 }) { kind } else { .None }
+}
+
+/// The fence for a command of this session. Nothing when the user has just said yes to it.
+pub fn Core.fence_for(mut c: Core, sid: str, command: str) -> Vec<str> needs { World } {
+    if c.approved.find_index({ a => a.0 == sid && a.1 == command }) is .Some(k) { let _ = c.approved.remove(k) ?? ("", ""); return [] }
+    if (c.fence is .None) || brings_its_own(command) { return [] }
+    let (workspace, may_write) = if c.agent_of(sid) is .Some(i) { (c.agents[i].workspace.clone(), c.agents[i].may_write) } else { (c.set.text("workspace"), true) }
+    command_fence(c.fence, command_plan(link_free(c.dir), link_free(c.home), link_free(workspace), may_write))
+}
+
+/// Whether a command brings a program along in its own words: `python3 -c`, `node -e`, or one that reads it from its input.
+/// Without a fence `auto` asks about those, because no rule can see what they do.
+pub fn has_inline_code(command: str) -> bool {
+    let line = read_line(command)
+    for s in line.parts {
+        for k in 0..s.words.len() {
+            let p = std.text.lower(leaf(s.words[k].text))
+            if !(p.starts_with("python") || p is "node" | "ruby" | "perl" | "php" | "deno" | "bun" | "osascript" | "lua" | "awk") { continue }
+            let rest = [w.text.clone() for w in s.words[k + 1..]]
+            if rest.is_empty() || rest.any({ w => w is "-" | "eval" || w.starts_with("--eval") || w.starts_with("--print") || (w.len() > 1 && w.starts_with("-") && !w.starts_with("--") && (w.contains("c") || w.contains("e") || w.contains("p") || w.contains("r"))) }) { return true }
+        }
+    }
+    false
+}

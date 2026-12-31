@@ -44,6 +44,55 @@
       "source": "the owner's wish: docs/REQUIREMENTS.md, point 1"
     },
     {
+      "key": "manner.humour",
+      "group": "You and me",
+      "title": "My humour",
+      "help": "0 no jokes, 1 dry, 2 witty, 3 cheeky. When somebody is hurt or sad I never joke, whatever stands here.",
+      "type": "int",
+      "default": 2,
+      "min": 0,
+      "max": 3,
+      "step": 1,
+      "live": true,
+      "restart": false,
+      "better": "More: I am better company.",
+      "worse": "More: answers get a few words longer, and not every pun lands.",
+      "advanced": false,
+      "doc": "docs/SETTINGS.md#manner-humour",
+      "where": "core/src/manner.blood: s.number(\"manner.humour\")",
+      "source": "the owner's wish: docs/REQUIREMENTS.md, point 20"
+    },
+    {
+      "key": "manner.address",
+      "group": "You and me",
+      "title": "What I call you",
+      "help": "A name or a title. Empty: I call you nothing, and I never guess.",
+      "type": "text",
+      "default": "",
+      "live": true,
+      "restart": false,
+      "advanced": false,
+      "doc": "docs/SETTINGS.md#manner-address",
+      "where": "core/src/manner.blood: s.text(\"manner.address\")",
+      "source": "chosen by us: docs/PERSONALITY.md"
+    },
+    {
+      "key": "manner.reactions",
+      "group": "You and me",
+      "title": "I react at once",
+      "help": "A few words while I think, and when something is done or has failed. They cost the model nothing.",
+      "type": "bool",
+      "default": true,
+      "live": true,
+      "restart": false,
+      "better": "On: there is never a silence in which you wonder whether I heard you.",
+      "worse": "On: I say more. Off: only the answers themselves.",
+      "advanced": false,
+      "doc": "docs/SETTINGS.md#manner-reactions",
+      "where": "core/src/manner.blood: s.flag(\"manner.reactions\")",
+      "source": "the owner's wish: docs/REQUIREMENTS.md, point 20"
+    },
+    {
       "key": "workspace",
       "group": "You and me",
       "title": "The folder we work in",
@@ -248,8 +297,8 @@
           "label": "Fast"
         }
       ],
-      "live": false,
-      "restart": true,
+      "live": true,
+      "restart": false,
       "better": "Exactly: the best answers, however little memory there is.",
       "worse": "Exactly: slower, about 13 to 18 tokens a second instead of 20 to 22 (balanced) or 27 (fast).",
       "advanced": false,
@@ -732,7 +781,7 @@
       "title": "Emergency from this much unpacking",
       "help": "Programs then wait for their own memory.",
       "type": "int",
-      "default": 800,
+      "default": 1000,
       "min": 50,
       "max": 20000,
       "step": 50,
@@ -744,7 +793,7 @@
       "advanced": true,
       "doc": "docs/SETTINGS.md#guard-unpack_mb_s",
       "where": "core/src/guard.blood: l.unpacking",
-      "source": "chosen by us, not measured; docs/LOAD.md only says that the rate is high when the Mac thrashes"
+      "source": "calculated from an assumed speed of the compressor: docs/LOAD.md; to be checked on the Mac"
     },
     {
       "key": "guard.rest_ms",
@@ -970,7 +1019,7 @@
       "title": "Memory for its experts when the Mac is free",
       "help": "The model is larger than the memory. What does not fit here is read from the SSD.",
       "type": "int",
-      "default": 3264,
+      "default": 2800,
       "min": 260,
       "max": 65536,
       "step": 4,
@@ -982,7 +1031,7 @@
       "advanced": false,
       "doc": "docs/SETTINGS.md#engine-cache_mib",
       "where": "core/src/models.blood: engine.cache_mib",
-      "source": "measured by the engine's author on an M1 with 8 GB; the steps are calculated: docs/LOAD.md, \"The engine\""
+      "source": "calculated: docs/LOAD.md, \"Thresholds for the guard\"; the author measured 27 tokens a second with 3,264"
     },
     {
       "key": "engine.context",

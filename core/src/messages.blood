@@ -36,3 +36,13 @@ priv fn call_said(p: std.json.Value) -> str {
     if state.get_view("error") is .Some(e) { result.push(text_in(e, "message")) }
     "{\"name\":${q(tool_said(text_in(p, "name")))},\"args\":$args,\"state\":${q(text_in(state, "status"))},\"result\":${q(tail(result, 4000))}}"
 }
+
+/// What the engine reported about the end of a command, out of the messages of a session as they came, or nothing.
+pub fn report_in(body: str, shell: str) -> Option<str> {
+    let from = body.find("<background-result kind=\\\"shell\\\" id=\\\"$shell\\\"") ?? return .None
+    let start = body.find_from(">\\n", from) ?? return .None
+    let end = body.find_from("\\n</background-result>", start) ?? return .None
+    if end < start + 3 { return .Some("") }
+    let text = std.json.Value.parse("\"${body[start + 3..end]}\"") ?? return .None
+    .Some(text.as_str() ?? "")
+}

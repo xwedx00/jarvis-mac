@@ -34,6 +34,8 @@ pub struct Command {
     pub exit: Option<std.sys.Exit> = .None
     /// Why it could not be started.
     pub fault: str = ""
+    /// Ours: whether a fence of the system stands around it.
+    pub fenced: bool = false
     /// How much of its output the model gets.
     pub room: Room = Room {}
     /// Whether nobody waits for it, and whether it was told to be so from the start.
@@ -153,6 +155,7 @@ pub fn Hub.run_command(h: Hub, id: str) needs { Io, Parts } {
         h.command_news(id)
         return
     }
+    if word.fenced { let _ = h.change_command(id) { mut x => x.fenced = true } }
     if !word.front.is_empty() {
         let args = word.front.slice(1, word.front.len())
         args.push(cmd.program.clone())
@@ -331,6 +334,7 @@ fn Hub.leave_command(h: Hub, id: str) -> bool {
 priv fn command_outcome(c: Command, kept: bool, join: str) -> Outcome needs { std.sys.Fs } {
     let (shown, cut) = show_output(c.path, size_of(c.path), c.room) ?? ("Shell command output is no longer available.", false)
     let note = ending_note(c.end, c.exit, c.limit_ms)
+    if c.fenced && !note.is_empty() && is_refusal(shown) { note = "$note\n$FENCE_NOTE" }
     let text = if shown.is_empty() { no_output(c.exit) } else { shown }
     if !note.is_empty() { text = "$text$join$note" }
     let more = "{\"status\":\"completed\",\"truncated\":$cut"
@@ -343,6 +347,7 @@ priv fn command_outcome(c: Command, kept: bool, join: str) -> Outcome needs { st
 
 /// The answer to a call whose command ended while the turn waited. Its file goes when the answer holds all of it.
 fn Hub.finished_command(h: Hub, c: Command) -> Outcome needs { Io } {
+    if c.fenced && !(c.exit is .Some(.Code { code: 0 })) && is_refusal(show_progress(c.path, size_of(c.path)) ?? "") { h.note_fenced(c.sid, c.command) }
     let out = command_outcome(c, false, "\n")
     h.state.with { mut s => s.commands.list.retain { x => x.id != c.id } }
     if out.metadata.contains("\"outputPath\"") { sweep_outputs(h.setup.place.data) } else { remove_quiet(c.path) }

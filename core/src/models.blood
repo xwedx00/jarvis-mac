@@ -102,7 +102,7 @@ pub fn loops_for(s: Settings, r: Readings, hard: bool) -> u64 {
 
 /// How a model is to be started.
 @derive(Copy, Eq, Show)
-pub struct Manner {
+pub struct StartAs {
     /// How often Dory runs its shared layers.
     pub loops: u64 = 2
     /// With as little memory as possible, because something is built.
@@ -117,7 +117,7 @@ pub fn Model.environment(m: Model, s: Settings) -> Vec<str> {
 }
 
 /// The command that starts the engine with this model.
-pub fn Model.command(m: Model, dir: str, s: Settings, port: u64, how: Manner) -> Vec<str> {
+pub fn Model.command(m: Model, dir: str, s: Settings, port: u64, how: StartAs) -> Vec<str> {
     let out: Vec<str> = []
     if m.engine == "smol" {
         let e = "$dir/bin/engine"

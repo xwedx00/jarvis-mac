@@ -26,9 +26,11 @@ pub struct Rule {
 /// key | kind | usual value | least | most, or the choices | what it is
 const TABLE: str = r#"mode | choice | "ask" | ask auto | Whether commands and changes ask first.
 voice | bool | true | | Answers are spoken.
+manner.humour | int | 2 | 0 3 | 0 no jokes, 1 dry, 2 witty, 3 cheeky.
+manner.address | text | "" | | How Jarvis calls the owner. Empty: not at all, and it never guesses.
+manner.reactions | bool | true | | Small remarks at once while the model thinks, and when something is done.
 workspace | text | "" | | The folder that agents work in.
 system.keep_awake | bool | true | | The Mac stays awake while work runs.
-helpers.direct_messages | bool | false | | Helpers may write to each other. It costs more than it brings.
 max_agents | int | 6 | 1 32 | How many helpers may exist at once.
 resume | bool | true | | Unfinished work goes on after a restart.
 model.effort | choice | "none" | none low medium high | How long Qwen thinks before it answers.
@@ -44,7 +46,7 @@ memory.hint_tokens | int | 120 | 0 500 | The most tokens that these lines may ta
 mic.silence_s | int | 120 | 10 3600 | After so long without a sound the work goes on, although the microphone is open.
 commands.seconds | int | 120 | 1 86400 | How long a command may run unless it asks for more.
 commands.most_seconds | int | 1800 | 1 86400 | The most that a command may ask for.
-engine.cache_mib | int | 3264 | 260 65536 | Memory for the experts of Qwen 4 when the Mac is free. More is faster.
+engine.cache_mib | int | 2800 | 260 65536 | Memory for the experts of Qwen 4 when the Mac is free. More is faster.
 engine.context | int | 32768 | 2048 1048576 | How many tokens Qwen 4 can keep in view.
 engine.batch | int | 512 | 32 4096 | Tokens that are read at once.
 engine.io_threads | int | 12 | 1 64 | Threads that read experts from the SSD.
@@ -69,11 +71,11 @@ small.keep_loaded_s | int | 15 | 1 600 | How long the small model is held in mem
 small.fold_cache_mb | int | 256 | 0 4096 | Memory in which the small model keeps earlier talks. 0 is off.
 guard.on | bool | true | | Watch over the memory of the Mac. Without it the Mac can freeze.
 guard.target_mb | int | 600 | 0 4096 | Room in MB that is kept until macOS warns of short memory.
-guard.swap_mb_s | int | 50 | 5 2000 | When macOS writes more than this to the swap each second, something is paused.
-guard.unpack_mb_s | int | 800 | 50 20000 | The same when so much is taken out of compressed memory each second, because then programs wait for their own memory.
-guard.fast_cache_mib | int | 1680 | 260 65536 | From this size on Qwen has its fast mode. Between it and the smallest size there is nothing worth having.
+guard.swap_mb_s | int | 50 | 5 2000 | When macOS writes more than this to the swap each second and needs much of it back, something is paused.
+guard.unpack_mb_s | int | 1000 | 50 20000 | The same when so much is taken out of compressed memory each second, because then programs wait for their own memory.
+guard.fast_cache_mib | int | 1680 | 260 65536 | A cache between the smallest size and this one isn't worth having: builds stay squeezed, and Qwen gains little.
 guard.rest_ms | int | 50 | 0 5000 | How long Qwen rests after each token while memory is very short, so that others get the graphics chip and the SSD.
-guard.leak_mb | int | 1500 | 500 65536 | An unknown tool that is larger than this and has grown for 20 s is paused, and you are asked.
+guard.leak_mb | int | 1500 | 500 65536 | A tool that is larger than this and than ever before, and keeps growing, is paused, and you are asked.
 guard.smallest_cache_mib | int | 260 | 260 65536 | Qwen's memory for experts is never made smaller than this.
 guard.while_building | choice | "slow" | slow small stop never | While something is built: Qwen gets less memory, Dory takes over, no model works, or nothing gives way until the Mac would freeze.
 guard.crawl_tokens_s | real | 3.0 | 0 50 | When Qwen writes fewer tokens a second than this for 20 s, Dory takes over, if there is room. 0 is never.
@@ -92,7 +94,7 @@ priv fn built_in() -> Vec<Rule> {
         if p.len() < 4 { continue }
         let words = [w.clone() for w in p[3].split(" ") if !w.is_empty() && w != "|"]
         let r = Rule { key: p[0].clone(), kind: kind_named(p[1]) ?? .Text, usual: p[2].clone(), about: line[(line.rfind(" | ") ?? 0) + 3..].trim() }
-        r.restart = (r.key.starts_with("engine.") || r.key.starts_with("small.")) && r.key != "small.enabled" && r.key != "engine.ready_s"
+        r.restart = (r.key.starts_with("engine.") || r.key.starts_with("small.")) && r.key != "small.enabled" && r.key != "engine.ready_s" && r.key != "engine.routing"
         if r.kind == .Choice { r.choices = words } else if words.len() == 2 { r.least = real_of(words[0]); r.most = real_of(words[1]) }
         out.push(r)
     }
@@ -129,7 +131,7 @@ priv fn read_schema(raw: str) -> Vec<Rule> fails { std.json.Bad } {
         let key = c.str_or("key", "")?
         let usual = if c.opt_field("default")? is .Some(d) { std.text.from_utf8_lossy(d.raw()?) } else { "null" }
         let kind = kind_named(c.str_or("type", "")?) ?? .Text
-        let r = Rule { key: key.clone(), kind, usual, about: c.str_or("help", "")? }
+        let r = Rule { key: key.clone(), kind, usual, about: "${c.str_or("title", "")?}. ${c.str_or("help", "")?}".trim() }
         r.least = c.f64_or("min", -1_000_000_000.0)?
         r.most = c.f64_or("max", 1_000_000_000_000.0)?
         if c.opt_field("choices")? is .Some(found) {

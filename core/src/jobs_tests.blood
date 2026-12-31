@@ -1,0 +1,20 @@
+namespace jarvis
+
+test "what a model writes instead of a flag or a text" {
+    for t in ["{\"ok\":true}", "{\"ok\":\"true\"}", "{\"ok\":1}", "{\"ok\":\"Yes\"}"] { assert loose_flag(t, "ok") == .Some(true) }
+    for t in ["{\"ok\":false}", "{\"ok\":\"no\"}", "{\"ok\":0}"] { assert loose_flag(t, "ok") == .Some(false) }
+    for t in ["{}", "{\"ok\":null}", "{\"ok\":\"perhaps\"}", "{\"ok\":[]}"] { assert loose_flag(t, "ok") == .None }
+    assert said_in("{\"job\":\" \",\"task\":\"look\"}", ["job", "task"]) == "look" && loose_text("{\"note\":[\"a\",\"b\"]}", "note") == "a\nb"
+    assert loose_options("{\"options\":\"Blue, Red\"}") == ["Blue", "Red"] && loose_options("{\"options\":[{\"text\":\"Blue\"},\"Red\"]}") == ["Blue", "Red"] && loose_options("{}").is_empty()
+}
+
+test "the names of jobs" {
+    for t in ["j3", "J3", "3", " job 3", "job j3", "a3", "helper 3"] { assert job_named(t) == .Some("j3") }
+    for t in ["", "none", "null", "new"] { assert job_named(t) == .Some("") }
+    for t in ["logs", "j", "j3x", "job three"] { assert job_named(t) == .None }
+}
+
+test "checks that prove nothing" {
+    for t in ["true", ":", "echo ok", "true && echo done", "exit 0"] { assert proves_nothing(t) }
+    for t in ["", "false", "test -f a", "npm test && echo ok", "exit 1", "echo x > a", "echo $(make)"] { assert !proves_nothing(t) }
+}
