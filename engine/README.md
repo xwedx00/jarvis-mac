@@ -46,6 +46,9 @@ Download a supported GGUF (for example, [`Qwen4-35B-A3B-IQ1_M.gguf`](https://hug
 ### Optional: long contexts and several conversations (`--kv-dir`)
 Keeps Qwen4's K/V cache on the SSD with a fixed pool in memory. New, and not yet run on a Mac: see [docs/kv-on-disk.md](docs/kv-on-disk.md) and run `smol-kvcheck` first.
 
+### Little memory, other quantisations, errors
+The expert cache can shrink and grow while the engine runs, and with few experts in memory every answer is computed exactly. What that costs and all settings: [docs/memory-and-speed.md](docs/memory-and-speed.md). Not yet run on a Mac; `smol-bench MODEL.gguf --mode sizes` measures it.
+
 ### Optional: Faster Cold Start with `.q4pack`
 Standard GGUF files store each expert's `gate`, `up`, and `down` projections in three separate places on disk. `smol-repack` packs the hottest experts contiguously into a single `.q4pack` sidecar that `smol-metal` auto-discovers at startup (~1.5 s warm-up at 1.7 GB/s NVMe):
 
@@ -59,7 +62,7 @@ Standard GGUF files store each expert's `gate`, `up`, and `down` projections in 
 
 ## How It Works
 
-- **Smart RAM + SSD Expert Cache** — Keeps hot experts in Metal buffers using Aged-LFU and streams misses directly from NVMe via `MTLIOCommandQueue → MTLSharedEvent` (or contiguous `.q4pack` bursts).
+- **Smart RAM + SSD Expert Cache** — Keeps hot experts in Metal buffers using Aged-LFU and reads the others from the SSD straight into their place, as one piece when they are in the `.q4pack`.
 - **Zero-RAM Lookup Tables** — Token embeddings and Qwen4's 20.5B Engram/PLE table stay on SSD (`0 MiB` wired RAM) and are prefetched asynchronously on an E-core behind Layers 0–1.
 - **Custom Apple Silicon Metal Kernels** — Fused `half4` Hyper-Connections, 1-pass FP16 Gated DeltaNet recurrence, paired 32-lane `IQ1_M` MoE kernels, and shared-KV GQA-8 prefill attention.
 - **All Chips Working Together** — Combines Metal GPU, 4 Firestorm P-cores (ARM64 NEON/SDOT LM-head split), Apple AMX (`Accelerate` prefill offload), and Icestorm E-cores (`IOPool`).

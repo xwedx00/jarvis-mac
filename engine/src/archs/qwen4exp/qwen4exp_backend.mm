@@ -417,7 +417,6 @@ public:
         return true;
     }
 
-    // Leave a lost step without anything running behind: the word table's thread writes into a buffer of the next step.
     // While the SSD is slow (somebody else is using it), the state before each token is kept, 33 MB, so that a token
     // whose experts did not come in time can be done again. Without it the whole conversation has to be read again.
     bool     late = false;
@@ -449,6 +448,7 @@ public:
         tok_history.resize((size_t) n);
     }
 
+    // Leave a lost step without anything running behind: the word table's thread writes into a buffer of the next step.
     const float * step_lost(uint64_t ple_sig) {
         if (ev_ple && ple_sig > 0) while (ev_ple.signaledValue < ple_sig) usleep(500);
         ecache.settle();
@@ -502,7 +502,7 @@ public:
         const size_t before = ecache.bytes();
         const bool ok = ecache.resize(rt, mib << 20, err);
         if (!ecache.usable()) breaks("the expert cache has no memory");
-        if (ok && ecache.bytes() > before) ecache.plan_fill(warm_pct); // filled in small pieces by warm() and idle_step()
+        if (ok && ecache.bytes() > before) ecache.plan_fill(warm_pct); // filled in small pieces by the next steps and idle_step()
         choose_routing();
         if (opt.verbose) fprintf(stderr, "smol: expert cache %.0f -> %.0f MiB, %s routing\n", before / 1048576.0, ecache.bytes() / 1048576.0, exact_now ? "exact" : "fast");
         return ecache.bytes() >> 20;
@@ -960,6 +960,7 @@ public:
         // 4. Initialize generalized RAM+SSD ExpertCache (+ auto-detected .q4pack sequential pre-warm or calib pre-warm!)
         if (!ecache.init(rt, io, gguf.fd_nocache, hp.n_layer, hp.n_expert, exp_descs, opt.cache_mib, opt.verbose, err)) return false;
         if (const char * v = getenv("SMOL_READ_AHEAD")) ecache.ahead.most = std::clamp(atoi(v), 0, 8);
+        if (const char * v = getenv("SMOL_EVICT_HALF_LIFE")) ecache.half_life = std::max(0.0, atof(v));
         bool cache_prewarmed = false;
         const char * pack_env = getenv("SMOL_EXPERT_PACK");
         if (pack_env) {
@@ -1421,6 +1422,7 @@ public:
         if (kvp && !qsa_begin(T)) { broken = true; return nullptr; }
         const double t0 = now_s();
         ple_failed = false;
+        ecache.begin_token();
         ecache.begin_layer();
         choose_routing();
         if (ecache.filling()) { // the cache has just become larger
@@ -1793,6 +1795,7 @@ public:
             if (fast_1cb) {
                 *(int32_t *) b_dom_miss_cnt.contents = 0;
                 cpu_jobs.clear();
+                route_stops.clear();
                 cb1  = [rt.queue commandBuffer];
                 enc1 = new_enc(cb1);
             }
@@ -3105,7 +3108,7 @@ public:
                 if (rs.next >= 0 && !broken && !late) {
                     float w[16];
                     pick_experts((const float *) b_router_next.contents + (size_t) rs.next * hp.n_expert, ex, w);
-                    ecache.guess(rs.next, ex, read_ahead, st);
+                    ecache.guess(rs.next, ex, hp.n_expert_used, read_ahead, st);
                 }
             }
             if (!cpu_jobs.empty() || do_cpu_lm) {

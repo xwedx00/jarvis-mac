@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <list>
 #include <memory>
@@ -61,6 +62,10 @@ public:
     int       gguf_fd = -1;
     int32_t * map = nullptr; // [n_layers * n_experts] slot or -1; the table the graphics chip reads
     ReadAhead ahead;
+    // Which expert has to go. 0: the least used of the 32 oldest, where a use never fades. N: the least used of all, where
+    // a use counts half after N tokens. On invented traces 16 was better at 1 GB and worse at 260 MB, so it has to be
+    // measured with the model (smol-bench --mode sizes) before it becomes the rule.
+    double half_life = 0;
     std::string error;       // why the last need() failed
     double    patience = 0;  // seconds need() may take, 0: as long as it takes
     bool      slow = false;  // the last need() gave up because of that. The reads go on; settle() waits for them.
@@ -91,6 +96,15 @@ public:
         gr.pin.assign((size_t) next, 0);
         gr.pin_now = 1;
         gr.guessed.assign((size_t) next, 0);
+    }
+
+    void begin_token() {
+        if (half_life <= 0) return;
+        weight *= (float) std::exp2(1.0 / half_life); // instead of fading all the others
+        if (weight < 1e12f) return;
+        for (auto & g : groups) for (float & s : g.lfu_score) s /= weight;
+        for (auto & r : remembered) r.second /= weight;
+        weight = 1;
     }
 
     // ---- one layer after the other
@@ -161,15 +175,17 @@ public:
         return ok;
     }
 
-    // These will probably be needed next. The reads start now and nobody waits for them.
-    void guess(int il, const int * ex, int n, Stats & st) {
+    // These will probably be needed next, the likeliest first. At most `reads` that are not here are started now, and
+    // nobody waits for them.
+    void guess(int il, const int * ex, int n, int reads, Stats & st) {
         auto & gr = group_of(il);
         jobs.clear();
-        for (int i = 0; i < n; ++i) {
+        for (int i = 0; i < n && reads > 0; ++i) {
             const int64_t k = key(il, ex[i]);
             if (gr.slot_of.count(k)) continue;
             const int s = claim(gr, k, 0.5f);
             if (s < 0) break;
+            --reads;
             gr.pin[(size_t) s] = gr.pin_now;
             gr.guessed[(size_t) s] = 1;
             jobs_for(il, ex[i], gr, s, jobs);
@@ -200,7 +216,7 @@ public:
         plan.clear();
         fill_percent = std::clamp(percent, 10, 98);
         std::vector<std::pair<float, int64_t>> c;
-        for (const auto & [k, score] : remembered) c.push_back({1e6f + score, k});
+        for (const auto & [k, score] : remembered) c.push_back({2.0f + score / weight, k}); // the numbers of the pack are below 1
         const auto & use = mass ? *mass : pack_mass;
         for (int il = 0; il < n_layers && !use.empty(); ++il) {
             float sum = 0; // each layer counts the same
@@ -220,7 +236,6 @@ public:
             plan.push_back(k);
         }
         std::reverse(plan.begin(), plan.end()); // the best is taken from the back
-        remembered.clear();
     }
     bool filling() const { return !plan.empty(); }
 
@@ -233,6 +248,7 @@ public:
             plan.pop_back();
             const int il = (int) (k / n_experts), ex = (int) (k % n_experts);
             auto & gr = group_of(il);
+            remembered.erase(k); // not earlier: a cache may grow in several steps
             if (gr.slot_of.count(k)) continue;
             const int s = gr.lru.front();
             if (gr.key_of[(size_t) s] >= 0 || gr.state[(size_t) s].pending.load() > 0) continue; // no free slot left in this group
@@ -355,8 +371,10 @@ private:
     int fill_percent = 82, guess_made = 0, guess_used = 0;
 
     static uint8_t * place(void * base, size_t bytes, int s) { return (uint8_t *) base + (size_t) s * bytes; }
-    static void touch(Group & gr, int s) {
-        gr.lfu_score[(size_t) s] = gr.lfu_score[(size_t) s] * 0.995f + 1.0f;
+    float weight = 1; // of one use now
+    void touch(Group & gr, int s) {
+        float & u = gr.lfu_score[(size_t) s];
+        u = half_life > 0 ? u + weight : u * 0.995f + 1.0f;
         gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[(size_t) s]);
     }
     void claim_slot(Group & gr, int s, int64_t k, float score) {
@@ -364,17 +382,17 @@ private:
         gr.key_of[(size_t) s] = k;
         gr.slot_of[k] = s;
         if (map) map[k] = s;
-        gr.lfu_score[(size_t) s] = score;
+        gr.lfu_score[(size_t) s] = score * weight;
         gr.guessed[(size_t) s] = 0;
         gr.lru.splice(gr.lru.end(), gr.lru, gr.pos[(size_t) s]);
     }
-    // The least used of the 32 slots that were not used for the longest time. -1: all are pinned.
+    // See half_life. -1: all are pinned.
     int claim(Group & gr, int64_t k, float score) {
         int best = -1, seen = 0;
         for (const int s : gr.lru) {
             if (gr.pin[(size_t) s] == gr.pin_now || gr.state[(size_t) s].pending.load(std::memory_order_acquire) > 0) continue;
             if (best < 0 || gr.lfu_score[(size_t) s] < gr.lfu_score[(size_t) best]) best = s;
-            if (++seen >= 32) break;
+            if (++seen >= 32 && half_life <= 0) break;
         }
         if (best < 0) for (const int s : gr.lru) { // only unfinished reads are left: guesses or filling, less urgent than this
             if (gr.pin[(size_t) s] == gr.pin_now) continue;

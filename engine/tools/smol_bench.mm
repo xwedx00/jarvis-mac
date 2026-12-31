@@ -162,9 +162,84 @@ static const std::vector<std::string> kDecodePrompts = {
     "<|im_start|>user\nSummarize the key differences between TCP and UDP transport protocols.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"
 };
 
+// How fast is the engine with little memory, what does one token cost, and are the answers still the same?
+// Everything is decoded with exact routing on the same text, so all rows must give the same logits, bit for bit.
+static int run_sizes(smol::Options opt, const llama_vocab * vocab) {
+    const std::vector<int32_t> t = tokenize_text(vocab, kHeldoutText, true);
+    const size_t head = 160, warm = 16, timed = 48;
+    if (t.size() < head + warm + timed) { fprintf(stderr, "text too short\n"); return 1; }
+    setenv("SMOL_AMX_PF_FRAC", "0", 1); // the split between CPU and GPU depends on what is in memory
+    struct Way { const char * name; std::vector<std::pair<const char *, const char *>> env; std::vector<size_t> mib; bool exact; };
+    const size_t full = opt.cache_mib;
+    const Way ways[] = {
+        {"two buffers a layer (old)", {{"SMOL_EXACT_1CB", "0"}}, {full, 1024, 260}, true},
+        {"one buffer a token",        {{"SMOL_READ_AHEAD", "0"}}, {full, 1024, 260}, true},
+        {"+ reading ahead (default)", {}, {full, 1024, 512, 260}, true},
+        {"+ fading use, 16 tokens",   {{"SMOL_EVICT_HALF_LIFE", "16"}}, {1024, 512, 260}, true},
+        {"+ waiting awake",           {{"SMOL_SPIN", "1"}}, {full, 260}, true},
+        {"fast mode",                 {}, {full}, false},
+    };
+    printf("%-26s %6s %8s %9s %7s %6s %8s %7s %7s %9s  %s\n", "", "cache", "tokens/s", "MiB/token", "misses", "hits", "buffers", "GPU ms", "guesses", "footprint", "answers");
+    std::vector<std::vector<float>> want;
+    bool ok = true;
+    for (const auto & w : ways) @autoreleasepool {
+        setenv("SMOL_FAST_MIN_MIB", "1000000", 1);
+        if (!w.exact) unsetenv("SMOL_FAST_MIN_MIB");
+        for (const auto & e : w.env) setenv(e.first, e.second, 1);
+        smol::Engine eng;
+        std::string err;
+        opt.verbose = false;
+        bool up = false;
+        @autoreleasepool { up = eng.init(opt, err); }
+        for (const auto & e : w.env) unsetenv(e.first);
+        if (!up) { printf("FAIL  %s\n", err.c_str()); return 1; }
+        for (const size_t mib : w.mib) {
+            const size_t now = eng.set_cache_mib(mib, err);
+            if (!err.empty()) { printf("FAIL  %s\n", err.c_str()); return 1; }
+            while (eng.idle_step()) {}
+            eng.reset();
+            bool same = true;
+            double t0 = 0;
+            smol::Stats a;
+            bool good = eng.eval(t.data(), (int) head, true) != nullptr;
+            for (size_t i = 0; good && i < warm + timed; ++i) {
+                if (i == warm) { a = eng.stats(); t0 = wall_s(); }
+                const float * lg = eng.step(t[head + i], true);
+                good = lg != nullptr;
+                if (!good || !w.exact || i % 4 != 0) continue; // comparing costs a little time, in all rows the same
+                if (want.size() <= i / 4) want.emplace_back(lg, lg + eng.n_vocab());
+                else same = same && memcmp(want[i / 4].data(), lg, (size_t) eng.n_vocab() * sizeof(float)) == 0;
+            }
+            if (!good) { printf("FAIL  the engine stopped, see above\n"); return 1; }
+            const double s = wall_s() - t0, n = (double) timed;
+            const auto & b = eng.stats();
+            const double hit = (double) (b.hits - a.hits), miss = (double) (b.misses - a.misses), guess = (double) (b.guess_reads - a.guess_reads);
+            char g[16] = "-";
+            if (guess > 0) snprintf(g, sizeof(g), "%.0f%%", 100.0 * (double) (b.guess_used - a.guess_used) / guess);
+            printf("%-26s %6zu %8.2f %9.1f %7.1f %5.1f%% %8.1f %7.1f %7s %5.0f MiB  %s\n", w.name, now, n / s, (double) (b.bytes_read - a.bytes_read) / 1048576.0 / n, miss / n,
+                   100.0 * hit / std::max(1.0, hit + miss), (double) (b.n_cb - a.n_cb) / n, 1000.0 * (b.t_route_wait - a.t_route_wait) / n, g, phys_footprint_mib(),
+                   !w.exact ? "fast" : same ? "the same bits" : "DIFFERENT");
+            fflush(stdout);
+            ok = ok && same;
+        }
+        // Giving memory back and taking it again, as the guard does it.
+        const double a = wall_s();
+        eng.set_cache_mib(260, err);
+        const double b = wall_s(), low = phys_footprint_mib();
+        eng.set_cache_mib(full, err);
+        const double c = wall_s();
+        int steps = 1;
+        while (eng.idle_step()) ++steps;
+        printf("%-26s back to 260 MiB in %.0f ms (footprint %.0f MiB), room again in %.0f ms, full again after %.1f s in %d pieces\n", "", (b - a) * 1e3, low, (c - b) * 1e3, wall_s() - c, steps);
+        if (!err.empty()) { printf("FAIL  %s\n", err.c_str()); ok = false; }
+    }
+    printf(ok ? "PASS  the same answers at every size\n" : "FAIL  answers depend on the size or the way\n");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: smol-bench MODEL.gguf [--mode bench|golden|quality|needle] [--golden FILE] [--ctx N] [--ubatch N] [--cache-mib N] [--decode N] [--json FILE] [--label STR] [--kv-dir DIR] [--kv-pool-mib N]\n");
+        fprintf(stderr, "usage: smol-bench MODEL.gguf [--mode bench|sizes|golden|quality|needle] [--golden FILE] [--ctx N] [--ubatch N] [--cache-mib N] [--decode N] [--json FILE] [--label STR] [--kv-dir DIR] [--kv-pool-mib N]\n");
         return 1;
     }
     smol::Options opt;
@@ -222,6 +297,8 @@ int main(int argc, char ** argv) {
         return 1;
     }
     const llama_vocab * vocab = llama_model_get_vocab(lmodel);
+
+    if (mode == "sizes") return run_sizes(opt, vocab);
 
     smol::Engine eng;
     std::string err;

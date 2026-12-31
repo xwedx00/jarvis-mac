@@ -1290,6 +1290,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                 st.eng.reset();
                 st.cached_tokens.clear();
             } else if (st.turn_tokens.size() > st.sys_tokens.size() && ServerState::begins_with(prompt_tokens, st.turn_tokens)) {
+                if (!ServerState::begins_with(st.cached_tokens, st.turn_tokens)) st.store_talk(); // another one is in the engine
                 st.eng.restore_state(st.turn_kv);
                 st.cached_tokens = st.turn_tokens;
                 reused = st.turn_tokens.size();
@@ -2420,7 +2421,8 @@ int main(int argc, char ** argv) {
             wall_now() - t_init0, st.eng.arch_name().c_str(), st.cfg.model_path.c_str(), st.cfg.alias.c_str(),
             st.eng.n_vocab(), st.cfg.max_ctx);
 
-    st.want_cache_mib = (long) st.cfg.cache_mib; // the same size again: tells us the real one
+    st.cache_mib_now = (long) st.cfg.cache_mib;
+    if (st.eng.arch_name() == "qwen4exp") st.want_cache_mib = (long) st.cfg.cache_mib; // the same size again: tells us the real one
     st.apply_memory();
     st.eng.set_rest_hook([&st] { st.rest(); });
     if (!st.cfg.kv_dir.empty()) {

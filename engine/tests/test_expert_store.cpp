@@ -99,9 +99,11 @@ static void walk(bool with_pack, uint32_t seed) {
     World w(40, 24, with_pack ? "a" : "b");
     if (with_pack) CHECK(w.s.attach_pack(w.packed, false));
     std::mt19937 g(seed);
+    if (seed == 3) w.s.half_life = 0.5; // the weight has to start again every 20 tokens
     for (int token = 0; token < 800; ++token) {
         if (g() % 20 == 0) { const int next = 12 + (int) (g() % 29); const bool more = next > w.s.groups[0].n_slots; w.resize(next); if (more) w.s.plan_fill(82); w.all_true(); }
         if (w.s.filling()) w.s.fill(1 + (int) (g() % 12), w.st);
+        w.s.begin_token();
         const bool trouble = g() % 60 == 0;
         for (int il = 0; il < LAYERS; ++il) {
             int ex[8]; std::set<int> had; int32_t slot[8];
@@ -110,7 +112,7 @@ static void walk(bool with_pack, uint32_t seed) {
             w.s.begin_layer();
             CHECK(w.s.need(il, ex, 8, slot, w.st)); // a few failures are repaired by trying again
             for (int k = 0; k < 8; ++k) CHECK(slot[k] >= 0 && w.right(il, ex[k], slot[k]));
-            if (il + 1 < LAYERS) { int next[4]; for (int & e : next) e = (int) (g() % EXPERTS); w.s.guess(il + 1, next, 4, w.st); }
+            if (il + 1 < LAYERS) { int next[4]; for (int & e : next) e = (int) (g() % EXPERTS); w.s.guess(il + 1, next, 4, 3, w.st); }
             // While the graphics chip works on this layer, guesses must not touch its slots.
             for (int k = 0; k < 8; ++k) CHECK(w.right(il, ex[k], slot[k]));
         }
@@ -128,7 +130,7 @@ static void broken_disk() {
     w.s.begin_layer();
     CHECK(!w.s.need(0, ex, 8, slot, w.st) && !w.s.error.empty());
     for (int k = 0; k < 8; ++k) CHECK(slot[k] == -1 && w.map[(size_t) ex[k]] == -1);
-    w.s.guess(1, ex, 4, w.st); w.s.settle(); // a guess that fails is nobody's problem
+    w.s.guess(1, ex, 8, 4, w.st); CHECK(w.st.guess_reads == 4); w.s.settle(); // a guess that fails is nobody's problem
     CHECK(w.s.groups[1].slot_of.empty());
     std::vector<IOPool::Job> jobs{{w.fd, 0, 100, w.s.groups[0].a.data()}};
     CHECK(!w.io.run_all(jobs));
@@ -209,6 +211,6 @@ static void too_many() {
 
 int main() {
     char t[] = "/tmp/expert-store-XXXXXX"; CHECK(mkdtemp(t)); dir = t;
-    walk(true, 1); walk(false, 2); broken_disk(); slow_disk(); reopened(); packs(); too_many();
+    walk(true, 1); walk(false, 2); walk(true, 3); broken_disk(); slow_disk(); reopened(); packs(); too_many();
     if (system(("rm -rf '" + dir + "'").c_str()) != 0) return 1;
 }
