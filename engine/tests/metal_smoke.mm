@@ -3,6 +3,8 @@
 //   metal_smoke SHADER_DIR        (the build/shaders folder: ggml_mv, smol_common, qwen4exp, qsa_paged)
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <dispatch/dispatch.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
