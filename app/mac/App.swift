@@ -40,11 +40,12 @@ final class App: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.page.send(self.talk.voiceList)
         }
-        key.onPress = { [weak self] in self?.talk.press() }
+        key.onPress = { [weak self] in self?.talk.press(fromPage: false) }
         key.onRelease = { [weak self] in self?.talk.letGo(tapToggles: true) }
         key.registerTalk()
         muteKey.onPress = { [weak self] in self?.toggleMute() }
         muteKey.registerMute()
+        page.onAway = { [weak self] in self?.talk.pageIsAway() }
         page.onOpen = { [weak self] in self?.talk.windowIsOpen($0) }
 
         page.show()
@@ -113,7 +114,7 @@ final class App: NSObject, NSApplicationDelegate {
         let on = message["on"] as? Bool
         switch message["do"] as? String {
         case "talk":
-            if on ?? true { talk.press() } else { talk.letGo(tapToggles: false) }
+            if on ?? true { talk.press(fromPage: true) } else { talk.letGo(tapToggles: false) }
         case "stopTalking":
             talk.letGo(tapToggles: false)
         case "wake":

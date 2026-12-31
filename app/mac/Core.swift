@@ -53,8 +53,11 @@ final class CoreClient {
 
     /// `then` is called once the core has taken it.
     func post(_ path: String, _ body: [String: Any] = [:], then: (() -> Void)? = nil) {
-        if let now = box.add(Outbox.Post(path, body, then: then)), let request = request(now.path, now.body) {
-            session.dataTask(with: request) { _, response, _ in
+        if let now = box.add(Outbox.Post(path, body, then: then)) {
+            guard let request = request(now.path, now.body) else { return box.opened() }
+            session.dataTask(with: request) { [weak self] _, response, _ in
+                self?.box.opened()
+                self?.sendNext()
                 if let status = (response as? HTTPURLResponse)?.statusCode, (200..<300).contains(status) { now.then?() }
             }.resume()
         }
@@ -185,11 +188,14 @@ final class CoreKeeper {
 
     /// Call at the start, when the events end, and when the user wants another try.
     func check(userAsked: Bool = false) {
-        if state == .stopping || isChecking { return }
+        if state == .stopping { return }
         if userAsked { startTimes = [] }
-        isChecking = true
+        if isChecking && !userAsked { return }
         waitingSince = now()
         state = .starting
+        // After a failure it goes on asking by itself, only more slowly.
+        if isChecking { return }
+        isChecking = true
         ask()
     }
 

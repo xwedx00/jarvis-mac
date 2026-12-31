@@ -6,7 +6,7 @@ The expectations are also in `mac/Steps.swift`; change both.
 
 | step | from | to | expected | why |
 |---|---|---|---|---|
-| `open` | key, second Space or button | the first sound from the microphone | 120 ms | the engine is prepared and only has to start. After Space it already runs since the first press: under 25 ms. Hands-free starts echo cancellation: about 500 ms, once |
+| `open` | key, second Space or button | the first sound from the microphone | 120 ms | the engine is prepared and only has to start. After Space it already runs since the first press: under 25 ms. Not with wireless headphones: opening their microphone spoils their sound, so it waits for the second press. Hands-free starts echo cancellation: about 500 ms, once |
 | `notice` | the first sound of a voice | the sentence is open and Jarvis is silent | 130 ms | 0.1 s of sound, one buffer of 21 ms |
 | `words` | the first sound of a voice | the first words on the screen | 850 ms | read again every 0.7 s, about 0.15 s each time |
 | `turn` | the last sound | the sentence is taken as finished | 400 ms | 0.35 s of silence, then Smart Turn; up to 2 s when it hears that more will come |

@@ -100,7 +100,7 @@ final class Speaker {
         if !isHeld { return }
         isHeld = false
         soundEnds += now - heldSince
-        if isSpeaking, let player = audio.currentPlayer, !player.isPlaying { player.play() }
+        if isSpeaking, let player = audio.currentPlayer, !player.isPlaying { _ = audio.play(player) }
         work()
     }
 
@@ -202,8 +202,7 @@ final class Speaker {
         // A quarter of a second in stock, so that a busy Mac doesn't make it stutter at the start.
         if !isHeld && (isLast || stock >= 0.25) {
             stock = 0
-            player.play()
-            Step.voice.end()
+            if audio.play(player) { Step.voice.end() }
         }
     }
 

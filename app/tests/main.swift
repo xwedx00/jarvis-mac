@@ -234,6 +234,7 @@ do {
     check(box.next() == nil, "one at a time")
     same(box.add(Post("/mic", ["open": true]))?.path, "/mic", "opening overtakes")
     same(paths(), ["/say"], "and makes the waiting close void")
+    box.opened()
     box.finished()
     _ = box.next()
     box.again()
@@ -244,6 +245,55 @@ do {
     check(box.add(Post("/mic", ["open": true])) == nil, "a close on its way has to arrive first")
     box.finished()
     same(box.next()?.body["open"] as? Bool, true, "then it opens")
+    box.finished()
+
+    check(box.add(Post("/mic", ["open": true])) != nil, "opened again")
+    _ = box.add(Post("/say", ["text": "x"]))
+    _ = box.add(Post("/mic", ["open": false]))
+    same(box.next()?.path, "/say", "words needn't wait")
+    box.finished()
+    check(box.next() == nil, "a close waits for the answer to its open")
+    box.opened()
+    same(box.next()?.body["open"] as? Bool, false, "then it goes")
+}
+
+// MARK: The microphone
+
+do {
+    var wishes = MicrophoneWishes()
+    same(wishes.need(isAllowed: true), .nothing, "nobody wants it")
+    wishes.isHandsFree = true
+    same(wishes.need(isAllowed: true), .listenAndSpeak, "hands-free")
+    wishes.mute()
+    same(wishes.need(isAllowed: true), .nothing, "muted")
+    wishes.isTurn = true
+    same(wishes.need(isAllowed: true), .listen, "muted, but asked for")
+    wishes.isTurn = false
+    wishes.isMuted = false
+    same(wishes.need(isAllowed: true), .listenAndSpeak, "hands-free is back")
+    wishes.press(fromPage: false)
+    check(!wishes.isHeldByLostPage(), "the global key does not depend on the page")
+    wishes.press(fromPage: true)
+    check(wishes.isHeldByLostPage(), "the page held it")
+    check(wishes.failed(), "somebody waited for it")
+    check(!wishes.isUsersTurn && wishes.need(isAllowed: true) == .nothing, "after a failure nobody holds anything")
+    wishes.isStandby = true
+    check(!wishes.failed(), "nobody has to be told")
+    same(wishes.need(isAllowed: false), .nothing, "standby never asks for permission")
+
+    var rule = MemoryRule()
+    rule.level("tight", at: 0)
+    check(rule.isShort && rule.keepsRecognition(at: 1000), "tight never costs recognition")
+    rule.level("parked", at: 1000)
+    rule.level("parked", at: 1100)
+    check(rule.keepsRecognition(at: 1110) && !rule.keepsRecognition(at: 1121), "parked does after two minutes")
+    rule.level("free", at: 1200)
+    check(!rule.isShort && rule.keepsRecognition(at: 1200), "and then it's over")
+
+    var count = FailureCount()
+    check(!count.failed() && !count.failed(), "twice is chance")
+    count.succeeded()
+    check(!count.failed() && !count.failed() && count.failed(), "three in a row are not")
 }
 
 // MARK: Words

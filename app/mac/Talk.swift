@@ -29,21 +29,15 @@ final class Talk {
         }
     }
 
-    /// The microphone is open all the time, unless it is muted.
-    private(set) var isHandsFree = false
-    private(set) var isMuted = false
-    /// Opened for one sentence, by pressing Space twice.
-    private var isTurn = false
+    /// Who wants the microphone.
+    private var wishes = MicrophoneWishes()
     private var turnCount = 0
-    /// The microphone runs already because it may be wanted in a moment.
-    private var isAwake = false
     private var wakes = 0
-    /// The user wants the microphone to run always, so that nothing can be missed.
-    private var isStandby = UserDefaults.standard.bool(forKey: "standby")
+    /// Since when the microphone is waited for, because its device isn't ready.
+    private var waitingSince: Double?
     /// What the core was told last.
     private var isWorldStopped = false
     private var key = HoldOrTap()
-    private var isKeyDown = false
     private var presses = 0
     private var lettingGo: DispatchWorkItem?
     /// The sentence that gets the sound.
@@ -76,20 +70,21 @@ final class Talk {
     init(client: CoreClient) {
         self.client = client
         speaker = Speaker(audio: audio, out: appleOut)
+        wishes.isStandby = UserDefaults.standard.bool(forKey: "standby")
         speaker.speed = UserDefaults.standard.object(forKey: "rate") as? Double ?? 1
         audio.onSound = { [weak self] in self?.hear($0) }
         audio.onPlayed = { [weak self] in self?.played($0) }
         audio.onSpeakerLost = { [weak self] in self?.speaker.startOver() }
         audio.onMicrophoneLost = { [weak self] error in
+            // Changing all the time: give up. Otherwise its device may only need a moment.
+            if (error as? Audio.Failure) == .noFormat { self?.loseMicrophone(error) } else { _ = self?.waitForMicrophone(error) }
+        }
+        speaker.onChange = { [weak self] in
             guard let self else { return }
-            self.isHandsFree = false
-            self.isTurn = false
-            self.stopTurns()
-            self.endSentence()
-            self.problem = Problem(text: error.localizedDescription, pane: "microphone")
+            // A muted microphone was left to Jarvis until now.
+            if !self.speaker.isSpeaking { self.adjustMicrophone() }
             self.changed()
         }
-        speaker.onChange = { [weak self] in self?.changed() }
         local.onChange = { [weak self] in
             self?.chooseVoice()
             self?.onVoices?()
@@ -110,7 +105,9 @@ final class Talk {
 
     // MARK: For the page and the menu
 
-    var isListening: Bool { isKeyDown || isTurn || current != nil }
+    var isHandsFree: Bool { wishes.isHandsFree }
+    var isMuted: Bool { wishes.isMuted }
+    var isListening: Bool { wishes.isUsersTurn || current != nil }
     var isSpeaking: Bool { speaker.isSpeaking }
 
     /// The `native` event without `key`, see BRIDGE.md.
@@ -123,7 +120,7 @@ final class Talk {
             "listening": isListening,
             "handsFree": isHandsFree,
             "muted": isMuted,
-            "standby": isStandby,
+            "standby": wishes.isStandby,
             "speaking": isSpeaking,
             "voice": voice?.id ?? "",
             "voiceName": voice?.name ?? "",
@@ -174,6 +171,7 @@ final class Talk {
     private var input: SpeechIn { local.input ?? appleIn }
 
     private func changed() {
+        releaseSpeaker()
         tellMicrophone()
         tellCore()
         keepTicking()
@@ -188,7 +186,7 @@ final class Talk {
     /// While the user speaks, or may begin any moment, everything else on this Mac stands still. It goes on when their words
     /// have been sent.
     private func tellMicrophone() {
-        let isOpen = isKeyDown || isTurn || !open.isEmpty
+        let isOpen = wishes.isUsersTurn || !open.isEmpty
         if isOpen == isWorldStopped { return }
         isWorldStopped = isOpen
         client.post("/mic", ["open": isOpen])
@@ -249,48 +247,44 @@ final class Talk {
 
     /// Space was pressed once, and a second time may follow.
     func wake() {
-        guard microphonePermission == "granted", speechPermission == "granted" else { return }
-        isAwake = true
+        guard microphonePermission == "granted", speechPermission == "granted", !Audio.isWireless else { return }
+        wishes.isAwake = true
         wakes += 1
         let wake = wakes
         adjustMicrophone()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             guard let self, self.wakes == wake else { return }
-            self.isAwake = false
+            self.wishes.isAwake = false
             self.adjustMicrophone()
         }
     }
 
     /// Opens the microphone for one sentence; a pause ends it. Called again: the sentence is finished now.
     func setTurn(_ on: Bool) {
-        if on == isTurn { return }
+        if on == wishes.isTurn { return }
         if !on {
-            isTurn = false
+            wishes.isTurn = false
             finishSentence()
             adjustMicrophone()
-            releaseSpeaker()
             changed()
             return
         }
         guard mayListen() else { return }
-        isTurn = true
+        wishes.isTurn = true
         turnCount += 1
         let turn = turnCount
-        guard listen() else {
-            isTurn = false
-            return changed()
-        }
+        guard listen() else { return }
         // Nobody has said anything: the core lets the work go on after two minutes too.
         DispatchQueue.main.asyncAfter(deadline: .now() + 120) { [weak self] in
-            if let self, self.isTurn, self.turnCount == turn, self.current == nil { self.setTurn(false) }
+            if let self, self.wishes.isTurn, self.turnCount == turn, self.current == nil { self.setTurn(false) }
         }
         changed()
     }
 
-    func toggleTurn() { setTurn(!isTurn) }
+    func toggleTurn() { setTurn(!wishes.isTurn) }
 
-    /// The key goes down, or the ball is pressed.
-    func press() {
+    /// The key goes down, or the ball in the page is pressed.
+    func press(fromPage: Bool) {
         guard key.press(at: now) else { return }
         // Pressed again before the last words were sent.
         if let last = lettingGo {
@@ -301,14 +295,10 @@ final class Talk {
             _ = key.release(at: now)
             return
         }
-        isKeyDown = true
+        wishes.press(fromPage: fromPage)
         presses += 1
         let press = presses
-        guard listen() else {
-            _ = key.release(at: now)
-            isKeyDown = false
-            return changed()
-        }
+        guard listen() else { return }
         if let current { current.isDoubtful = false } else {
             beginSentence(isDoubtful: false)
             give(before)
@@ -316,9 +306,14 @@ final class Talk {
         before = []
         // The release got lost, or somebody put a book on the key.
         DispatchQueue.main.asyncAfter(deadline: .now() + 180) { [weak self] in
-            if let self, self.isKeyDown, self.presses == press { self.letGo(tapToggles: false) }
+            if let self, self.wishes.isKeyDown, self.presses == press { self.letGo(tapToggles: false) }
         }
         changed()
+    }
+
+    /// The page was closed or loaded again, or another window has the keyboard: it will never tell of the release.
+    func pageIsAway() {
+        if wishes.isHeldByLostPage() { letGo(tapToggles: false) }
     }
 
     /// What every way to open the microphone has in common.
@@ -335,9 +330,9 @@ final class Talk {
 
     /// `tapToggles`: a short press switches hands-free. The page does that itself for the ball.
     func letGo(tapToggles: Bool) {
-        guard let release = key.release(at: now), isKeyDown else { return }
+        guard let release = key.release(at: now), wishes.isKeyDown else { return }
         if release == .tap {
-            isKeyDown = false
+            wishes.release()
             endSentence()
             if tapToggles { setHandsFree(!isHandsFree) } else { adjustMicrophone() }
             changed()
@@ -347,10 +342,9 @@ final class Talk {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.lettingGo != nil else { return }
             self.lettingGo = nil
-            self.isKeyDown = false
+            self.wishes.release()
             self.detector.reset()
             self.finishSentence()
-            self.releaseSpeaker()
             self.adjustMicrophone()
             self.changed()
         }
@@ -359,15 +353,15 @@ final class Talk {
     }
 
     func setHandsFree(_ on: Bool) {
-        isMuted = false
+        wishes.isMuted = false
         if on == isHandsFree {
             adjustMicrophone()
             return changed()
         }
         endSentence()
         detector = TurnDetector()
-        isHandsFree = on && mayListen()
-        if !adjustMicrophone() { isHandsFree = false }
+        wishes.isHandsFree = on && mayListen()
+        adjustMicrophone()
         changed()
     }
 
@@ -376,10 +370,7 @@ final class Talk {
     func setMuted(_ on: Bool) {
         if on {
             Step.mute.begin()
-            isMuted = true
-            isTurn = false
-            isAwake = false
-            isKeyDown = false
+            wishes.mute()
             _ = key.release(at: now)
             lettingGo?.cancel()
             lettingGo = nil
@@ -387,9 +378,8 @@ final class Talk {
             adjustMicrophone()
             Step.mute.end()
             finishSentence()
-            releaseSpeaker()
         } else {
-            isMuted = false
+            wishes.isMuted = false
             adjustMicrophone()
         }
         changed()
@@ -397,8 +387,8 @@ final class Talk {
 
     /// Forget what was said, close what was opened for it.
     func cancel() {
-        isTurn = false
-        isKeyDown = false
+        wishes.isTurn = false
+        wishes.release()
         _ = key.release(at: now)
         lettingGo?.cancel()
         lettingGo = nil
@@ -413,7 +403,7 @@ final class Talk {
     }
 
     func setStandby(_ on: Bool) {
-        isStandby = on
+        wishes.isStandby = on
         UserDefaults.standard.set(on, forKey: "standby")
         adjustMicrophone()
         changed()
@@ -425,30 +415,62 @@ final class Talk {
         if isOpen { adjustMicrophone() }
     }
 
-    /// Opens, changes or closes the microphone, whatever fits all of the above. False when it can't be had.
+    /// Opens, changes or closes the microphone, whatever fits the wishes. False when it can't be had; then nobody wishes for it
+    /// any more.
     @discardableResult
     private func adjustMicrophone() -> Bool {
         let isAllowed = microphonePermission == "granted"
-        let wantsBoth = isHandsFree && !isMuted
-        let wantsAny = wantsBoth || isKeyDown || isTurn || isAwake || (isStandby && !isMuted && isAllowed)
-        var isFine = true
-        if !wantsAny {
-            audio.closeMicrophone()
+        let need = wishes.need(isAllowed: isAllowed)
+        if need == .nothing {
+            waitingSince = nil
             before = []
-            if isAllowed { audio.prepareMicrophone() }
-        } else if !audio.isMicrophoneOpen || audio.isOpenForBoth != wantsBoth {
+            if audio.cancelsEcho && speaker.isSpeaking {
+                // Closing it would cut Jarvis off, they share one engine. It follows when Jarvis has finished.
+                audio.setDeaf(true)
+            } else {
+                audio.closeMicrophone()
+                if isAllowed { audio.prepareMicrophone() }
+            }
+        } else if !audio.isMicrophoneOpen || audio.isOpenForBoth != (need == .listenAndSpeak) {
             resampler = Resampler(to: Self.format)
             do {
-                try audio.openMicrophone(handsFree: wantsBoth)
+                try audio.openMicrophone(handsFree: need == .listenAndSpeak)
+                waitingSince = nil
             } catch {
-                show(Problem(text: error.localizedDescription, pane: "microphone"))
-                isFine = false
+                return waitForMicrophone(error)
             }
+        } else {
+            audio.setDeaf(false)
         }
-        let wantsTurns = isFine && (wantsBoth || isTurn)
+        let wantsTurns = need == .listenAndSpeak || wishes.isTurn
         if wantsTurns && turns == nil { startTurns() }
         if !wantsTurns { stopTurns() }
-        return isFine
+        return true
+    }
+
+    /// After sleep, and while headphones come and go, a microphone that is there has no sound for up to half a second.
+    private func waitForMicrophone(_ error: Error) -> Bool {
+        let since = waitingSince ?? now
+        guard Audio.hasMicrophone, now - since < 1.5 else {
+            loseMicrophone(error)
+            return false
+        }
+        waitingSince = since
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            // Unless nobody wants it any more, or somebody else got it.
+            if let self, self.waitingSince == since { self.adjustMicrophone() }
+        }
+        return true
+    }
+
+    private func loseMicrophone(_ error: Error) {
+        waitingSince = nil
+        let hasWaited = wishes.failed()
+        _ = key.release(at: now)
+        stopTurns()
+        endSentence()
+        if hasWaited { problem = Problem(text: error.localizedDescription, pane: "microphone") }
+        changed()
     }
 
     private func startTurns() {
@@ -552,12 +574,15 @@ final class Talk {
 
     private func hear(_ samples: [Float], at time: Double) {
         let decibels = Loudness.decibels(samples)
-        if isKeyDown {
+        if wishes.isKeyDown {
             userLevel.add(decibels)
             give(samples)
             return
         }
-        guard isTurn || (isHandsFree && !isMuted) else { return remember(samples) }
+        guard wishes.isTurn || (isHandsFree && !isMuted) else {
+            if !isMuted { remember(samples) }
+            return
+        }
         // Without echo cancellation the microphone hears Jarvis; then that part is silence for everybody.
         let passes = audio.cancelsEcho || gate.passes(decibels, at: time)
         turns?.hear(passes ? samples : [Float](repeating: 0, count: samples.count))
@@ -569,7 +594,7 @@ final class Talk {
                 remember(samples)
             }
         }
-        let over = !isTurn && speaker.isSpeaking && current == nil
+        let over = !wishes.isTurn && speaker.isSpeaking && current == nil
         let action = detector.hear(
             passes ? decibels : Loudness.silence, seconds: Double(samples.count) / 16000, at: time, overSpeech: over)
         switch action {
@@ -577,7 +602,7 @@ final class Talk {
             // It took a tenth of a second of sound to notice.
             Step.notice.begin(ago: 0.1)
             Step.words.begin(ago: 0.1)
-            beginSentence(isDoubtful: !isTurn && time - lastAudible < (audio.cancelsEcho ? 0.3 : 1))
+            beginSentence(isDoubtful: !wishes.isTurn && time - lastAudible < (audio.cancelsEcho ? 0.3 : 1))
             tellMicrophone()
             speaker.hold()
             give(before)
@@ -590,7 +615,7 @@ final class Talk {
         case .end:
             Step.turn.end()
             finishSentence()
-            if isTurn { setTurn(false) }
+            if wishes.isTurn { setTurn(false) }
             changed()
         case .abandon:
             endSentence()
@@ -711,7 +736,7 @@ final class Talk {
 
     /// Jarvis may go on once nobody is speaking.
     private func releaseSpeaker() {
-        if open.isEmpty && !isKeyDown && !isTurn { speaker.release() }
+        if open.isEmpty && !wishes.isUsersTurn { speaker.release() }
     }
 
     // MARK: Loudness

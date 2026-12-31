@@ -23,13 +23,18 @@ struct Outbox {
 
     private(set) var waiting: [Post] = []
     private(set) var sending: Post?
+    /// So many opens are on their way beside the others.
+    private var opening = 0
 
     /// Returns what has to be sent now, beside the one that is on its way.
     mutating func add(_ post: Post) -> Post? {
         if post.opens {
             // A close that hasn't left yet is out of date. One on its way has to arrive first.
             waiting.removeAll { $0.closes }
-            if sending?.closes != true { return post }
+            if sending?.closes != true {
+                opening += 1
+                return post
+            }
             waiting.insert(post, at: 0)
             return nil
         }
@@ -41,12 +46,17 @@ struct Outbox {
 
     /// The next one to send, when none is on its way.
     mutating func next() -> Post? {
-        if sending != nil || waiting.isEmpty { return nil }
+        guard sending == nil, let first = waiting.first else { return nil }
+        // On two connections the close could arrive before its open, and the work would stand still for minutes.
+        if first.closes && opening > 0 { return nil }
         sending = waiting.removeFirst()
         return sending
     }
 
     mutating func finished() { sending = nil }
+
+    /// The answer to an open that overtook the others.
+    mutating func opened() { opening -= 1 }
 
     /// It didn't get through, try it again before all others.
     mutating func again() {

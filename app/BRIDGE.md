@@ -13,7 +13,7 @@ The app accepts messages only from the main frame of `http://127.0.0.1:<port>`. 
 | `{do: "talk", on: true}` (or without `on`) | like pressing the talk key: Jarvis falls silent, the microphone opens |
 | `{do: "talk", on: false}` or `{do: "stopTalking"}` | like letting go: what was said is sent. Under 0.3 s it is thrown away, so a tap on the ball can send `handsFree` afterwards |
 | `{do: "microphone", on?}` | `true` opens the microphone for one sentence; a pause ends it, sends it and closes the microphone. `false`: finished now, send it. Without `on` it toggles. Space pressed twice does this by itself |
-| `{do: "mute", on?}` | the microphone is off at once, and what was said until then is sent. Hands-free goes on when it is unmuted. Without `on` it toggles |
+| `{do: "mute", on?}` | the microphone is off at once, and what was said until then is sent. Hands-free goes on when it is unmuted. If Jarvis is speaking in hands-free, macOS shows its orange dot until Jarvis has finished, but the microphone is deaf. Without `on` it toggles |
 | `{do: "cancel"}` | forgets what was just said and closes the microphone; Jarvis goes on speaking if it was interrupted. Good for Escape |
 | `{do: "standby", on}` | the microphone always runs, so that not even a word spoken together with the key is cut. Only the last half second is kept, in memory. Off by default, because macOS shows its orange dot then |
 | `{do: "handsFree", on: true \| false}` | the microphone stays open, a pause of 0.9 s ends a sentence. Without `on` it toggles |
@@ -54,11 +54,12 @@ The app calls `window.jarvisNative(event)`. Define it before the `load` event; r
 ```
 
 - `models.speechIn` and `models.speechOut`: `"missing"` (offer `getModels`), `"loading"` (being downloaded and prepared),
-  `"ready"` (on this Mac; loaded at the first use, unloaded when unused for ten minutes or when memory gets short).
+  `"ready"` (on this Mac; loaded when needed, unloaded when unused for ten minutes; when memory gets short the voice goes at once, recognition only after the
+  language model has been parked for two minutes).
   `progress`: 0 to 1 for both together, `null` when nothing is loading. It can stand still for some minutes, also at 1, while the
   Mac translates the models for its Neural Engine: say so.
 - `engines.speechOut`: `"phonon"`, `"phonon-cpu"` (the Neural Engine refused it) or `"apple"`; `engines.speechIn`: `"parakeet"` or
-  `"apple"`. The Mac's own ones work until the models are there and while memory is too short to load them. The app also sends
+  `"apple"`. The Mac's own ones work until the models are there, and the Mac's voice also when Phonon has failed for good. The app also sends
   this to the core: `POST /voice {speechIn, speechOut}` after `hello` and after every change.
 - `permission.*`: `"unknown"` (the Mac asks at the first use), `"granted"`, `"denied"`, and for speech also `"unavailable"` (our
   model is missing and Dictation is switched off in the keyboard settings). Our own model needs no permission for speech.
@@ -75,8 +76,13 @@ again by itself when that changes. Joke voices are left out.
 ## Space
 
 The app listens for Space in the page before the page does. Twice within 350 ms opens the microphone, unless there is text in the field
-with the cursor or a button has the focus; blanks typed on the way are taken out again. The page never sees the second press. **It must
-not do anything at a short first press**, such as switching hands-free. Holding Space may still send `talk`.
+with the cursor or a button has the focus; blanks typed on the way are taken out again. The page never sees the second press.
+
+**In the app a page must do nothing at all when Space is pressed shortly: no `talk`, and above all no `handsFree`. Otherwise two presses
+open the microphone and leave it open.** Only holding Space, longer than 0.35 s, may send `talk`.
+
+When the page is loaded again, the window is closed or another window gets the keyboard while the page holds `talk`, the app lets go by
+itself.
 
 ## What the page does not have to do
 

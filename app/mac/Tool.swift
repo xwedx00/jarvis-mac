@@ -37,6 +37,8 @@ enum Tool {
                 told[name] = line
             }
             if parts.contains(where: { $0.1.state == .loading }) { return }
+            // The marks have to be on the disk before the program ends.
+            UserDefaults.standard.synchronize()
             exit(!hasFailed && parts.allSatisfy { $0.1.state == .ready } ? 0 : 1)
         }
         local.onProblem = { problem in

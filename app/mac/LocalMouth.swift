@@ -21,8 +21,15 @@ final class LocalMouth: SpeechOut {
     /// To be unloaded after the sentence.
     private var isUnwanted = false
 
-    /// Set once the Neural Engine has refused the model, as it does on some Macs.
-    private static let processorKey = "phonon.processor"
+    private var failures = FailureCount()
+
+    /// Set once the Neural Engine has refused the model, as it does on some Macs. Another version of Jarvis or macOS gets
+    /// another chance.
+    private static let processorKey: String = {
+        let app = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        let system = ProcessInfo.processInfo.operatingSystemVersion
+        return "phonon.processor.\(app).\(system.majorVersion).\(system.minorVersion)"
+    }()
     private static let voicesKey = "phonon.voices"
     private static let folder = Download.folder.appendingPathComponent("phonon-31m-en-0.10.2", isDirectory: true)
 
@@ -107,7 +114,6 @@ final class LocalMouth: SpeechOut {
         isUnwanted = false
         idle.used()
         let round = self.round, voice = voice?.name, model = self.model
-        let isLastTry = UserDefaults.standard.bool(forKey: Self.processorKey)
         let sounds = Callback(onSound), ends = Callback(onEnd)
         task = Task(priority: .userInitiated) { [weak self] in
             var ok = false, failed = false
@@ -126,18 +132,15 @@ final class LocalMouth: SpeechOut {
             } catch {
                 NSLog("Phonon failed: %@", String(describing: error))
                 failed = true
-                // Next time without the Neural Engine. If that is what failed already, the Mac's voice helps out.
-                UserDefaults.standard.set(true, forKey: Self.processorKey)
-                await model.drop()
             }
             let isDone = ok, hasFailed = failed
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                if isDone { self.isLoaded = true }
-                if hasFailed {
-                    self.isLoaded = false
-                    self.isBroken = isLastTry
+                if isDone {
+                    self.isLoaded = true
+                    self.failures.succeeded()
                 }
+                if hasFailed && self.failures.failed() { self.moveOn() }
                 guard self.round == round else { return }
                 self.task = nil
                 self.idle.used()
@@ -147,6 +150,15 @@ final class LocalMouth: SpeechOut {
                 if self.isUnwanted { self.unload() }
             }
         }
+    }
+
+    /// From the Neural Engine to the processor, from there to the Mac's voice.
+    private func moveOn() {
+        isBroken = UserDefaults.standard.bool(forKey: Self.processorKey)
+        UserDefaults.standard.set(true, forKey: Self.processorKey)
+        isLoaded = false
+        let model = self.model
+        Task { await model.drop() }
     }
 
     /// It stops at the next 80 ms; the next sentence waits for that by itself.

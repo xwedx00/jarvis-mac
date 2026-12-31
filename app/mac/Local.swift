@@ -16,8 +16,7 @@ final class LocalSpeech {
     /// The parts by name, for the command line.
     let earPart: LocalPart
     let mouthPart: LocalPart
-    /// The core says that there is memory to load something big.
-    private var hasRoom = true
+    private var rule = MemoryRule()
     /// Somebody may speak at any moment.
     private var isEarWanted = false
 
@@ -39,9 +38,10 @@ final class LocalSpeech {
         }
     }
 
-    /// Nil: use the Mac's own for now.
-    var input: SpeechIn? { earPart.state == .ready && (hasRoom || ear.isLoaded) ? ear : nil }
-    var output: SpeechOut? { mouthPart.state == .ready && !mouth.isBroken && (hasRoom || mouth.isLoaded) ? mouth : nil }
+    /// Nil: use the Mac's own for now. Not when memory is short: the core frees some when the microphone opens, and the Mac's
+    /// recognition may never have been allowed.
+    var input: SpeechIn? { earPart.state == .ready ? ear : nil }
+    var output: SpeechOut? { mouthPart.state == .ready && !mouth.isBroken ? mouth : nil }
     /// Hears whether somebody speaks and whether they have finished.
     var turnSense: LocalTurns? { earPart.state == .ready ? turns : nil }
 
@@ -63,12 +63,16 @@ final class LocalSpeech {
 
     /// The level of the core's `memory` event.
     func memory(_ level: String) {
-        hasRoom = level != "tight" && level != "parked"
+        rule.level(level, at: now)
+        // The voice is back within half a second.
+        if rule.isShort { mouth.unload() }
         keepEar()
-        if hasRoom { return }
-        ear.unload()
-        mouth.unload()
+        if level == "parked" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + MemoryRule.patience + 1) { [weak self] in self?.keepEar() }
+        }
     }
+
+    private var now: Double { ProcessInfo.processInfo.systemUptime }
 
     /// While the window is open recognition stays loaded, so that nobody waits for it.
     func wantEar(_ isWanted: Bool) {
@@ -77,6 +81,8 @@ final class LocalSpeech {
     }
 
     private func keepEar() {
+        let hasRoom = rule.keepsRecognition(at: now)
+        if !hasRoom { ear.unload() }
         let isKept = isEarWanted && hasRoom && earPart.state == .ready
         if isKept == ear.isKept { return }
         ear.isKept = isKept

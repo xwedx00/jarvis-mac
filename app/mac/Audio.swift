@@ -1,4 +1,6 @@
 import AVFoundation
+import CoreAudio
+import SafeSound
 
 /// One channel of samples.
 struct Sound {
@@ -107,7 +109,7 @@ final class Audio {
         var player: AVAudioPlayerNode?
         /// Asking an engine for its input node creates one, so remember who has a microphone.
         var listens = false
-        /// The microphone's format when the tap was made. With another one the engine would crash the app.
+        /// What the microphone delivered when the tap was made. Another device needs another tap.
         var heard: AVAudioFormat?
         var observer: NSObjectProtocol?
     }
@@ -118,6 +120,8 @@ final class Audio {
     private var prepared: Machine?
     private var isHandsFree = false
     private var repairs: [Double] = []
+    private var lastSound = 0.0
+    private var watchdog: Timer?
 
     /// The microphone does not hear what is played here.
     var cancelsEcho: Bool { microphone != nil && microphone === speaker }
@@ -125,10 +129,31 @@ final class Audio {
     /// Opened with the wish to play and listen at the same time.
     var isOpenForBoth: Bool { microphone != nil && isHandsFree }
 
+    /// There is a microphone, even if it isn't ready yet.
+    static var hasMicrophone: Bool { AVCaptureDevice.default(for: .audio) != nil }
+
+    /// Opening the microphone of wireless headphones takes their good sound away.
+    static var isWireless: Bool {
+        [kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice].contains { selector in
+            var device = AudioDeviceID(0), transport = UInt32(0)
+            var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+            var address = AudioObjectPropertyAddress(
+                mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device) == noErr
+            else { return false }
+            address.mSelector = kAudioDevicePropertyTransportType
+            size = UInt32(MemoryLayout<UInt32>.size)
+            guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &transport) == noErr else { return false }
+            return transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
+        }
+    }
+
     // MARK: Microphone
 
     func openMicrophone(handsFree: Bool) throws {
         closeMicrophone()
+        lastSound = now
+        defer { if microphone != nil { startWatchdog() } }
         isHandsFree = handsFree
         if handsFree { close(&prepared) }
         if handsFree, let both = try? makeBoth() {
@@ -143,7 +168,8 @@ final class Audio {
         if let ready = prepared {
             prepared = nil
             var machine: Machine? = ready
-            if ready.engine.inputNode.outputFormat(forBus: 0) == ready.heard, (try? ready.engine.start()) != nil {
+            // The side of the device. The other side keeps its old value when the device changes.
+            if ready.engine.inputNode.inputFormat(forBus: 0) == ready.heard, (try? SafeSound.start(ready.engine)) != nil {
                 microphone = ready
                 return
             }
@@ -159,7 +185,17 @@ final class Audio {
         if prepared == nil && microphone == nil { prepared = try? makeMicrophone() }
     }
 
+    /// Deaf at once, while Jarvis goes on speaking through the same engine. macOS still shows its orange dot, so the
+    /// microphone should be closed when Jarvis has finished.
+    func setDeaf(_ isDeaf: Bool) {
+        guard cancelsEcho, let input = microphone?.engine.inputNode, input.isVoiceProcessingInputMuted != isDeaf else { return }
+        input.isVoiceProcessingInputMuted = isDeaf
+        lastSound = now
+    }
+
     func closeMicrophone() {
+        watchdog?.invalidate()
+        watchdog = nil
         guard microphone != nil else { return }
         if cancelsEcho {
             microphone = nil
@@ -172,7 +208,8 @@ final class Audio {
 
     private func makeMicrophone() throws -> Machine {
         let machine = Machine()
-        try listen(machine)
+        // The tap wants exactly what the device delivers.
+        try listen(machine, as: machine.engine.inputNode.inputFormat(forBus: 0))
         watch(machine)
         machine.engine.prepare()
         return machine
@@ -188,27 +225,27 @@ final class Audio {
         // Both sides of the voice processing unit need the same rate, or the engine doesn't start (-10875).
         let rate = input.outputFormat(forBus: 0).sampleRate
         guard rate > 0, let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1) else { throw Failure.noMicrophone }
-        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: format)
-        try listen(machine)
-        addPlayer(machine)
+        try SafeSound.connect(engine.mainMixerNode, to: engine.outputNode, in: engine, format: format)
+        try listen(machine, as: input.outputFormat(forBus: 0))
+        try addPlayer(machine)
         watch(machine)
         try start(machine)
         return machine
     }
 
-    private func listen(_ machine: Machine) throws {
+    private func listen(_ machine: Machine, as format: AVAudioFormat) throws {
         let input = machine.engine.inputNode
-        let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw Failure.noMicrophone }
-        machine.listens = true
-        machine.heard = format
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self, weak machine] buffer, _ in
+        machine.heard = input.inputFormat(forBus: 0)
+        try SafeSound.tap(input, frames: 1024, format: format) { [weak self, weak machine] buffer, _ in
             guard let sound = Sound(buffer) else { return }
             DispatchQueue.main.async { [weak self, weak machine] in
                 guard let self, let machine, machine === self.microphone else { return }
+                self.lastSound = self.now
                 self.onSound?(sound)
             }
         }
+        machine.listens = true
     }
 
     // MARK: Loudspeaker
@@ -220,9 +257,15 @@ final class Audio {
         if cancelsEcho { return nil }
         close(&speaker)
         let machine = Machine()
-        addPlayer(machine)
-        watch(machine)
-        guard (try? start(machine)) != nil else { return nil }
+        do {
+            try addPlayer(machine)
+            watch(machine)
+            try start(machine)
+        } catch {
+            var failed: Machine? = machine
+            close(&failed)
+            return nil
+        }
         speaker = machine
         return machine.player
     }
@@ -238,12 +281,16 @@ final class Audio {
         if !cancelsEcho { close(&speaker) }
     }
 
-    private func addPlayer(_ machine: Machine) {
+    /// False when the device has gone in this very moment; `onSpeakerLost` follows then.
+    func play(_ player: AVAudioPlayerNode) -> Bool { (try? SafeSound.play(player)) != nil }
+
+    private func addPlayer(_ machine: Machine) throws {
         let player = AVAudioPlayerNode()
         machine.player = player
         machine.engine.attach(player)
-        machine.engine.connect(player, to: machine.engine.mainMixerNode, format: Self.format)
-        machine.engine.mainMixerNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+        let mixer = machine.engine.mainMixerNode
+        try SafeSound.connect(player, to: mixer, in: machine.engine, format: Self.format)
+        try SafeSound.tap(mixer, frames: 1024, format: nil) { [weak self] buffer, _ in
             guard let sound = Sound(buffer) else { return }
             let decibels = Loudness.decibels(sound.samples)
             DispatchQueue.main.async { [weak self] in self?.onPlayed?(decibels) }
@@ -252,14 +299,15 @@ final class Audio {
 
     // MARK: Engines
 
-    private func start(_ machine: Machine) throws {
-        machine.engine.prepare()
-        try machine.engine.start()
-    }
+    private var now: Double { ProcessInfo.processInfo.systemUptime }
+
+    private func start(_ machine: Machine) throws { try SafeSound.start(machine.engine) }
 
     private func watch(_ machine: Machine) {
+        // Without a queue. With the main one the engine would wait for the main thread, and that may be waiting for the engine
+        // because it stops it: both for ever.
         machine.observer = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: machine.engine, queue: .main
+            forName: .AVAudioEngineConfigurationChange, object: machine.engine, queue: nil
         ) { [weak self, weak machine] _ in
             // Headphones come and go in several steps.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self, weak machine] in
@@ -268,13 +316,28 @@ final class Audio {
         }
     }
 
+    /// After sleep an engine may say that it runs and deliver nothing. The clock used here stands still during sleep.
+    private func startWatchdog() {
+        watchdog?.invalidate()
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self, let microphone = self.microphone, self.now - self.lastSound > 2 else { return }
+            self.repair(microphone)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        watchdog = timer
+    }
+
     private func changed(_ machine: Machine) {
         if machine === prepared {
             close(&prepared)
             return prepareMicrophone()
         }
         guard machine === speaker || machine === microphone, !machine.engine.isRunning else { return }
-        let now = ProcessInfo.processInfo.systemUptime
+        repair(machine)
+    }
+
+    private func repair(_ machine: Machine) {
+        let now = self.now
         repairs.removeAll { now - $0 > 20 }
         repairs.append(now)
         if machine === microphone {
@@ -301,5 +364,7 @@ final class Audio {
         }
         if old.listens { old.engine.inputNode.removeTap(onBus: 0) }
         old.engine.stop()
+        // Its end may take a while, and nobody should wait for that.
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) { withExtendedLifetime(old) {} }
     }
 }

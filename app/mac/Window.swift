@@ -10,6 +10,8 @@ final class PageWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     /// The page is there and can take events.
     var onLoaded: (() -> Void)?
     var onRetry: (() -> Void)?
+    /// The page won't see a key go up any more: it is loaded again, closed, or another window has the keyboard.
+    var onAway: (() -> Void)?
     /// The window is open now, or closed.
     var onOpen: ((Bool) -> Void)?
 
@@ -114,6 +116,7 @@ final class PageWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
             self.web = web
         }
         isLoaded = false
+        onAway?()
         web?.load(URLRequest(url: address.url("/", query: ["t": address.token])))
     }
 
@@ -156,8 +159,11 @@ final class PageWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
         web = nil
         isLoaded = false
         window = nil
+        onAway?()
         onOpen?(false)
     }
+
+    func windowDidResignKey(_ notification: Notification) { onAway?() }
 
     // MARK: Page
 
