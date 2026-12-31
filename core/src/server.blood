@@ -209,9 +209,11 @@ priv fn Core.change_settings(mut c: Core, body: str) -> Result<str, str> needs {
         patch = "{${std.text.join(rest, ",")}}"
     }
     let before = c.set.text("workspace")
-    let said = c.set.change_page(c.dir, patch)
     let load = c.keeper.load()
-    if texts_of(said, "restart").any({ k => load_of_setting(k) == load || (k == "model.big" && load == .Big) || (k == "model.small" && load == .Small) }) { c.keeper.restart("the settings of the model have changed") }
+    let model = if load == .Big { "model.big" } else { "model.small" }
+    let chosen = c.set.text(model)
+    let said = c.set.change_page(c.dir, patch)
+    if texts_of(said, "restart").any({ k => load_of_setting(k) == load }) || ((load == .Big || load == .Small) && c.set.text(model) != chosen) { c.keeper.restart("the settings of the model have changed") }
     if c.set.text("workspace") != before { c.plugins.move_to(c.set.text("workspace")) }
     c.settings_changed()
     .Ok(said)

@@ -49,12 +49,15 @@ def main():
     p.add_argument("--out", default="")
     p.add_argument("--think", action="store_true")
     p.add_argument("--whole", action="store_true", help="with the whole system text, which speaks of tools that this test doesn't offer; a small model then invents them")
+    p.add_argument("--text", default="", help="a file with another text for the character, to try it before it goes into manner.blood")
+    p.add_argument("--pick", default="", help="numbers of the requests, from 1, with commas")
     p.add_argument("--only", type=int, default=len(ASKS))
     a = p.parse_args()
     base = text_of("MAIN_TEXT", "prompt.blood") if a.whole else SHORT
-    talk = [{"role": "system", "content": base + "\n" + character(a.humour)}]
+    talk = [{"role": "system", "content": base + "\n" + (Path(a.text).read_text().strip() if a.text else character(a.humour))}]
     out, seen = [], set()
-    for kind, ask in ASKS[: a.only]:
+    chosen = [ASKS[int(n) - 1] for n in a.pick.split(",")] if a.pick else ASKS[: a.only]
+    for kind, ask in chosen:
         talk.append({"role": "user", "content": ask})
         body = {"model": a.model, "messages": talk, "temperature": 1.0, "top_p": 0.95, "max_completion_tokens": 1200 if a.think else 150}
         if not a.think: body["chat_template_kwargs"] = {"enable_thinking": False}

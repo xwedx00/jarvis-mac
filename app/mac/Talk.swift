@@ -212,6 +212,9 @@ final class Talk {
             speaker.say(event["text"] as? String ?? "", end: event["end"] as? Bool ?? false)
         case "hush":
             speaker.hush()
+        case "settings":
+            // The core only hushes what it is still writing, not the sentences that wait here.
+            if let settings = event["settings"] as? [String: Any], settings["voice"] as? Bool == false { speaker.hush() }
         case "memory":
             memory(event["level"] as? String)
         case "hello":
@@ -697,12 +700,11 @@ final class Talk {
         changed()
     }
 
-    /// The user goes on speaking: Jarvis stops, and so does the model if it is still writing that answer.
+    /// The user goes on speaking: Jarvis falls silent. The model stands still while the microphone is open, and `/say` ends the
+    /// answer it was writing. No `/stop` here: that one also freezes every helper until somebody lets them go on.
     private func interrupt() {
-        let isWriting = speaker.isAnswerOpen
-        guard speaker.isSpeaking || isWriting else { return }
+        guard speaker.isSpeaking || speaker.isAnswerOpen else { return }
         speaker.interrupt()
-        if isWriting { client.post("/stop") }
     }
 
     /// No more sound for it; its text will be sent.

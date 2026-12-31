@@ -262,7 +262,8 @@ final class App: NSObject, NSApplicationDelegate {
         if talk.isListening { return ("Listening", "mic.fill") }
         if talk.isSpeaking { return ("Speaking", "speaker.wave.2.fill") }
         if engine == "reading" || engine == "writing" { return ("Thinking", "ellipsis.circle") }
-        if engine == "parked" { return ("The model is parked to free memory", "pause.circle") }
+        if engine == "starting" { return ("The model is being loaded", "circle.dotted") }
+        if engine == "off" { return ("The model is not loaded", "pause.circle") }
         if talk.isMuted { return ("The microphone is muted", "mic.slash.fill") }
         if talk.isHandsFree { return ("Waiting for your voice", "mic") }
         return (key.name.isEmpty ? "Ready" : "Ready, hold \(key.name) to talk", "circle.circle")

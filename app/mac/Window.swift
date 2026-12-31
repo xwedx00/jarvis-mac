@@ -178,6 +178,11 @@ final class PageWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
         guard let url = navigationAction.request.url else { return .cancel }
         if url.host == "127.0.0.1" && url.port == address?.port { return .allow }
         if url.scheme == "about" || url.scheme == "blob" || url.scheme == "data" { return .allow }
+        // The page shows a dev server of this Mac inside itself. Only a click may open the browser from there.
+        if let frame = navigationAction.targetFrame, !frame.isMainFrame {
+            if url.scheme == "http", url.host == "localhost" || url.host == "127.0.0.1" { return .allow }
+            if navigationAction.navigationType != .linkActivated { return .cancel }
+        }
         openOutside(url)
         return .cancel
     }

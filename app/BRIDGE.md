@@ -87,7 +87,8 @@ itself.
 ## What the page does not have to do
 
 - `POST /mic`: the app tells the core when to stand still and when to go on.
-- `/heard`, `/say` after speaking, `/level` and the stop when the user speaks over Jarvis (`POST /stop`) come from the app.
+- `/heard`, `/say` after speaking and `/level` come from the app. When the user speaks over Jarvis the app falls silent by itself, and
+  `/say` ends the old answer; `POST /stop` would freeze the helpers too, so only "Be Quiet" in the menu sends it.
   The page sees them as events like everybody else.
 - The window has no title bar, but its three buttons lie over the page: keep the top left 80 x 28 px empty. The top 28 px of the
   whole window move it, so nothing to click belongs there.

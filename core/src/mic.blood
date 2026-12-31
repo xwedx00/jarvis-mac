@@ -64,5 +64,7 @@ pub fn Core.pause_tool(mut c: Core, tool: str, on: bool) -> Result<(), str> need
     let .Some(k) = (c.shells.find_index { x => x.id == tool || "${x.pid}" == tool || x.text == tool }) else { return .Err("there is no such command") }
     c.shells[k].paused = on
     let _ = signal_group(c.shells[k].pid, if on { STOP } else { CONT })
+    // The person knows better than the guard, which may have paused it.
+    if !on { c.balance.guard.release(c.shells[k].pid) }
     .Ok(())
 }
