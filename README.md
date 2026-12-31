@@ -51,7 +51,8 @@ The calculations and their sources: [memory and load](docs/LOAD.md), [engine](en
 
 ## Good to know
 
-- It asks before it does something that can't be undone, sends something or leaves its folder. You decide how much it may do alone.
+- It asks before each command and change. You can let it go ahead alone (`mode`): it then still asks before it deletes or writes outside its folder, uses `sudo`, pushes, or
+  touches your keys. That second mode is new and has not been tried on a Mac: keep the first one for now.
 - It listens on this Mac only (127.0.0.1) and every request needs a key that lies in `~/.jarvis/token`.
 - `jarvis --help` in the terminal can do everything the app can. `scripts/doctor.sh` finds what is wrong. `./uninstall.sh` moves everything to the Trash.
 - `python3 bench/stress.py` shows on your own Mac what happens with three builds at once.
