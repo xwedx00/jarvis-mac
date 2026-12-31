@@ -1,4 +1,4 @@
-// Shared Apple Silicon Metal + MTLIOCommandQueue + E-core IOPool runtime for smol-metal.
+// Shared Apple Silicon Metal runtime for smol-metal.
 #pragma once
 
 #import <Foundation/Foundation.h>
@@ -18,6 +18,7 @@
 #include <deque>
 #include <fcntl.h>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <pthread.h>
 #include <string>
@@ -34,18 +35,12 @@ static inline double now_s() {
     return std::chrono::duration<double>(clk::now().time_since_epoch()).count();
 }
 
-// Shared Metal + MTLIOCommandQueue + MTLSharedEvent runtime wrapper.
+// Shared Metal runtime wrapper.
 struct MetalRuntime {
     id<MTLDevice>         dev = nil;
     id<MTLCommandQueue>   queue = nil;
     id<MTLLibrary>        lib = nil;
-    id<MTLIOCommandQueue> io_queue = nil;
-    id<MTLIOFileHandle>   io_file = nil;
-    id<MTLSharedEvent>    ev_io = nil;
-    uint64_t              ev_io_seq = 0;
 
-    bool use_mtlio       = !getenv("SMOL_MTLIO")       || atoi(getenv("SMOL_MTLIO")) != 0;
-    bool use_mtlio_event = !getenv("SMOL_MTLIO_EVENT") || atoi(getenv("SMOL_MTLIO_EVENT")) != 0;
     bool use_concurrent  = !getenv("SMOL_SERIAL")      || atoi(getenv("SMOL_SERIAL")) == 0;
     bool do_mlock        = true;
 
@@ -58,38 +53,13 @@ struct MetalRuntime {
         }
     }
 
-    bool init(const std::string & model_path, const std::vector<std::string> & shader_paths,
+    bool init(const std::vector<std::string> & shader_paths,
               bool mlock_flag, bool verbose, std::string & err) {
         do_mlock = mlock_flag;
         dev = MTLCreateSystemDefaultDevice();
         if (!dev) { err = "no Metal device available"; return false; }
         queue = [dev newCommandQueue];
         if (!queue) { err = "failed to create Metal command queue"; return false; }
-
-        ev_io = [dev newSharedEvent];
-        ev_io.signaledValue = 0;
-
-        if (use_mtlio && !model_path.empty()) {
-            if (@available(macOS 13.0, *)) {
-                NSError * ioe = nil;
-                MTLIOCommandQueueDescriptor * iod = [MTLIOCommandQueueDescriptor new];
-                iod.type = MTLIOCommandQueueTypeConcurrent;
-                iod.priority = MTLIOPriorityHigh;
-                io_queue = [dev newIOCommandQueueWithDescriptor:iod error:&ioe];
-                if (io_queue) {
-                    NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:model_path.c_str()]];
-                    io_file = [dev newIOFileHandleWithURL:url error:&ioe];
-                }
-                if (!io_queue || !io_file) {
-                    io_queue = nil; io_file = nil; use_mtlio = false;
-                } else if (verbose) {
-                    fprintf(stderr, "smol: MTLIOCommandQueue active (concurrent, high priority, SharedEvent=%d)\n",
-                            use_mtlio_event ? 1 : 0);
-                }
-            } else {
-                use_mtlio = false;
-            }
-        }
 
         // Concatenate and compile Metal shaders
         std::string src;
@@ -137,11 +107,25 @@ struct MetalRuntime {
         vm_allocs.push_back({p, sz});
         return p;
     }
+    // Metal may use the pages of such a buffer until it calls the deallocator, which can be a moment after the last
+    // reference here is gone (an autorelease pool, a command buffer that is being cleaned up). So they are counted.
+    std::shared_ptr<std::atomic<int>> fronts = std::make_shared<std::atomic<int>>(0);
     id<MTLBuffer> front(void * base, size_t bytes) {
         const size_t ps = (size_t) getpagesize(), sz = (std::max<size_t>(bytes, ps) + ps - 1) & ~(ps - 1);
-        return [dev newBufferWithBytesNoCopy:base length:sz options:MTLResourceStorageModeShared deallocator:nil];
+        const auto n = fronts;
+        n->fetch_add(1);
+        id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:base length:sz options:MTLResourceStorageModeShared
+                                            deallocator:^(void *, NSUInteger) { n->fetch_sub(1); }];
+        if (!b) n->fetch_sub(1);
+        return b;
     }
-    // Give the pages behind the first `keep` bytes back to the system at once. No buffer may cover them any more.
+    // Wait until only `left` of them exist.
+    bool wait_fronts(int left, double seconds) const {
+        const double end = now_s() + seconds;
+        while (fronts->load() > left) { if (now_s() > end) return false; usleep(200); }
+        return true;
+    }
+    // Give the pages behind the first `keep` bytes back to the system at once. No buffer may cover them any more: see wait_fronts().
     static bool drop_tail(void * base, size_t keep, size_t max_bytes) {
         const size_t ps = (size_t) getpagesize(), a = (std::max<size_t>(keep, ps) + ps - 1) & ~(ps - 1), b = (max_bytes + ps - 1) & ~(ps - 1);
         if (a >= b) return true;

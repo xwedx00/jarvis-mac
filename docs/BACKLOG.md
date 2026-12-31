@@ -10,5 +10,5 @@
 - [ ] Load: real builds against the guard in a limited memory group
 - [ ] AGENTS.md, scripts/setup.sh, scripts/doctor.sh, README, licences
 - [ ] Hostile review, second round of speed
-- [ ] GitHub's Macs: first run (needs a public repo or working Actions minutes)
+- [ ] GitHub's Macs: first run
 - [ ] ai-guide: link to this repo when it is public (0.6 GB is corrected)

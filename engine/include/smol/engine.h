@@ -31,6 +31,8 @@ struct Stats {
     double   t_read = 0, t_wait = 0, t_total = 0, t_gpu = 0;
     uint64_t n_cb = 0, n_disp = 0;
     uint64_t pf_issued = 0, pf_inflight = 0, deferred = 0;
+    uint64_t guess_reads = 0, guess_used = 0; // experts read before it was known that they are needed (qwen4exp)
+    double   t_route_wait = 0;                // exact mode: time the engine waited for the graphics chip
     uint64_t ple_reads = 0, ple_bytes = 0; // Engram / PLE SSD lookups (qwen4exp)
     uint64_t kv_picks = 0, kv_hits = 0, kv_read_blocks = 0, kv_write_blocks = 0; // K/V pool (kv_dir), blocks of 4 tokens
     double   t_kv_read = 0, t_kv_write = 0, t_kv_topk = 0;
