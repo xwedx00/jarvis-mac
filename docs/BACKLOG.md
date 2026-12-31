@@ -11,4 +11,4 @@
 - [ ] AGENTS.md, scripts/setup.sh, scripts/doctor.sh, README, licences
 - [ ] Hostile review, second round of speed
 - [ ] GitHub's Macs: first run (needs a public repo or working Actions minutes)
-- [ ] ai-guide: 0.6 GB instead of 0.1 GB, link to this repo
+- [ ] ai-guide: link to this repo when it is public (0.6 GB is corrected)

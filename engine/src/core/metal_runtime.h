@@ -6,6 +6,7 @@
 #define ACCELERATE_NEW_LAPACK
 #import <Accelerate/Accelerate.h>
 
+#include "core/io_pool.h"
 #include "ggml.h"
 
 #include <atomic>
@@ -32,102 +33,6 @@ static inline double now_s() {
     using clk = std::chrono::steady_clock;
     return std::chrono::duration<double>(clk::now().time_since_epoch()).count();
 }
-
-// Persistent E-core SSD I/O pool (F_NOCACHE pread, never preempts Firestorm P-cores).
-class IOPool {
-public:
-    struct Job {
-        int                fd = -1;
-        uint64_t           off = 0;
-        size_t             len = 0;
-        uint8_t *          dst = nullptr;
-        std::atomic<int> * counter = nullptr;
-    };
-
-    void start(int n) {
-        if (!th.empty()) return;
-        for (int i = 0; i < n; ++i) th.emplace_back([this] { run(); });
-    }
-
-    ~IOPool() {
-        { std::lock_guard<std::mutex> l(m); quit = true; }
-        cv.notify_all();
-        for (auto & t : th) if (t.joinable()) t.join();
-    }
-
-    void submit(const Job & j, bool urgent) {
-        {
-            std::lock_guard<std::mutex> l(m);
-            if (urgent) q.push_front(j); else q.push_back(j);
-        }
-        cv.notify_one();
-    }
-
-    void submit_batch(const std::vector<Job> & jobs, bool urgent) {
-        if (jobs.empty()) return;
-        {
-            std::lock_guard<std::mutex> l(m);
-            if (urgent) q.insert(q.begin(), jobs.begin(), jobs.end());
-            else        q.insert(q.end(), jobs.begin(), jobs.end());
-        }
-        cv.notify_all();
-    }
-
-    void wait(std::atomic<int> * c) {
-        if (!c || c->load() <= 0) return;
-        std::unique_lock<std::mutex> l(m);
-        cv_done.wait(l, [&] { return c->load() <= 0; });
-    }
-
-    void notify_done() {
-        { std::lock_guard<std::mutex> l(m); }
-        cv_done.notify_all();
-    }
-
-    bool run_all(std::vector<Job> & jobs) {
-        if (jobs.empty()) return true;
-        std::atomic<int> c((int) jobs.size());
-        for (auto & j : jobs) j.counter = &c;
-        submit_batch(jobs, true);
-        wait(&c);
-        return !failed;
-    }
-
-    bool failed = false;
-
-private:
-    void run() {
-#if defined(__APPLE__)
-        pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
-#endif
-        for (;;) {
-            Job j;
-            {
-                std::unique_lock<std::mutex> l(m);
-                cv.wait(l, [&] { return quit || !q.empty(); });
-                if (quit) return;
-                j = q.front();
-                q.pop_front();
-            }
-            size_t got = 0;
-            while (got < j.len) {
-                const ssize_t r = pread(j.fd, j.dst + got, j.len - got, (off_t) (j.off + got));
-                if (r <= 0) { failed = true; break; }
-                got += (size_t) r;
-            }
-            if (j.counter && j.counter->fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                std::lock_guard<std::mutex> l(m);
-                cv_done.notify_all();
-            }
-        }
-    }
-
-    std::vector<std::thread> th;
-    std::mutex m;
-    std::condition_variable cv, cv_done;
-    std::deque<Job> q;
-    bool quit = false;
-};
 
 // Shared Metal + MTLIOCommandQueue + MTLSharedEvent runtime wrapper.
 struct MetalRuntime {
