@@ -78,20 +78,16 @@ public:
         if (i >= 0 && talks[(size_t) i].tokens == tokens) return true;
         // The same conversation, further on: replace it. Another one that begins the same stays.
         if (i >= 0 && !begins_with(tokens, talks[(size_t) i].tokens)) i = -1;
-        const int id = i >= 0 ? talks[(size_t) i].id : next_id++;
-        unlink((base(id) + ".tok").c_str()); // while it is being replaced it doesn't exist
-        if (!save(base(id), err)) {
-            // The older version is untouched (or the engine refuses it when loading): it stays in the book.
-            if (i >= 0) write_tokens(base(id) + ".tok", talks[(size_t) i]); else remove(id);
-            return false;
-        }
+        // Always under a new number: whatever stops us, the older version is whole until the new one is.
+        const int id = next_id++;
+        if (!save(base(id), err)) { remove(id); return false; }
         Talk t; t.id = id; t.used = ++clock; t.tokens = tokens;
-        if (!write_tokens(base(id) + ".tok", t)) { // the engine's files are newer than any token list we have: useless
+        if (!write_tokens(base(id) + ".tok", t)) {
             err = "cannot write " + base(id) + ".tok";
-            if (i >= 0) drop((size_t) i); else remove(id);
+            remove(id);
             return false;
         }
-        if (i >= 0) talks.erase(talks.begin() + i);
+        if (i >= 0) drop((size_t) i);
         talks.push_back(std::move(t));
         current = id;
         while ((int) talks.size() > limit) drop(0);
@@ -148,8 +144,11 @@ private:
         if (!f) return false;
         const uint64_t h[2] = {t.used, t.tokens.size()};
         bool ok = fwrite(h, sizeof(h), 1, f) == 1 && fwrite(t.tokens.data(), sizeof(int32_t), t.tokens.size(), f) == t.tokens.size();
+        ok = ok && fflush(f) == 0 && fsync(fileno(f)) == 0; // the list must not be there without its content
         ok = fclose(f) == 0 && ok;
-        return ok && rename((path + ".tmp").c_str(), path.c_str()) == 0;
+        ok = ok && rename((path + ".tmp").c_str(), path.c_str()) == 0;
+        if (!ok) unlink((path + ".tmp").c_str());
+        return ok;
     }
     static bool read_tokens(const std::string & path, Talk & t) {
         FILE * f = fopen(path.c_str(), "rb");

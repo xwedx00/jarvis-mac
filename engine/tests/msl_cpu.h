@@ -1,5 +1,5 @@
-// Runs Metal kernels on a CPU: just enough of the Metal language for kernels/qsa_paged.metal and the
-// original QSA kernels. Every GPU thread is a fiber; barriers and simd_* functions switch between them.
+// Runs Metal kernels on a CPU: just enough of the Metal language for kernels/qsa_paged.metal, the original QSA
+// kernels and the matrix kernels of llama.cpp that the experts use. Every GPU thread is a fiber; barriers and simd_* functions switch between them.
 // It checks the arithmetic, the indexing and the barriers. It says nothing about speed or about Apple's compiler.
 #pragma once
 #include <cmath>
@@ -9,7 +9,9 @@
 #include <cstdio>
 #include <functional>
 #include <vector>
+#include <signal.h>
 #include <ucontext.h>
+#include <unistd.h>
 
 // Switching a million times a second: ucontext makes a system call each time, these few lines don't.
 #if defined(__x86_64__)
@@ -35,6 +37,16 @@ template <class T> struct vec4 {
 using float4 = vec4<float>;
 using half4  = vec4<half>;
 using char4  = vec4<signed char>;
+using ushort4 = vec4<ushort>;
+using int4   = vec4<int>;
+template <class T> struct vec2 {
+    T v[2];
+    vec2() = default;
+    vec2(float x) : v{(T) x, (T) x} {}
+    T & operator[](int i) { return v[i]; }
+};
+using float2 = vec2<float>;
+using half2  = vec2<half>;
 template <class T> vec4<T> operator*(vec4<T> a, T b) { for (auto & e : a.v) e = (T) (e * b); return a; }
 template <class T> vec4<T> operator*(vec4<T> a, vec4<T> b) { for (int i = 0; i < 4; ++i) a.v[i] = (T) (a.v[i] * b.v[i]); return a; }
 template <class T> vec4<T> operator/(float a, vec4<T> b) { for (auto & e : b.v) e = (T) (a / e); return b; }
@@ -46,10 +58,11 @@ template <class T> T dot(vec4<T> a, vec4<T> b) { T s = 0; for (int i = 0; i < 4;
 inline float4 exp(float4 a) { for (auto & e : a.v) e = std::exp(e); return a; }
 
 struct uint2 { uint x, y; };
+struct uint3 { uint x, y, z; uint3() = default; uint3(uint a, uint b, uint c) : x(a), y(b), z(c) {} };
 
 namespace msl {
 struct Fiber { ucontext_t ctx; void * sp; std::vector<char> stack; bool done; };
-struct Sync  { int arrived = 0; uint64_t gen = 0; float in[32]; float out[2]; };
+struct Sync  { int arrived = 0; uint64_t gen = 0; float in[32]; float out[2]; float all[2][32]; };
 inline std::vector<Fiber> fibers;
 inline ucontext_t home;
 inline void * home_sp;
@@ -129,12 +142,30 @@ inline float simd_op(float v, bool is_max) {
         return a;
     });
 }
+// For tests with memory that ends in a wall: say so and stop, instead of dumping gigabytes of address space.
+inline void stop_at_walls() {
+    static char stack[16 << 10];
+    stack_t st{}; st.ss_sp = stack; st.ss_size = sizeof(stack); sigaltstack(&st, nullptr);
+    struct sigaction a{}; a.sa_flags = SA_ONSTACK;
+    a.sa_handler = [](int) { static const char m[] = "FAILED: a kernel used memory that is not its own\n"; (void) !write(2, m, sizeof(m) - 1); _exit(1); };
+    sigaction(SIGSEGV, &a, nullptr); sigaction(SIGBUS, &a, nullptr);
+}
+// What every lane gave, for the shuffles.
+inline float simd_from(float v, int lane) {
+    Sync & s = simd[cur / width];
+    const uint64_t g = s.gen & 1;
+    s.in[cur % width] = v;
+    meet(s, simd_members(), [&] { std::memcpy(s.all[g], s.in, sizeof(s.in)); return 0.0f; });
+    return s.all[g][lane];
+}
 } // namespace msl
 
+inline float simd_shuffle_xor(float v, ushort m) { return msl::simd_from(v, (msl::cur % msl::width) ^ m); }
 inline float simd_sum(float v) { return msl::simd_op(v, false); }
 inline float simd_max(float v) { return msl::simd_op(v, true); }
 enum class mem_flags { mem_threadgroup };
 inline void threadgroup_barrier(mem_flags) { msl::meet(msl::group, (int) msl::fibers.size(), [] { return 0.0f; }); }
+inline int select(int no, int yes, bool c) { return c ? yes : no; }
 inline float rsqrt(float x) { return 1.0f / std::sqrt(x); }
 inline float clamp(float x, float a, float b) { return std::min(std::max(x, a), b); }
 using std::max; using std::min; using std::fabs; using std::rint; using std::exp2; using std::pow; using std::cos; using std::sin; using std::exp;

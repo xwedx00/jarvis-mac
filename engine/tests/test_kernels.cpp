@@ -7,6 +7,7 @@
 #undef threadgroup
 #include "src/core/kv_pager.h"
 #include <random>
+#include <sys/mman.h>
 
 using namespace smol;
 static int checks = 0;
@@ -149,6 +150,7 @@ struct LayerSim {
 };
 
 int main() {
+    msl::stop_at_walls();
     char tmpl[] = "/tmp/kvkernXXXXXX"; const std::string dir = mkdtemp(tmpl);
     std::mt19937 g(5); std::normal_distribution<float> N(1.0f, 0.2f);
     Weights w; for (auto * a : {&w.qn, &w.kn, &w.iqn, &w.ikn}) for (auto & e : *a) e = N(g);
@@ -225,6 +227,67 @@ int main() {
         t.eval(z, w, 0, 101); t.eval(z, w, 101, 2);
         const Vec b = t.eval(z, w, 103, 8);
         CHECK(memcmp(a.data(), b.data(), a.size() * 4) == 0);
+    }
+
+    // 4. The largest numbers: a full batch of 512 tokens, blocks at the end of a pool and an index for 1,048,576 tokens.
+    {
+        constexpr int T = 512, ALL = 1 << 20, LAST = ALL / 4 - 1; const Inputs x = make_inputs(T, g);
+        // Only the pages that are used take memory. Behind the end: a crash.
+        std::vector<std::pair<char *, size_t>> maps;
+        auto space = [&](size_t bytes) {
+            const size_t pg = (size_t) getpagesize(), len = (bytes + pg - 1) & ~(pg - 1);
+            char * p = (char *) mmap(nullptr, len + pg, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            CHECK(p != MAP_FAILED && mprotect(p, len, PROT_READ | PROT_WRITE) == 0);
+            maps.push_back({p, len + pg}); return p + len - bytes;
+        };
+        struct Pool { char * kc, * vc; half * ks, * vs; };
+        auto pool = [&](size_t rows) { return Pool{space(rows * KVW), space(rows * KVW), (half *) space(rows * KSW * 2), (half *) space(rows * KSW * 2)}; };
+        const Pool a = pool(T), b = pool(ALL);
+        Vec q((size_t) T * NH * D), gate(q.size()), want(q.size()), got(q.size());
+        // The blocks from the end of the pool backwards, with gaps.
+        std::vector<int32_t> list, rows((size_t) T); for (int i = 0; i < T / 4; ++i) list.push_back(LAST - i * 3);
+        std::vector<qsa_sel_meta> meta; for (int t = 0; t < T; ++t) { rows[t] = list[t / 4] * 4 + t % 4; meta.push_back({0, t + 1}); }
+        q4_qsa_prep_args qa{NH, NKV, D, R, 0, T, BASE, EPS};
+        for (uint t : {0u, 100u, (uint) T - 1}) for (uint h = 0; h < NH; ++h) msl::run_group(D, [&](int i) { q4_qsa_prep_q(qa, x.q.data(), w.qn.data(), q.data(), gate.data(), {h, t}, (ushort) i, lane(), sg()); });
+        for (uint t = 0; t < T; ++t) for (uint k = 0; k < NKV; ++k) {
+            msl::run_group(D, [&](int i) { q4_qsa_prep_kv_q8(qa, x.k.data(), x.v.data(), w.kn.data(), a.kc, a.vc, a.ks, a.vs, {k, t}, (ushort) i, lane(), sg()); });
+            msl::run_group(D, [&](int i) { q4_qsa_prep_kv_q8_at(qa, x.k.data(), x.v.data(), w.kn.data(), b.kc, b.vc, b.ks, b.vs, rows.data(), {k, t}, (ushort) i, lane(), sg()); });
+        }
+        q4_attn_args oa{NH, NKV, D, 0, T, 1.0f / 16}; qsa_sel_args na{NH, NKV, D, 0, 1.0f / 16};
+        for (uint t : {0u, 100u, (uint) T - 1}) {
+            for (bool shared : {true, false}) {
+                std::fill(want.begin(), want.end(), 0.0f); std::fill(got.begin(), got.end(), 0.0f);
+                for (uint h = 0; h < (uint) (shared ? NKV : NH); ++h) {
+                    // The second pass of a batch counts from its first query: t0.
+                    na.t0 = t >= 100 ? 100 : 0; const uint y = t - (uint) na.t0;
+                    if (shared) {
+                        msl::run_group(256, [&](int) { q4_qsa_attn_q8_gqa8(oa, q.data(), a.kc, a.vc, a.ks, a.vs, gate.data(), want.data(), {h, t}, lane(), sg()); });
+                        msl::run_group(256, [&](int) { q4_qsa_attn_q8_gqa8_sel(na, q.data(), b.kc, b.vc, b.ks, b.vs, gate.data(), got.data(), list.data(), meta.data(), {h, y}, lane(), sg()); });
+                    } else {
+                        msl::run_group(256, [&](int) { q4_qsa_attn_q8(oa, q.data(), a.kc, a.vc, a.ks, a.vs, gate.data(), want.data(), {h, t}, lane(), sg(), 8); });
+                        msl::run_group(256, [&](int) { q4_qsa_attn_q8_sel(na, q.data(), b.kc, b.vc, b.ks, b.vs, gate.data(), got.data(), list.data(), meta.data(), {h, y}, lane(), sg(), 8); });
+                    }
+                }
+                CHECK(memcmp(got.data(), want.data(), got.size() * 4) == 0 && std::any_of(got.begin(), got.end(), [](float v) { return v != 0; }));
+            }
+        }
+        // The last block of the index: made from a ring that wraps around, then scored as the last of all in the last query of a pass.
+        const int ring_rows = T + 16; Vec ring((size_t) ring_rows * ID); char * codes = space((size_t) ALL / 4 * ID); half * scale = (half *) space((size_t) ALL / 4 * 8);
+        qsa_idx_args ia{IH, ID, R, ALL - T, T, ring_rows, 4, (ALL - T) / 4, BASE, EPS};
+        for (uint t = 0; t < T; ++t) for (uint d = 0; d < ID; ++d) q4_qsa_idx_ring(ia, x.ik.data(), ring.data(), {d, t});
+        for (uint i : {0u, (uint) T / 4 - 1}) {
+            msl::run_group(ID, [&](int l) { q4_qsa_idx_pool(ia, ring.data(), w.ikn.data(), codes, scale, i, (ushort) l, lane(), sg()); });
+            Vec m(ID, 0.0f); for (int j = 0; j < 4; ++j) for (int d = 0; d < ID; ++d) m[d] += x.ik[(size_t) (i * 4 + j) * ID + d] / 4;
+            const int at = (ALL - T) / 4 + (int) i; const auto k = norm_rope(m.data(), w.ikn, ID, at * 4.0);
+            double num = 0, den = 0; for (int d = 0; d < ID; ++d) { const double e = codes[(size_t) at * ID + d] * (double) (float) scale[(size_t) at * 4 + d / 32] - k[d]; num += e * e; den += k[d] * k[d]; }
+            CHECK(std::sqrt(num / den) < 0.03);
+        }
+        float * sc = (float *) space((size_t) 128 * (LAST + 1) * 4); float one = 0; const Vec iq = make_inputs(T, g).iq;
+        qsa_score_args sa{IH, ID, T - 128, LAST + 1}, s1{IH, ID, T - 1, 1};
+        q4_qsa_idx_score(sa, f4(iq.data()), (const char4 *) codes, scale, sc, {(uint) LAST, 127});
+        q4_qsa_idx_score(s1, f4(iq.data()), (const char4 *) (codes + (size_t) LAST * ID), scale + (size_t) LAST * 4, &one, {0, 0});
+        CHECK(sc[(size_t) 128 * (LAST + 1) - 1] == one && one > 0);
+        for (auto & [p, n] : maps) munmap(p, n);
     }
     rmdir(dir.c_str());
     printf("kernels: %d checks passed\n", checks);

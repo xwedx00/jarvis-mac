@@ -25,6 +25,18 @@ static id<MTLComputePipelineState> pipe(const char * n) {
     if (!p) { printf("FAIL  pipeline %s: %s\n", n, e ? e.localizedDescription.UTF8String : "missing"); exit(1); }
     return p;
 }
+// The expert kernels are finished only with constants, as in MetalRuntime::pipe_mv_named(). The engine does that at the
+// first token and stops when it fails; here it shows without a model.
+static void pipe_mv(const char * n, bool split) {
+    MTLFunctionConstantValues * cv = [MTLFunctionConstantValues new]; const int16_t nsg = 2, one = 1;
+    [cv setConstantValue:&nsg type:MTLDataTypeShort atIndex:600];
+    for (int i : {602, 603, 604}) [cv setConstantValue:&one type:MTLDataTypeShort atIndex:i];
+    [cv setConstantValue:&split type:MTLDataTypeBool atIndex:605];
+    NSError * e = nil; id<MTLFunction> f = [lib newFunctionWithName:@(n) constantValues:cv error:&e];
+    id<MTLComputePipelineState> p = f ? [dev newComputePipelineStateWithFunction:f error:&e] : nil;
+    if (!p) { printf("FAIL  pipeline %s: %s\n", n, e ? e.localizedDescription.UTF8String : "missing"); exit(1); }
+    if (p.maxTotalThreadsPerThreadgroup < 64) { printf("FAIL  pipeline %s: only %d threads in a group, the engine uses 64\n", n, (int) p.maxTotalThreadsPerThreadgroup); exit(1); }
+}
 struct Step { const char * name; std::vector<uint8_t> args; std::vector<id<MTLBuffer>> bufs; MTLSize grid, group; bool threads; };
 template <class T> static std::vector<uint8_t> raw(const T & t) { return std::vector<uint8_t>((const uint8_t *) &t, (const uint8_t *) &t + sizeof(t)); }
 static bool run(const std::vector<Step> & steps) {
@@ -82,7 +94,10 @@ int main(int argc, char ** argv) { @autoreleasepool {
     NSError * err = nil; lib = [dev newLibraryWithSource:@(src.c_str()) options:o error:&err];
     if (!lib) { printf("FAIL  shaders: %s\n", err.localizedDescription.UTF8String); return 1; }
     printf("PASS  all shaders compile (%s)\n", dev.name.UTF8String);
-    for (const char * n : {"q4_qsa_idx_ring", "q4_qsa_idx_pool", "q4_qsa_idx_prep_q", "q4_qsa_idx_score", "q4_qsa_prep_kv_q8_at", "q4_qsa_attn_q8_sel", "q4_qsa_attn_q8_gqa8_sel"}) pipe(n);
+    for (const char * n : {"q4_qsa_idx_ring", "q4_qsa_idx_pool", "q4_qsa_idx_prep_q", "q4_qsa_idx_score", "q4_qsa_prep_kv_q8_at", "q4_qsa_attn_q8_sel", "q4_qsa_attn_q8_gqa8_sel", "q4_moe_mv_ind_iq1_m_fast"}) pipe(n);
+    for (const char * n : {"q4_moe_mv_ind_iq1_m", "q4_moe_mv_ind_iq2_s", "q4_moe_mv_ind_iq3_s", "q4_moe_mv_ind_iq3_xxs", "q4_moe_mv_ind_iq1_s", "q4_moe_mv_ind_iq2_xxs", "q4_moe_mv_ind_iq2_xs",
+                           "q4_moe_mv_ind_iq4_nl", "q4_moe_mv_ind_iq4_xs", "q4_moe_mv_ind_q2_K", "q4_moe_mv_ind_q3_K", "q4_moe_mv_ind_q4_K", "q4_moe_mv_ind_q5_K", "q4_moe_mv_ind_q6_K"}) pipe_mv(n, false);
+    for (const char * n : {"q4_moe_mv_ind_iq1_m_split", "q4_moe_mv_ind_iq2_s_split", "q4_moe_mv_ind_iq3_s_split", "q4_moe_mv_ind_iq3_xxs_split"}) pipe_mv(n, true);
     printf("PASS  all new kernels build a pipeline\n");
 
     std::mt19937 g(4); const int NH = 16, KV = 2, D = 256; bool ok = true;

@@ -838,7 +838,12 @@ int main(int argc, char ** argv) {
 
                 std::vector<int32_t> draft;
                 const int rem = n_decode - (int) gen.size();
-                if (spec_mode == "dflash2" && eng.has_draft()) {
+                if (spec_mode != "none" && eng.exact_routing()) {
+                    // Exact mode checks a draft one token at a time and does the kept ones again: never a gain.
+                    static bool said = false;
+                    if (!said) printf("  no drafts while the engine is exact (small or cold cache)\n");
+                    said = true;
+                } else if (spec_mode == "dflash2" && eng.has_draft()) {
                     const double t_dr0 = wall_s();
                     draft = eng.draft_tokens(nt, std::min(draft_max, rem), p_min);
                     (void) t_dr0;

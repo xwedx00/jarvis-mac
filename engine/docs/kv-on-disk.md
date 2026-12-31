@@ -76,7 +76,8 @@ cmake --build build -j4
 - `test_kv_pager`: random chunks, choices, rollbacks, snapshots and disk errors against a simple model of the truth
 - `test_kernels`: the Metal kernels themselves on a CPU emulator (`tests/msl_cpu.h`), against the original kernels (same
   bits while every block is visible) and against a reference in double precision
-- `test_talk_book`: six agents taking turns, restarts, failing disks
+- `test_talk_book`: six agents taking turns, restarts, failing disks, a kill while a conversation is stored
+- `test_late_token`, `test_server_parts`: experts that come too late, reading again after an error, memory during a hold
 
 ## Credits
 

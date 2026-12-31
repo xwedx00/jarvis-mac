@@ -417,14 +417,14 @@ public:
         return true;
     }
 
-    // While the SSD is slow (somebody else is using it), the state before each token is kept, 33 MB, so that a token
-    // whose experts did not come in time can be done again. Without it the whole conversation has to be read again.
+    // In exact mode the state before each token is kept, 33 MB, so that a token whose experts did not come in time can
+    // be done again. Without it the whole conversation has to be read again.
     bool     late = false;
     uint64_t slow_until = 0;
     std::vector<uint8_t> step_copy;
     const float * eval_token(int32_t token, bool want_logits) {
         for (int tries = 0;; ++tries) {
-            const bool copy = st.tokens < slow_until;
+            const bool copy = st.tokens < slow_until || (opt_exact_1cb && exact_routing());
             const int n0 = n_past;
             if (copy) {
                 step_copy.resize(gdn_bak_bytes);
@@ -436,7 +436,12 @@ public:
             if (!late) return lg;
             late = false;
             if (broken) return nullptr;
-            if (!copy || tries == 5) { breaks("the SSD was too slow"); if (kvp) kvp->poison("a step was lost"); return nullptr; }
+            if (!copy || tries == 5) {
+                breaks("the SSD was too slow");
+                if (kvp) kvp->poison("a step was lost");
+                n_past = n0; tok_history.resize((size_t) n0); // pos() must not count a token that is lost
+                return nullptr;
+            }
             if (opt.verbose) fprintf(stderr, "smol: the experts of a token took more than 3 s, once more\n");
             back_to(n0, step_copy);
         }
@@ -959,6 +964,7 @@ public:
 
         // 4. Initialize generalized RAM+SSD ExpertCache (+ auto-detected .q4pack sequential pre-warm or calib pre-warm!)
         if (!ecache.init(rt, io, gguf.fd_nocache, hp.n_layer, hp.n_expert, exp_descs, opt.cache_mib, opt.verbose, err)) return false;
+        say_if_slow();
         // Nothing is in it yet, so this only decides how much of the reserved room gets used.
         if (opt.cache_now_mib > 0 && opt.cache_now_mib < opt.cache_mib && !ecache.resize(rt, opt.cache_now_mib << 20, err)) return false;
         if (const char * v = getenv("SMOL_READ_AHEAD")) ecache.ahead.most = std::clamp(atoi(v), 0, 8);
@@ -1208,6 +1214,7 @@ public:
     }
 
     void save_state(StateSnapshot & out) const override {
+        if (broken) { out = StateSnapshot{}; return; } // a lost step is no state: the caller sees an empty payload
         if (kvp) { qsa_save(out); return; }
         out.arch = "qwen4exp";
         out.n_past = n_past;
@@ -1419,6 +1426,47 @@ public:
         return 0;
     }
 
+    // The kernel that computes all chosen experts of a token in one dispatch. Null for Q4_0, Q8_0 and F16.
+    static const char * ind_mv_name(ggml_type t, bool split) {
+        if (split) {
+            switch (t) {
+                case GGML_TYPE_IQ1_M:   return "q4_moe_mv_ind_iq1_m_split";
+                case GGML_TYPE_IQ2_S:   return "q4_moe_mv_ind_iq2_s_split";
+                case GGML_TYPE_IQ3_S:   return "q4_moe_mv_ind_iq3_s_split";
+                case GGML_TYPE_IQ3_XXS: return "q4_moe_mv_ind_iq3_xxs_split";
+                default: return nullptr;
+            }
+        }
+        switch (t) {
+            case GGML_TYPE_IQ1_M:   return "q4_moe_mv_ind_iq1_m";
+            case GGML_TYPE_IQ2_S:   return "q4_moe_mv_ind_iq2_s";
+            case GGML_TYPE_IQ3_S:   return "q4_moe_mv_ind_iq3_s";
+            case GGML_TYPE_IQ3_XXS: return "q4_moe_mv_ind_iq3_xxs";
+            case GGML_TYPE_IQ1_S:   return "q4_moe_mv_ind_iq1_s";
+            case GGML_TYPE_IQ2_XXS: return "q4_moe_mv_ind_iq2_xxs";
+            case GGML_TYPE_IQ2_XS:  return "q4_moe_mv_ind_iq2_xs";
+            case GGML_TYPE_IQ4_NL:  return "q4_moe_mv_ind_iq4_nl";
+            case GGML_TYPE_IQ4_XS:  return "q4_moe_mv_ind_iq4_xs";
+            case GGML_TYPE_Q2_K:    return "q4_moe_mv_ind_q2_K";
+            case GGML_TYPE_Q3_K:    return "q4_moe_mv_ind_q3_K";
+            case GGML_TYPE_Q4_K:    return "q4_moe_mv_ind_q4_K";
+            case GGML_TYPE_Q5_K:    return "q4_moe_mv_ind_q5_K";
+            case GGML_TYPE_Q6_K:    return "q4_moe_mv_ind_q6_K";
+            default: return nullptr;
+        }
+    }
+    // Without these kernels a token cannot be done in one command buffer, in no mode.
+    void say_if_slow() const {
+        for (const auto & gr : ecache.groups) {
+            const char * why = nullptr;
+            if (!gr.split_gu) why = "with gate and up in one tensor";
+            else for (const ggml_type t : {gr.gu_type, gr.up_type, gr.dn_type}) if (!ind_mv_name(t, false)) why = ggml_type_name(t);
+            if (!why) continue;
+            fprintf(stderr, "smol: this file stores experts %s%s: every token is computed the old, slower way, at any cache size\n", gr.split_gu ? "as " : "", why);
+            return;
+        }
+    }
+
     const float * eval_ubatch(const int32_t * tokens, int T, bool want_logits) {
         if (broken) return nullptr;
         if (kvp && !qsa_begin(T)) { broken = true; return nullptr; }
@@ -1597,35 +1645,6 @@ public:
             bar(enc);
         };
 
-        // Helper for 1-CB/token indirect GPU MoE dispatch (all topk experts in ONE dispatch!)
-        auto ind_mv_name = [](ggml_type t, bool split) -> const char * {
-            if (split) {
-                switch (t) {
-                    case GGML_TYPE_IQ1_M:   return "q4_moe_mv_ind_iq1_m_split";
-                    case GGML_TYPE_IQ2_S:   return "q4_moe_mv_ind_iq2_s_split";
-                    case GGML_TYPE_IQ3_S:   return "q4_moe_mv_ind_iq3_s_split";
-                    case GGML_TYPE_IQ3_XXS: return "q4_moe_mv_ind_iq3_xxs_split";
-                    default: return nullptr;
-                }
-            }
-            switch (t) {
-                case GGML_TYPE_IQ1_M:   return "q4_moe_mv_ind_iq1_m";
-                case GGML_TYPE_IQ2_S:   return "q4_moe_mv_ind_iq2_s";
-                case GGML_TYPE_IQ3_S:   return "q4_moe_mv_ind_iq3_s";
-                case GGML_TYPE_IQ3_XXS: return "q4_moe_mv_ind_iq3_xxs";
-                case GGML_TYPE_IQ1_S:   return "q4_moe_mv_ind_iq1_s";
-                case GGML_TYPE_IQ2_XXS: return "q4_moe_mv_ind_iq2_xxs";
-                case GGML_TYPE_IQ2_XS:  return "q4_moe_mv_ind_iq2_xs";
-                case GGML_TYPE_IQ4_NL:  return "q4_moe_mv_ind_iq4_nl";
-                case GGML_TYPE_IQ4_XS:  return "q4_moe_mv_ind_iq4_xs";
-                case GGML_TYPE_Q2_K:    return "q4_moe_mv_ind_q2_K";
-                case GGML_TYPE_Q3_K:    return "q4_moe_mv_ind_q3_K";
-                case GGML_TYPE_Q4_K:    return "q4_moe_mv_ind_q4_K";
-                case GGML_TYPE_Q5_K:    return "q4_moe_mv_ind_q5_K";
-                case GGML_TYPE_Q6_K:    return "q4_moe_mv_ind_q6_K";
-                default: return nullptr;
-            }
-        };
         auto can_ind_moe = [&]() -> bool {
             if (T != 1) return false;
             for (const auto & gr : ecache.groups) {
@@ -3291,8 +3310,9 @@ public:
         if (n == 1) return eval_token(tokens[0], want_logits);
         for (int off = 0; off < n; off += UB) {
             const int chunk = std::min(UB, n - off);
+            const bool lg = want_logits && off + chunk == n;
             @autoreleasepool { // a long prompt makes hundreds of thousands of command encoders
-                out = eval_ubatch(tokens + off, chunk, want_logits && (off + chunk == n));
+                out = chunk == 1 ? eval_token(tokens[off], lg) : eval_ubatch(tokens + off, chunk, lg);
             }
             if (broken || (kvp && kvp->failed())) return nullptr;
         }

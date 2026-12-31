@@ -3,6 +3,8 @@
 #include <random>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <sys/stat.h>
 static int checks = 0;
 #define CHECK(c) do { ++checks; if (!(c)) { fprintf(stderr, "FAILED %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
 
@@ -58,6 +60,44 @@ int main() {
         engine.clear(); CHECK(book.size() == 6);
         CHECK(book.take(p, 0, err) == before.size() && engine == before); // the older version is still there
         engine.push_back(5); CHECK(book.put(engine, err));
+    }
+    // Killed in the middle of storing a longer version, or no room for its list: the older version is still there.
+    {
+        char t2[] = "/tmp/talkXXXXXX"; const std::string live = mkdtemp(t2), dead = live + "-killed";
+        auto touch = [](const std::string & p) { fclose(fopen(p.c_str(), "w")); };
+        int kill = 0, block = 0;
+        auto save2 = [&](const std::string & b, std::string & e) {
+            touch(b + ".kv");
+            if (kill == 1) std::filesystem::copy(live, dead);
+            touch(b + ".state");
+            if (kill == 2) std::filesystem::copy(live, dead);
+            if (block) mkdir((b + ".tok.tmp").c_str(), 0700); // the list cannot be written
+            return save(b, e);
+        };
+        auto load2 = [&](const std::string & b, const std::vector<int32_t> & t, std::string & e) {
+            if (access((b + ".kv").c_str(), F_OK) != 0 || access((b + ".state").c_str(), F_OK) != 0) { e = "files are gone"; return false; }
+            return load(live + b.substr(b.rfind('/')), t, e);
+        };
+        TalkBook book; CHECK(book.open(live, 6, save2, load2, err));
+        engine.assign(1000, 7); CHECK(book.put(engine, err));
+        for (kill = 1; kill <= 2; ++kill) {
+            const size_t old = engine.size();
+            for (int i = 0; i < 50; ++i) engine.push_back(i);
+            const auto longer = engine;
+            CHECK(book.put(engine, err) && book.size() == 1);
+            { TalkBook after; CHECK(after.open(dead, 6, save2, load2, err)); CHECK(after.size() == 1);
+              auto p = longer; p.push_back(1); engine.clear(); CHECK(after.take(p, 0, err) == old && engine.size() == old); }
+            std::filesystem::remove_all(dead);
+            engine = longer;
+        }
+        kill = 0; block = 1;
+        const auto before = engine; engine.push_back(5); auto p = engine; p.push_back(1);
+        CHECK(!book.put(engine, err) && book.size() == 1); block = 0;
+        engine.clear(); CHECK(book.take(p, 0, err) == before.size() && engine == before);
+        engine.push_back(5); CHECK(book.put(engine, err) && book.size() == 1);
+        int files = 0; for (const auto & f : std::filesystem::directory_iterator(live)) files += f.is_regular_file();
+        CHECK(files == 4); // one conversation (.kv, .state, .tok) and the lock
+        std::filesystem::remove_all(live);
     }
     // Files that changed behind the list are refused, and leftovers without a list go.
     {

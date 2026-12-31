@@ -79,11 +79,16 @@ sentence: other types, other shapes, missing tensors, a file that is cut off or 
 experts in memory and more to read. Only the IQ1_M file was ever measured. A `.q4pack` belongs to one model file; one from
 another file is not used.
 
+Experts stored as Q4_0, Q8_0 or F16 (or gate and up in one tensor) work, but only in the old way with two command buffers a
+layer, at any cache size: neither mode above applies. The engine says so at the start.
+
 ## When something fails
 
 - **The SSD**: a read is tried again for about 1.5 s, and a file on a volume that came back is opened again. If that does not
   help, the step fails; nothing is computed with old bytes. Experts that take more than 3 s are waited for outside the
-  command buffer, and the token is done again.
+  command buffer, and the token is done again, up to five times. For this the exact mode copies 33 MB of state before every
+  token; what that costs is not measured.
 - **The graphics chip** (too little memory, after sleep): the step fails and the server reads the conversation again, twice at
-  most. When macOS refuses the process the chip for good, the server ends with code 70 and has to be started again.
+  most: from the end of the person's last message if a snapshot of that is there, otherwise from the start. When macOS
+  refuses the process the chip for good, the server ends with code 70 and has to be started again.
 - **The caller goes away**: noticed at every token and between the pieces of a prompt. What was read stays.

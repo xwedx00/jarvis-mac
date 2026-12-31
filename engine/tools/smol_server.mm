@@ -814,12 +814,11 @@ struct ServerState {
     void keep_house() {
         while (!g_stop_requested.load()) {
             bool more = false;
-            if ((want_cache_mib.load() >= 0 || filling.load()) && !hold.on()) {
+            if (want_cache_mib.load() >= 0 || (filling.load() && !hold.on())) {
                 std::unique_lock<std::mutex> lk(infer_mu, std::try_to_lock);
                 if (lk.owns_lock()) {
-                    apply_memory();
-                    more = eng.idle_step();
-                    filling = more;
+                    apply_memory(); // also during a hold: somebody needs the memory now
+                    if (!hold.on()) { more = eng.idle_step(); filling = more; }
                     exact_now = eng.exact_routing();
                 }
             }
@@ -827,20 +826,36 @@ struct ServerState {
         }
     }
 
+    // After an error: go back to the snapshot of the last turn when `tokens` continue it, otherwise to nothing. Returns
+    // how many of the tokens the engine holds then. A caller that fails from there calls forget_turn(): the snapshot may be the cause.
+    size_t back_to_turn(const std::vector<int32_t> & tokens) {
+        if (begins_with(tokens, turn_tokens) && snapshot_ok(turn_kv)) {
+            eng.restore_state(turn_kv);
+            if ((size_t) eng.pos() == turn_tokens.size()) return turn_tokens.size();
+            forget_turn();
+        }
+        eng.reset();
+        return 0;
+    }
+    void forget_turn() { turn_tokens.clear(); turn_kv = {}; }
+
     // The SSD or the graphics chip failed in the middle of an answer: the state is lost, the text is not. Read it again.
     // Null when that fails too.
     const float * read_again(const std::vector<int32_t> & tokens) {
-        fprintf(stderr, "[smol-server] reading %zu tokens again after an error\n", tokens.size());
         usleep(500000);
-        eng.reset();
+        const size_t from = back_to_turn(tokens);
+        fprintf(stderr, "[smol-server] reading %zu of %zu tokens again after an error\n", tokens.size() - from, tokens.size());
         const float * lg = nullptr;
         const size_t step = (size_t) std::max(64, cfg.ubatch);
-        for (size_t at = 0; at < tokens.size() && !g_stop_requested.load();) {
+        for (size_t at = from; at < tokens.size() && !g_stop_requested.load();) {
             rest();
             const size_t n = std::min(step, tokens.size() - at);
             lg = eng.eval(tokens.data() + at, (int) n, at + n == tokens.size());
             at += n;
-            if ((size_t) eng.pos() != at) return nullptr;
+            if ((size_t) eng.pos() != at || (at == tokens.size() && !lg)) {
+                if (from > 0) forget_turn(); // the next attempt starts from nothing
+                return nullptr;
+            }
         }
         return (size_t) eng.pos() == tokens.size() ? lg : nullptr;
     }
@@ -876,8 +891,8 @@ struct ServerState {
     TalkBook talks;                     // the conversations that are not in the engine now (--kv-dir)
     int64_t created_ts = 0;
 
-    // With --kv-dir a snapshot is a clone of the K/V file, and that can fail (disk full).
-    bool snapshot_ok(const smol::StateSnapshot & s) const { return cfg.kv_dir.empty() || s.ext; }
+    // Empty when the engine had lost its state. With --kv-dir a snapshot is a clone of the K/V file, and that can fail (disk full).
+    bool snapshot_ok(const smol::StateSnapshot & s) const { return !s.payload.empty() && (cfg.kv_dir.empty() || s.ext); }
 
     void store_talk() {
         if (!talks.active() || cached_tokens.size() != (size_t) eng.pos()) return;
@@ -1363,20 +1378,21 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
             if ((is_last && !lg) || (size_t) st.eng.pos() != reused + pf_done + chunk) {
                 lg = nullptr;
                 if (sys_kv_hit) { st.sys_tokens.clear(); st.sys_kv = {}; } // they may be the cause
-                if (turn_hit) { st.turn_tokens.clear(); st.turn_kv = {}; }
+                if (turn_hit) st.forget_turn();
                 if (++tries > 2 || st.eng.gpu_lost() || g_stop_requested.load()) break;
-                fprintf(stderr, "[smol-server] reading the whole prompt again after an error (%d)\n", tries);
                 usleep(500000);
-                st.eng.reset();
-                st.cached_tokens.clear();
-                reused = 0; pf_done = 0; sys_save_split = 0; n_prefill = prompt_tokens.size();
+                reused = st.back_to_turn(prompt_tokens);
+                turn_hit = reused > 0;
+                fprintf(stderr, "[smol-server] reading %zu of %zu tokens of the prompt again after an error (%d)\n", prompt_tokens.size() - reused, prompt_tokens.size(), tries);
+                st.cached_tokens.assign(prompt_tokens.begin(), prompt_tokens.begin() + (ptrdiff_t) reused);
+                pf_done = 0; sys_save_split = 0; n_prefill = prompt_tokens.size() - reused;
                 continue;
             }
             pf_done += chunk;
             if (turn_here) {
                 st.eng.save_state(st.turn_kv);
                 if (st.snapshot_ok(st.turn_kv)) st.turn_tokens.assign(prompt_tokens.begin(), prompt_tokens.begin() + (ptrdiff_t) turn_split);
-                else { st.turn_tokens.clear(); st.turn_kv = {}; }
+                else st.forget_turn();
                 turn_split = 0;
             }
             if (save_here) {
