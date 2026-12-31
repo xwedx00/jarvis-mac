@@ -27,25 +27,43 @@ The user has one conversation, with `main` (Jarvis). It has no sessions to choos
 the work comes from the memory layer, so the conversation file can start anew at any time (a new one begins after 12,000 tokens or
 a night) and nobody notices.
 
-## The board: how agents share work
+## How agents share work: jobs in a journal
 
-Agents don't talk in a chat. They work on **issues**, kept in `~/.jarvis/board.db` or an equivalent file with atomic writes.
+Chosen after comparing eight ways (`docs/ORCHESTRATION.md`). Not an issue board: claims and leases solve races between independent
+workers, and here one program hands out all work and one model answers one request at a time. Helpers buy accuracy (a fresh, short
+context makes fewer mistakes), not speed, so `main` does the work itself and gives away only long reading, bounded side jobs and
+the review of finished work.
 
-- `main` writes issues: a title, what "done" means, what it depends on, a priority. The program, not a model, hands them out.
-- **Claim:** taking an issue is one atomic step and gives a lease with a number that only goes up. Whoever comes with an old number
-  is refused, so a frozen and revived agent can't write over a newer one. A lease of a dead agent ends; a frozen agent keeps its own.
-- **Comments** carry progress, questions and results. A question to another agent or to the user puts the issue into `blocked` until it
-  is answered. An agent reads only comments that are new for it, cut to their first 60 words; the rest on request.
-- **Done needs proof.** An agent proposes a result with evidence (a test that ran, a file, a page that opens). Checks that a program
-  can make are made by the program. Then `main` accepts it or sends it back with a comment, at most twice; after that the user decides.
-- Every operation carries a key and may be repeated without harm.
-- States: `open`, `claimed`, `blocked`, `review`, `done`, `failed`.
+- **The journal** `~/.jarvis/journal.jsonl` has one writer, the core. One line is one transaction; a torn last line is dropped.
+  Everything about jobs can be rebuilt from it. It is compacted at the start when it is over 5 MB.
+- **Job:** `id, parent, text, check, write, state, attempt, priority, note, evidence`. States `queued, running, asking, returned, failed`; the
+  screen says "done" only when the check passed, otherwise "unchecked". "Frozen" belongs to the agent, not to the job.
+- **Attempt numbers.** Every start gets a higher number and writes of older attempts are refused. Nothing expires by the clock, because a
+  freeze may take hours.
+- **Every tool call has a key** and is written down before and after it runs. After a crash, finished calls give back their stored result,
+  reading runs again, anything else is reported to the model as "may have run" and never silently repeated.
+- **Proof.** `finish` makes the program run `check` and store exit code, last lines and changed files. A failure goes back to the helper
+  twice, then to `main`.
+- **Writing:** one writing job per folder at a time, `main` included.
+- **Messages** go through the journal, are delivered exactly once and bundled into the receiver's next turn. A helper can ask `main` or the user and
+  waits as `asking`. Asking another job directly is a setting (`helpers.direct_messages`, off): measurements show that it costs more than
+  it brings. A question that would close a circle is refused and goes to `main`. At most 10 messages per job.
+- `main` never waits: `helper` returns at once and results wake it.
+- Tools: `main` has `helper {job, check?, write?, id?}`, a helper has `ask {to, text, options?}` and `finish {ok, note}`:
+  - helper: "Give one bounded job to a helper with an empty context, when it must read much that you won't need again, or to review finished
+    work. Otherwise do it yourself. job: goal, paths, limits, at most 80 words. check: shell command that exits 0 only if the work is right.
+    write: it may change files. id: continue that helper with an answer or correction. Returns at once; the result comes to you. Never poll."
+  - finish: "End your job. ok=false if it isn't done. note, at most 120 words: result, paths, what you did not do or check. The program then
+    runs the check."
+- Tests that must exist: the same call twice; a crash after every single journal line, torn lines included; a freeze of 30 minutes and an old
+  attempt that comes back; five results delivered four times each cause one turn of `main`; a false "done" with a missing file, a failing check or a
+  child process that still runs.
 
 ## Freezing
 
-- An agent is a transcript file, `~/.jarvis/agents/<id>.jsonl`, its issue and a state. Nothing else. A frozen agent costs no memory:
+- An agent is a transcript file, `~/.jarvis/agents/<id>.jsonl`, its job and a state. Nothing else. A frozen agent costs no memory:
   the engine's `--kv-dir` holds what the model has read.
-- **Priority:** the user's own words, then `main`, then issues by priority, then age. The guard freezes from the bottom and wakes from the top.
+- **Priority:** the user's own words, then `main`, then jobs by priority, then age. The guard freezes from the bottom and wakes from the top.
 - **Scheduler:** when the user speaks, a helper's generation is cancelled and repeated later. Otherwise stay with the agent that is
   loaded, because switching costs a second or more; after 6 turns in a row the longest waiting one gets a turn. Tools of several
   agents run while another agent thinks.
@@ -97,14 +115,12 @@ the call is made. So a hundred connected tools cost about as many tokens as thei
 
 ## Tools of an agent
 
-`read`, `write`, `edit`, `run`, `use`, `recall`, `board`, and for helpers `finish`. Short descriptions, under 900 tokens with the system
+`read`, `write`, `edit`, `run`, `use`, `recall`, `helper`; helpers have `ask` and `finish` instead of `helper`. Short descriptions, under 900 tokens with the system
 text. Everything else is a command line program, a skill or an MCP server.
 
 - `read {path, from?, lines?}` at most 400 lines or 16 KB. `write {path, text}`. `edit {path, old, new}`: `old` must occur once.
 - `run {command, seconds?}`: `/bin/sh -c`, own process group, output cut to the last 6 KB, 120 s unless asked for more.
 - `run` with `keep: true` starts something that stays (a dev server); it gets a name, its output goes to a file, and it ends with Jarvis.
-- `board {do: "add"|"list"|"comment"|"accept"|"return", ...}`. A helper has only `comment` (progress, or a question to `main` or the user) and
-  `finish {result, evidence, trouble?}`.
 - `recall {words}`, and `recall {learn: {subject, relation, value}}` for something the user wants kept.
 - **Permission:** reading inside the workspace is free. Writing outside the workspace and every `run` ask first, unless the user
   chose "always" for that program in that workspace, or the mode is `auto`. Never free, not even in `auto`: `sudo`, `rm` outside the
@@ -125,7 +141,7 @@ Listens on 127.0.0.1:4747 only. Every request needs the token from `~/.jarvis/to
 | `POST /stop` | `{id?}` stop generating and speaking; with `id` end that agent |
 | `POST /freeze`, `/thaw` | `{id}` |
 | `POST /answer` | `{ask, yes?, key?, text?, always?}` |
-| `GET /board`, `GET /open?ref=` | the issues with their comments; the content of a card's file, diff or log |
+| `GET /jobs`, `GET /open?ref=` | the jobs with their notes; the content of a card's file, diff or log |
 | `POST /settings` | any of `{mode: "ask"|"auto", voice: bool, workspace, max_agents, resume}` |
 | `POST /heard` | `{text, final}` live transcript from the microphone, echoed as event `heard` |
 | `POST /level` | `{who: "user"|"jarvis", v: 0..1}` loudness for the orb, not stored, echoed as event `level` |
@@ -142,8 +158,8 @@ Listens on 127.0.0.1:4747 only. Every request needs the token from `~/.jarvis/to
 | `tool` | `id, call, name, args, phase: "start"\|"out"\|"end"`, with `out` (a piece of output), `ok, ms, note` at the end |
 | `diff` | `id, call, path, add, del, lines: [[" "\|"+"\|"-", text], ...]` at most 200 lines |
 | `ask` | `ask, id, kind: "allow"\|"choose"\|"tell", title, detail, options: [{key, text, why?}], always, free: bool`. The answer can be clicked, typed or spoken |
-| `card` | `id, issue, kind: "result"\|"good"\|"bad"\|"need"\|"info", title, text, open?: {what: "url"\|"file"\|"diff"\|"log", ref}, replaces?`: what the user should see: the finished thing, what went well, what went wrong |
-| `issue` | `issue, title, state, by, depends, priority, last` when an issue changes |
+| `card` | `id, job, kind: "result"\|"good"\|"bad"\|"need"\|"info", title, text, open?: {what: "url"\|"file"\|"diff"\|"log", ref}, replaces?`: what the user should see: the finished thing, what went well, what went wrong |
+| `job` | `job, title, state, by, attempt, priority, last, checked` when a job changes |
 | `asked` | `ask, yes` |
 | `say` | `n, text, end?` one sentence to speak, in order. `end: true` closes the answer |
 | `hush` | stop speaking now |
