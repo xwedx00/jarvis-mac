@@ -1,0 +1,385 @@
+namespace engine
+
+// Signing in to providers with an account instead of a key. `signin.blood` has the parts that every
+// sign-in needs, `tokens.blood` keeps what came of it.
+//
+// The one there is so far is ChatGPT, the way OpenAI describes it for open-source apps that run on the
+// person's own computer: https://developers.openai.com/siwc/token-sharing-open-source. This program
+// registers itself there under its own name when someone signs in for the first time.
+
+/// What is kept about sign-ins while this runs. It lives in `State`, so look at it under the lock.
+pub struct LoginState {
+    /// Tokens in use, to be taken out of what tools say.
+    pub secrets: Vec<str> = []
+    /// Tells this run of the program from others, for goals.
+    pub boot: str = ""
+    /// Sessions whose goal waits for something in the background, and since when nothing ran for it.
+    pub resting: Vec<(str, u64)> = []
+}
+
+/// The account a provider can be used with.
+pub struct Account {
+    /// Whether the provider takes one.
+    pub offered: bool = false
+    /// What this program is called there for this account, or nothing when nobody is signed in.
+    pub client: str = ""
+    pub email: str = ""
+    /// Whether the person has to sign in again before it works.
+    pub ended: bool = false
+    /// Whether nobody had signed in here before.
+    pub first: bool = false
+    /// How the last sign-out went, for the person.
+    pub said: str = ""
+    /// Accounts that signed in here before, by what this program is called there, with their addresses.
+    pub known: Vec<(str, str)> = []
+    /// The API key that would be used without the account.
+    pub spare: str = ""
+}
+
+/// Whether the account is used, and not a key.
+pub fn Account.is_on(a: Account) -> bool { !a.client.is_empty() }
+
+const CHATGPT: str = "ChatGPT"
+priv const CHATGPT_ID: str = "openai"
+/// What follows the provider's ID when it is not simply about signing in: with an account that was not
+/// here before, and signing out. An account that was here is named by what this program is called there.
+const OTHER_ACCOUNT: str = "openai:another"
+const SIGN_OUT: str = "openai:out"
+/// Under this name an app registers itself.
+priv const NEW_CLIENT: str = "dynamic_agent_client"
+priv const PLAN_SCOPE: str = "chatgpt.tokens.use.direct"
+priv const SCOPES: str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+const OPENAI_API: str = "https://api.openai.com/v1"
+/// Where the person sees and limits what apps use of the plan.
+const PLAN_USAGE: str = "https://chatgpt.com/settings/usage"
+/// Stands for a token where one is needed to say that there is a sign-in, but it has ended. Never sent.
+const NO_TOKEN: str = "-"
+
+/// Where accounts are.
+priv struct AccountPlace { issuer: str, authorize: str, tokens: str, revoke: str, about: str, keys: str }
+
+priv fn account_place_at(issuer: str) -> AccountPlace {
+    AccountPlace {
+        issuer: issuer.clone(), authorize: "$issuer/api/accounts/authorize", tokens: "$issuer/api/accounts/oauth/token",
+        revoke: "$issuer/api/accounts/oauth/revoke", about: "$issuer/.well-known/openid-configuration", keys: "$issuer/.well-known/jwks.json",
+    }
+}
+
+/// The address of a stand-in for the account server, for tests of the whole program.
+const STAND_IN_LOGIN: str = "OCB_TEST_LOGIN_URL"
+
+/// The stand-in for the account server. It counts only while the one for the providers is used, and has
+/// to be on this computer.
+priv fn stand_in_login(env: std.sys.EnvMap) -> str {
+    let url = env.get(STAND_IN_LOGIN) ?? ""
+    if (env.get(STAND_IN_URL) ?? "").is_empty() || !url.starts_with("http://") || !http_is_local(url) { "" } else { url }
+}
+
+/// Where accounts are. While tests run it is never the real place.
+priv fn account_place(env: std.sys.EnvMap) -> AccountPlace {
+    let other = stand_in_login(env)
+    account_place_at(if !other.is_empty() { other } else if (env.get(STAND_IN_URL) ?? "").is_empty() { "https://auth.openai.com" } else { "http://127.0.0.1:1" })
+}
+
+// --- What is kept ---
+
+priv fn plan_login() -> str { login_name("account", CHATGPT_ID) }
+
+/// What is kept of an account beside its tokens.
+priv struct Kept {
+    sub: str = ""
+    /// The last ID token, which chooses the account when signing in again.
+    id_token: str = ""
+    /// The person signed in without leave to use the plan. It has to be asked for again.
+    denied: bool = false
+    first: bool = false
+    said: str = ""
+    /// What earlier accounts know this program by: its name there, who they are and their address.
+    known: Vec<(str, str, str)> = []
+}
+
+priv fn kept_of(l: Login) -> Kept {
+    let v = std.json.Value.parse(l.more) ?? std.json.Value.Null
+    let k = Kept { sub: ocb.text_at(v, "sub"), id_token: ocb.text_at(v, "id_token"), denied: ocb.flag_at(v, "denied"), first: ocb.flag_at(v, "first"), said: ocb.text_at(v, "said") }
+    let .Some(list) = v.get_view("known") else { return k }
+    for i in 0..list.len() {
+        let .Some(x) = list.at_view(i) else { continue }
+        if !ocb.text_at(x, "client").is_empty() { k.known.push((ocb.text_at(x, "client"), ocb.text_at(x, "sub"), ocb.text_at(x, "email"))) }
+    }
+    k
+}
+
+priv fn Kept.json(k: Kept) -> str {
+    let known = ["{\"client\":${ocb.quote(x.0)},\"sub\":${ocb.quote(x.1)},\"email\":${ocb.quote(x.2)}}" for x in k.known]
+    "{\"sub\":${ocb.quote(k.sub)},\"id_token\":${ocb.quote(k.id_token)},\"denied\":${k.denied},\"first\":${k.first},\"said\":${ocb.quote(k.said)},\"known\":[${std.text.join(known, ",")}]}"
+}
+
+/// Notes what an account knows this program by. OpenAI wants the same name used again for it.
+priv fn Kept.remember(mut k: Kept, client: str, sub: str, email: str) {
+    if client.is_empty() { return }
+    k.known.retain { x => x.0 != client }
+    k.known.insert(0, (client.clone(), sub.clone(), email.clone())) ?? ()
+    k.known.truncate(std.num.min(k.known.len(), 8))
+}
+
+/// The account as it was left, with the key it goes before.
+pub fn saved_account(data: str, spare: str) -> (Account, str) needs { std.sys.Fs } {
+    let .Some(l) = load_login(data, plan_login()) else { return (Account { offered: true }, spare.clone()) }
+    let k = kept_of(l)
+    let known: Vec<(str, str)> = [(x.0.clone(), x.2.clone()) for x in k.known]
+    let a = Account { offered: true, client: l.client_id.clone(), email: l.account.clone(), ended: l.access.is_empty(), first: k.first, said: k.said.clone(), known, spare: spare.clone() }
+    let key = if !a.is_on() { spare.clone() } else if a.ended { NO_TOKEN.clone() } else { l.access.clone() }
+    (a, key)
+}
+
+/// This installation's own number, which OpenAI asks for. It says nothing about the person or computer.
+priv fn host_id(data: str) -> str needs { std.sys.Fs, std.sys.Random } fails { SignInFault } {
+    let name = login_name("host", CHATGPT_ID)
+    if load_login(data, name) is .Some(l) {
+        let id = ocb.text_at(std.json.Value.parse(l.more) ?? .Null, "id")
+        if id.starts_with("urn:uuid:") { return id }
+    }
+    let raw = std.sys.Random.bytes(16) catch { _ => fail SignInFault { text: "The system gives no random numbers" } }
+    let id = "urn:uuid:${uuid_of(raw)}"
+    save_login(data, name, Login { more: "{\"id\":${ocb.quote(id)}}" }) catch { e => fail SignInFault { text: "The sign-in could not be prepared: ${io_text(e)}" } }
+    id
+}
+
+/// Sixteen random bytes as a UUID of version 4.
+priv fn uuid_of(raw: [u8]) -> str {
+    let b: Vec<u8> = []
+    for i in 0..16 { b.push(if i == 6 { (raw[i] & 0x0f) | 0x40 } else if i == 8 { (raw[i] & 0x3f) | 0x80 } else { raw[i] }) }
+    let h = std.enc.hex_str(b)
+    "${h[..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..]}"
+}
+
+// --- Signing in ---
+
+/// The name of a provider that takes a sign-in with an account, for the person. `provider` can also say
+/// which account, or that it is about signing out.
+pub fn Hub.account_login(h: Hub, provider: str) -> Option<str> {
+    let id = provider[..provider.find(":") ?? provider.len()].clone()
+    if h.provider(id) is .Some(p) && p.account.offered { .Some(CHATGPT) } else { .None }
+}
+
+/// Signs in to a provider, from its own page to the saved tokens, or signs out.
+pub fn Hub.sign_in_account(h: Hub, a: Attempt, stop: std.sync.Atomic<bool>) needs { Io, Parts } fails { SignInFault } {
+    if h.account_login(a.of).is_none() { fail SignInFault { text: "${a.who} takes no sign-in with an account" } }
+    let data = h.setup.place.data.clone()
+    let place = account_place(h.setup.env)
+    if a.of == SIGN_OUT {
+        leave_account(data, place, stop)
+        h.account_changed()
+        return
+    }
+    let old = load_login(data, plan_login()) ?? Login {}
+    let again = account_meant(a.of, old)
+    let host = host_id(data)?
+    let pkce = Pkce.new()?
+    let nonce = random_text()?
+    h.through_browser(a, SignIn { who: CHATGPT, path: "/auth/callback" }, stop, { redirect, state =>
+        .Ok(with_query(place.authorize, account_query(again, [("ext_agent_host_id", host.clone()), ("redirect_uri", redirect.clone()), ("state", state.clone()), ("nonce", nonce.clone())], pkce)))
+    }, { r => try finish_sign_in(data, place, old, again, r, nonce, pkce, stop) })?
+    h.account_changed()
+}
+
+/// An account that this program has a name at already.
+priv struct Again { client: str, sub: str, email: str, id_token: str = "", denied: bool = false }
+
+/// Which account is meant: the one named, the one in use, the last one, or `None` for a new one.
+priv fn account_meant(of: str, old: Login) -> Option<Again> {
+    if of == OTHER_ACCOUNT { return .None }
+    let k = kept_of(old)
+    let named = if of.contains(":") { of[(of.find(":") ?? 0) + 1..].clone() } else { "" }
+    if !old.client_id.is_empty() && named is "" { return .Some(Again { client: old.client_id.clone(), sub: k.sub.clone(), email: old.account.clone(), id_token: k.id_token.clone() }) }
+    for x in k.known { if named.is_empty() || x.0 == named { return .Some(Again { client: x.0.clone(), sub: x.1.clone(), email: x.2.clone(), denied: k.denied }) } }
+    .None
+}
+
+/// What the browser is sent with. `own` is what is new for each sign-in.
+priv fn account_query(again: Option<Again>, own: Vec<(str, str)>, pkce: Pkce) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("client_id", if again is .Some(x) { x.client.clone() } else { NEW_CLIENT })]
+    // Only a new registration has a name to suggest.
+    if again.is_none() { out.push(("agent_name_hint", "ocb")) }
+    out.append_cloned(own)
+    for f in [("response_type", "code"), ("scope", SCOPES), ("resource", OPENAI_API), ("code_challenge_method", "S256"), ("code_challenge", pkce.challenge.clone())] { out.push((f.0.clone(), f.1.clone())) }
+    if again is .Some(x) {
+        // Leave that was not given is only asked for again when the person comes back for it.
+        if x.denied { out.push(("prompt", "consent")) }
+        if !x.email.is_empty() { out.push(("login_hint", x.email.clone())) }
+        if !x.id_token.is_empty() { out.push(("id_token_hint", x.id_token.clone())) }
+    }
+    out
+}
+
+/// Turns the code into tokens, checks whose they are and keeps them.
+priv fn finish_sign_in(data: str, place: AccountPlace, old: Login, again: Option<Again>, r: Returned, nonce: str, pkce: Pkce, stop: std.sync.Atomic<bool>) needs { Io } fails { SignInFault } {
+    let issued = r.get("client_id")
+    let client = if again is .Some(x) { x.client.clone() } else { issued.clone() }
+    if client.is_empty() || client == NEW_CLIENT || !http_plain(client) { fail SignInFault { text: "ChatGPT did not finish the registration of this program. Try again." } }
+    if !issued.is_empty() && issued != client { fail SignInFault { text: "ChatGPT answered for another registration than the one that was asked for. Try again." } }
+    let g = ask_for_tokens(CHATGPT, place.tokens, [
+        ("grant_type", "authorization_code"), ("client_id", client.clone()), ("code", r.code.clone()), ("code_verifier", pkce.verifier.clone()),
+        ("redirect_uri", r.redirect.clone()), ("resource", OPENAI_API),
+    ], [], stop) catch { e => {
+        // The program is registered by now, and need not be again for the next try.
+        if again.is_none() {
+            let kept = kept_of(old)
+            kept.remember(client, "", "")
+            save_login(data, plan_login(), Login { more: kept.json(), ..old.clone() }) ?? ()
+        }
+        fail SignInFault { text: e.text.clone(), ended: e.ended, code: e.code.clone() }
+    } }
+    let who = read_id_token(g.id_token, fetched_json(place.keys, stop), place.issuer, client, nonce, now_ms() / 1_000)?
+    if again is .Some(x) && !x.sub.is_empty() && x.sub != who.sub { fail SignInFault { text: "That is another account than the one you were signing in to. Choose \"Use another ChatGPT account\" for it." } }
+    let k = kept_of(old)
+    let new = Kept { sub: who.sub.clone(), id_token: g.id_token.clone(), first: old.client_id.is_empty() && !k.known.any({ x => !x.1.is_empty() }) }
+    for x in k.known { if x.0 != client && !x.1.is_empty() { new.known.push(x.clone()) } }
+    if !g.scope.split(" ").any({ s => s == PLAN_SCOPE }) {
+        // The registration stays, so that leave can be given later. The one in use stays as it is.
+        let l = old.clone()
+        let kept = kept_of(old)
+        if old.client_id != client { kept.remember(client, who.sub, who.email) }
+        kept.denied = true
+        l.more = kept.json()
+        save_login(data, plan_login(), l) ?? ()
+        fail SignInFault { text: "You signed in, but without leave to use your ChatGPT plan. Sign in again and allow it, or connect OpenAI with an API key." }
+    }
+    let replaced = !old.client_id.is_empty() && old.client_id != client
+    if replaced { new.remember(old.client_id, k.sub, old.account) }
+    let l = Login { access: g.access, refresh: g.refresh, until: g.until, scope: g.scope, client_id: client, token_url: place.tokens.clone(), account: who.email, more: new.json() }
+    let lock: Option<std.os.Fd> = (try renewal_lock(data, plan_login(), stop)).ok()
+    defer { if move lock is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
+    save_login(data, plan_login(), l) catch { e => fail SignInFault { text: "The sign-in could not be saved: ${io_text(e)}" } }
+    // One account at a time: the other one's tokens are of no use any more.
+    if replaced { let _ = revoked(old, place, stop) }
+}
+
+priv fn fetched_json(url: str, stop: std.sync.Atomic<bool>) -> std.json.Value needs { Io } {
+    let (status, body) = http_fetch(HttpAsk { url: url.clone(), who: CHATGPT, idle_ns: 15_000_000_000 }, 1_048_576, stop)
+    if status == 200 { std.json.Value.parse_bytes(body.view_of()) ?? .Null } else { .Null }
+}
+
+// --- Signing out ---
+
+/// Ends the sign-in there and here. What this program is called there is kept for the next time.
+priv fn leave_account(data: str, place: AccountPlace, stop: std.sync.Atomic<bool>) needs { Io } {
+    // Whoever is renewing it would put it back. Afterwards they find that there is none.
+    let lock: Option<std.os.Fd> = (try renewal_lock(data, plan_login(), stop)).ok()
+    defer { if move lock is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
+    let .Some(l) = load_login(data, plan_login()) else { return }
+    if l.client_id.is_empty() { return }
+    let ended = l.refresh.is_empty() || revoked(l, place, stop)
+    let k = kept_of(l)
+    let left = Kept { known: k.known.clone() }
+    left.remember(l.client_id, k.sub, l.account)
+    left.said = if ended { "Signed out of ChatGPT" } else { "Signed out here, but ChatGPT did not confirm it. You can disconnect ocb in the settings of ChatGPT." }
+    let saved: Option<()> = try save_login(data, plan_login(), Login { more: left.json() })
+    // Better nothing than tokens that the person believes to be gone.
+    if saved.is_none() { drop_login(data, plan_login()) }
+}
+
+/// Tells the server that a sign-in is over. False when it did not confirm that.
+priv fn revoked(l: Login, place: AccountPlace, stop: std.sync.Atomic<bool>) -> bool needs { Io } {
+    let url = ocb.text_at(fetched_json(place.about, stop), "revocation_endpoint")
+    // The token goes nowhere but to the server it is from.
+    if http_host(url) != http_host(place.issuer) || !http_refusal(HttpAsk { url: url.clone() }).is_empty() { url = place.revoke.clone() }
+    for wait in [0u64, 500, 1_500] {
+        if wait > 0 { std.sys.Clock.sleep(std.time.millis(wait.to_i64())) }
+        if raised(stop) { return false }
+        let form: Vec<(str, str)> = [("token", l.refresh.clone()), ("token_type_hint", "refresh_token"), ("client_id", l.client_id.clone())]
+        let (status, _) = http_fetch(HttpAsk { url: url.clone(), form, who: CHATGPT, idle_ns: 5_000_000_000 }, 65_536, stop)
+        if status == 200 { return true }
+        if status >= 400 && status < 500 { return false }
+    }
+    false
+}
+
+/// Puts a sign-in or sign-out to work: the provider, its models and the screen.
+fn Hub.account_changed(h: Hub) needs { Io, Parts } {
+    let providers = h.read_providers()
+    h.state.with { mut s =>
+        s.providers = providers.clone()
+        s.models.retain { m => m.provider != CHATGPT_ID }
+        s.troubles.retain { t => t.0 != CHATGPT_ID }
+    }
+    for j in h.missing_models() { let _ = h.later(j.clone()) }
+    for kind in ["provider.updated", "model.updated", "integration.updated"] { h.emit(kind, h.setup.place.root, "", "{}") }
+}
+
+// --- At work ---
+
+/// The provider with a token that is still good, for one the person signed in to. Called before every
+/// request.
+pub fn Hub.with_login(h: Hub, p: Provider, stop: std.sync.Atomic<bool>) -> Provider needs { Io } fails { ModelError } {
+    h.guard_spare_keys()
+    if p.is_plain() { return p.clone() }
+    h.with_account(p.placed()?, stop)?
+}
+
+@cold
+fn Hub.with_account(h: Hub, p: Provider, stop: std.sync.Atomic<bool>) -> Provider needs { Io } fails { ModelError } {
+    if !p.account.is_on() { return p.clone() }
+    let good = p.signed_in("", stop)?
+    h.guard_account(good)
+    good
+}
+
+/// Notes that a sign-in has ended while it was used, so that `/connect` offers a new one. Every subagent of
+/// a session can find out at once, and the first of them tells it.
+pub fn Hub.check_account(h: Hub, p: Provider) needs { Io, Parts } {
+    if !p.account.is_on() || !(h.provider(p.id) is .Some(now) && now.account.is_on() && !now.account.ended) { return }
+    if load_login(p.more.data, plan_login()) is .Some(l) && l.access.is_empty() { h.account_changed() }
+}
+
+/// Has the tokens of an account taken out of what tools say. Also called after a reply: the token can have
+/// been renewed for it, and a tool that reads the file must not bring the new one into the conversation.
+pub fn Hub.guard_account(h: Hub, p: Provider) needs { std.sys.Fs } {
+    if !p.account.is_on() { return }
+    let .Some(l) = load_login(p.more.data, plan_login()) else { return }
+    for token in [l.access.clone(), l.refresh.clone(), kept_of(l).id_token] { h.guard_secret(token) }
+}
+
+/// The provider with a good token as its key, or as it is when it takes a key. `worn` is a token the
+/// server has just refused.
+pub fn Provider.signed_in(p: Provider, worn: str, stop: std.sync.Atomic<bool>) -> Provider needs { Io } fails { ModelError } {
+    if !p.account.is_on() { return p.clone() }
+    let got = try good_login(p.more.data, plan_login(), worn, stop, { l => try renew_account(l, stop) })
+    match got {
+        .Ok(.Some(l)) => {
+            if l.client_id.is_empty() || !l.scope.split(" ").any({ s => s == PLAN_SCOPE }) { fail sign_in_again() }
+            Provider { key: l.access.clone(), ..p.clone() }
+        },
+        .Ok(.None) => fail sign_in_again(),
+        .Err(e) => { if e.ended { fail sign_in_again() }; fail ModelError { message: e.text.clone(), again: true } },
+    }
+}
+
+priv fn sign_in_again() -> ModelError { ModelError { status: 401, message: "The sign-in to ChatGPT has ended. Sign in again with /connect." } }
+
+priv fn renew_account(l: Login, stop: std.sync.Atomic<bool>) -> Login needs { Io } fails { SignInFault } {
+    let g = ask_for_tokens(CHATGPT, l.token_url, [("grant_type", "refresh_token"), ("client_id", l.client_id.clone()), ("refresh_token", l.refresh.clone()), ("resource", OPENAI_API)], [], stop)?
+    l.renewed(g)
+}
+
+/// What only this program's screen is told about a provider: the model to start with, and its account.
+pub fn Provider.notes_json(p: Provider) -> str { "${if p.more.wanted.is_empty() { "" } else { ",\"wanted\":${ocb.quote(p.more.wanted)}${if p.more.wanted_level.is_empty() { "" } else { ",\"level\":${ocb.quote(p.more.wanted_level)}" }}" }}${p.account.json()}" }
+
+priv fn Account.json(a: Account) -> str {
+    if !a.offered { return "" }
+    let known = ["{\"id\":${ocb.quote("$CHATGPT_ID:${x.0}")},\"email\":${ocb.quote(x.1)}}" for x in a.known if x.0 != a.client]
+    ",\"account\":{\"on\":${a.is_on()},\"ended\":${a.ended},\"first\":${a.first},\"email\":${ocb.quote(a.email)},\"said\":${ocb.quote(a.said)},\"spare\":${!a.spare.is_empty()},\"known\":[${std.text.join(known, ",")}]}"
+}
+
+/// How a provider is connected.
+pub fn Provider.connection_json(p: Provider, env: std.sys.EnvMap) -> str {
+    let id = ocb.quote("cred_${p.id}")
+    if p.account.is_on() { return "{\"type\":\"credential\",\"id\":$id,\"label\":\"ChatGPT plan\",\"method\":\"oauth\"}" }
+    if !p.more.key_from.is_empty() { return "{\"type\":\"env\",\"name\":${ocb.quote(p.more.key_from)}}" }
+    for name in p.env { if !(env.get(name) ?? "").is_empty() { return "{\"type\":\"env\",\"name\":${ocb.quote(name)}}" } }
+    if p.more.keys.is_empty() { return "{\"type\":\"credential\",\"id\":$id,\"label\":\"API key\",\"method\":\"key\"}" }
+    std.text.join(["{\"type\":\"credential\",\"id\":${ocb.quote(k.0)},\"label\":${ocb.quote(k.1)},\"method\":\"key\"}" for k in p.more.keys], ",")
+}
+
+/// The sign-in among the ways to connect a provider, or nothing.
+pub fn Account.method_json(a: Account) -> str { if a.offered { "{\"type\":\"oauth\",\"id\":\"chatgpt\",\"label\":\"Continue with ChatGPT\"}," } else { "" } }

@@ -1,0 +1,43 @@
+namespace jarvis
+
+// Small helpers for JSON as text. What is sent to the engine is never decoded and written again, because then the
+// bytes could change and the engine would have to read the conversation from the start.
+
+/// `s` as a JSON string, with its quotes.
+pub fn q(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut b, s)
+    std.text.from_utf8_lossy(b)
+}
+
+/// A list of texts as a JSON array.
+pub fn q_list(items: Vec<str>) -> str { "[${std.text.join([q(i) for i in items], ",")}]" }
+
+/// The text of a field of an object, or "".
+pub fn field_text(raw: [u8], key: str) -> str { std.json.Cursor.new(raw).str_or(key, "") ?? "" }
+
+pub fn field_number(raw: [u8], key: str) -> u64 { std.json.Cursor.new(raw).u64_or(key, 0) ?? 0 }
+
+pub fn field_flag(raw: [u8], key: str) -> Option<bool> { std.json.Cursor.new(raw).opt_bool(key) ?? .None }
+
+/// The bytes of a field as they stand there, or nothing.
+pub fn field_raw(raw: [u8], key: str) -> Option<str> {
+    let found = std.json.Cursor.new(raw).opt_field(key) ?? .None
+    if found is .Some(c) { try { .Some(std.text.from_utf8_lossy(c.raw()?)) } catch { std.json.Bad { .. } => .None } } else { .None }
+}
+
+/// Whether the bytes are one whole JSON object.
+pub fn is_object(raw: [u8]) -> bool {
+    let c = std.json.Cursor.new(raw)
+    let kind = c.kind() ?? return false
+    if !(kind is .Object) { return false }
+    try { c.skip_value()?; std.json.skip_ws(raw, c.offset()) == raw.len() } catch { std.json.Bad { .. } => false }
+}
+
+/// The fields of an object, each with its value as it stands there.
+pub fn object_fields(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let c = std.json.Cursor.new(raw)
+    try { while c.next_field()? is .Some(f) { out.push((f.key_str()?, std.text.from_utf8_lossy(f.value.raw()?))) } } catch { std.json.Bad { .. } => {} }
+    out
+}

@@ -1,0 +1,259 @@
+namespace engine
+
+// Saved messages as the server gives them.
+
+const UNFINISHED_CALL: str = "Tool execution interrupted"
+
+/// How deep arguments and metadata end up inside a reply or a request. JSON readers have a limit,
+/// and arguments nested right up to it would make the whole reply unreadable.
+const AROUND_ARGS: u64 = 16
+
+/// `json` when it is a whole JSON object. A model can write anything, and an interrupted call has
+/// only part of its arguments.
+priv fn whole_object(json: str) -> Option<str> {
+    let at: u64 = 0
+    let body = std.json.raw_value_at(json, mut at, AROUND_ARGS) ?? return .None
+    if body.starts_with("{") && std.json.skip_ws(json, at) == json.len() { .Some(body) } else { .None }
+}
+
+priv fn shown_object(mut w: std.json.Writer, name: str, json: str) {
+    w.field_raw(name, whole_object(json) ?? "{}") ?? w.field_null(name)
+}
+
+priv fn shown_error(mut w: std.json.Writer, kind: str, message: str) {
+    w.field_object("error") { mut w =>
+        w.field_str("type", kind)
+        w.field_str("message", message)
+    }
+}
+
+priv fn shown_output(mut w: std.json.Writer, text: str, files: Vec<Attached>) {
+    w.field_array("content") { mut w =>
+        w.object { mut w =>
+            w.field_str("type", "text")
+            w.field_str("text", text)
+        }
+        for f in files { shown_file(mut w, f) }
+    }
+}
+
+/// A file as a part of what a tool came back with.
+priv fn shown_file(mut w: std.json.Writer, f: Attached) {
+    w.object { mut w =>
+        w.field_str("type", "file")
+        w.field_str("uri", "media:${f.hash}")
+        w.field_str("mime", f.mime)
+        if !f.name.is_empty() { w.field_str("name", f.name) }
+    }
+}
+
+/// A call's state. `open` says that its message is still being written: a call that runs in any
+/// other message was interrupted.
+priv fn write_shown_call(mut w: std.json.Writer, p: Piece, open: bool) {
+    let .Tool { args, state, text, metadata, error, files, .. } = p else { return }
+    let going = open && state == .Running
+    if going && whole_object(args).is_none() {
+        w.field_str("status", "streaming")
+        w.field_str("input", args)
+        return
+    }
+    w.field_str("status", if going { "running" } else if state == .Done { "completed" } else { "error" })
+    shown_object(mut w, "input", args)
+    shown_object(mut w, "metadata", metadata)
+    if going { return }
+    // A call that is done always has content, even when it is empty.
+    if state == .Done || !text.is_empty() || !files.is_empty() { shown_output(mut w, text, files) }
+    if state == .Failed { shown_error(mut w, "tool.execution", if error.is_empty() { text } else { error }) }
+    if state == .Running { shown_error(mut w, "aborted", UNFINISHED_CALL) }
+}
+
+priv fn write_shown_piece(mut w: std.json.Writer, p: Piece, created: u64, open: bool) {
+    w.object { mut w =>
+        match p {
+            .Text(text) => {
+                w.field_str("type", "text")
+                w.field_str("text", text)
+            },
+            .Thought { text, began, ended, .. } => {
+                w.field_str("type", "reasoning")
+                w.field_str("text", text)
+                if began > 0 { w.field_object("time") { mut w => w.field_u64("created", began); if ended > 0 { w.field_u64("completed", ended) } } }
+            },
+            .Tool { id, name, ran, ended, .. } => {
+                w.field_str("type", "tool")
+                w.field_str("id", id)
+                w.field_str("name", name)
+                w.field_bool("executed", false)
+                w.field_object("state") { mut w => write_shown_call(mut w, p, open) }
+                w.field_object("time") { mut w => w.field_u64("created", created); write_log_count(mut w, "ran", ran); write_log_count(mut w, "completed", ended) }
+            },
+        }
+    }
+}
+
+priv fn shown_model(mut w: std.json.Writer, m: Saved) {
+    w.field_object("model") { mut w =>
+        w.field_str("id", m.model)
+        w.field_str("providerID", m.provider)
+        write_log_text(mut w, "variant", m.variant)
+    }
+}
+
+priv fn shown_tokens(mut w: std.json.Writer, t: Tokens) {
+    w.field_object("tokens") { mut w =>
+        w.field_u64("input", t.input)
+        w.field_u64("output", t.output)
+        w.field_u64("reasoning", t.reasoning)
+        w.field_object("cache") { mut w =>
+            w.field_u64("read", t.cache_read)
+            w.field_u64("write", t.cache_write)
+        }
+    }
+}
+
+/// `newest` is false when a later reply shows that this one cannot still be going.
+priv fn write_shown_reply(mut w: std.json.Writer, m: Saved, newest: bool) {
+    let ended = m.completed > 0 || !m.error.is_empty()
+    let open = newest && !ended
+    w.field_str("agent", m.agent)
+    shown_model(mut w, m)
+    w.field_array("content") { mut w =>
+        for p in m.pieces { write_shown_piece(mut w, p, m.created, open) }
+    }
+    if ended {
+        w.field_str("finish", opencode_finish(m.finish))
+        w.field_raw("cost", ocb.money_json(m.cost)) ?? ()
+    }
+    if !m.tree_before.is_empty() {
+        w.field_object("snapshot") { mut w =>
+            w.field_str("start", m.tree_before)
+            write_log_text(mut w, "end", m.tree_after)
+            w.field_array("files") { mut w => for p in m.changed { w.str(p) } }
+        }
+    }
+    // Without them the screen keeps the context size of the reply before.
+    if m.tokens != (Tokens {}) { shown_tokens(mut w, m.tokens) }
+    if !m.error.is_empty() {
+        shown_error(mut w, "unknown", m.error)
+    } else if !ended && !open {
+        shown_error(mut w, "aborted", STEP_INTERRUPTED)
+    }
+}
+
+/// Whether a compaction has a summary to stand for what came before it.
+priv fn has_summary(m: Saved) -> bool {
+    m.kind == .Compaction && m.error.is_empty() && !m.text.trim().is_empty()
+}
+
+priv fn write_shown_compaction(mut w: std.json.Writer, m: Saved) {
+    w.field_str("status", if has_summary(m) { "completed" } else if m.error.is_empty() { "running" } else { "failed" })
+    w.field_str("reason", "auto")
+    if m.cost > 0 { w.field_raw("cost", ocb.money_json(m.cost)) ?? () }
+    if m.tokens.total() > 0 { w.field_raw("tokens", tokens_json(m.tokens)) ?? () }
+    if m.error.is_empty() { w.field_str("summary", m.text) } else { shown_error(mut w, "unknown", m.error) }
+}
+
+priv fn write_shown_command(mut w: std.json.Writer, r: Ran) {
+    w.field_str("shellID", r.shell)
+    w.field_str("command", r.command)
+    w.field_str("status", r.status)
+    if r.exit is .Some(n) { w.field_u64("exit", n) }
+}
+
+/// Without `live` nobody works on the session, and what is still said to run was cut short.
+priv fn write_shown_message(mut w: std.json.Writer, m: Saved, newest: bool, live: bool = true) {
+    w.object { mut w =>
+        w.field_str("id", m.id)
+        w.field_object("time") { mut w =>
+            w.field_u64("created", m.created)
+            write_log_count(mut w, "firstToken", m.first_token)
+            write_log_count(mut w, "streamed", m.streamed)
+            if m.kind is .Assistant | .Shell && m.completed > 0 { w.field_u64("completed", m.completed) }
+        }
+        match m.kind {
+            .User => {
+                w.field_str("type", "user")
+                w.field_str("text", m.text)
+                if !m.files.is_empty() { w.field_raw("files", "[${std.text.join([f.json() for f in m.files], ",")}]") ?? () }
+            },
+            .Report => if m.note == SWITCHED && m.changed.len() == 2 {
+                w.field_str("type", match m.changed[0] { "session.agent.selected" => "agent-switched", "session.model.selected" => "model-switched", _ => "location-switched" })
+                let v = std.json.Value.parse(m.changed[1]) ?? std.json.Value.Null
+                for k in fields_of(v) { if v.get_view(k) is .Some(x) { w.field_raw(k, x.encode()) ?? () } }
+            } else {
+                w.field_str("type", "synthetic")
+                w.field_str("text", m.text)
+                write_log_text(mut w, "description", m.about)
+            },
+            .Assistant => {
+                w.field_str("type", "assistant")
+                write_shown_reply(mut w, m, newest && live)
+            },
+            .Shell => {
+                w.field_str("type", "shell")
+                if m.ran is .Some(r) { write_shown_command(mut w, if live || r.status != "running" { r.clone() } else { Ran { status: "killed", ..r.clone() } }) }
+                w.field_object("output") { mut w =>
+                    w.field_str("output", m.text)
+                    w.field_u64("cursor", m.text.len())
+                    w.field_u64("size", m.text.len())
+                    w.field_bool("truncated", false)
+                }
+            },
+            .Skill => {
+                w.field_str("type", "skill")
+                w.field_str("skill", m.note)
+                w.field_str("name", m.about)
+                w.field_str("text", m.text)
+            },
+            .Idle => {
+                w.field_str("type", "idle")
+                w.field_str("outcome", m.note)
+                if !m.error.is_empty() { shown_error(mut w, "unknown", m.error) }
+            },
+            .Compaction => {
+                w.field_str("type", "compaction")
+                write_shown_compaction(mut w, m)
+            },
+        }
+    }
+}
+
+/// The place of the last message that a model wrote.
+priv fn last_shown_reply(messages: Vec<Saved>) -> u64 {
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        if messages[i].kind is .Assistant | .Compaction { return i }
+    }
+    0
+}
+
+/// The messages in the JSON of OpenCode's `GET /api/session/{id}/message`: `{"data":[…],"cursor":{}}`.
+/// `limit` counts from the end that comes first; 0 means all of them. `after` is the ID of the
+/// message the page before ended with, or empty. The cursor names the next page, if there is one.
+pub fn messages_json(messages: Vec<Saved>, newest_first: bool, limit: u64, after: str) -> str {
+    let newest = last_shown_reply(messages)
+    page_json([m.id.clone() for m in messages], newest_first, limit, after) { mut w, i => write_shown_message(mut w, messages[i], i == newest) }
+}
+
+/// The same for messages that are elsewhere: `put` writes the one at a place in `ids`.
+priv fn page_json(ids: Vec<str>, newest_first: bool, limit: u64, after: str, put: (mut std.json.Writer, u64) -> ()) -> str {
+    let n = ids.len()
+    // How many are skipped, counted from the end that comes first.
+    let skip: u64 = 0
+    if !after.is_empty() {
+        skip = n
+        for i in 0..n { if ids[i] == after { skip = if newest_first { n - i } else { i + 1 } } }
+    }
+    let end = if limit == 0 { n } else { std.num.min(skip + std.num.min(limit, n), n) }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_array("data") { mut w =>
+            for i in skip..end { put(mut w, if newest_first { n - 1 - i } else { i }) }
+        }
+        w.field_object("cursor") { mut w =>
+            if end > skip && end < n { w.field_str("next", "${if newest_first { "desc" } else { "asc" }}.${ids[if newest_first { n - end } else { end - 1 }]}") }
+        }
+    }
+    w.finish()
+}

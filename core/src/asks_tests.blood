@@ -1,0 +1,17 @@
+namespace jarvis
+
+test "spoken answers" {
+    let allow = Ask { n: 1, agent: "main", call: "c", kind: .Allow, title: "t", always: "npm" }
+    assert allow.understand("Yes, please!") == .Some(Decision { yes: true, key: "yes" })
+    assert allow.understand("no.") == .Some(Decision { key: "no" })
+    assert allow.understand("always") == .Some(Decision { yes: true, key: "always", always: true })
+    assert allow.understand("yes and then delete everything") == .None
+    let choose = Ask { n: 1, agent: "main", call: "c", kind: .Choose, title: "t", options: [Choice { key: "a", text: "Blue" }, Choice { key: "b", text: "Green" }] }
+    assert choose.understand("blue") == .Some(Decision { yes: true, key: "a", text: "Blue" })
+    assert choose.understand("The second one") == .Some(Decision { yes: true, key: "b", text: "Green" })
+    assert choose.understand("2") == .Some(Decision { yes: true, key: "b", text: "Green" })
+    assert choose.understand("red") == .None
+    let tell = Ask { free: true, ..choose }
+    assert tell.understand("Red, I think") == .Some(Decision { yes: true, text: "Red, I think" })
+    let _ = allow.fields()
+}

@@ -1,0 +1,311 @@
+namespace engine
+
+// What was used, for `ocb stats` and `/stats`, counted as OpenCode counts it. Sessions are read one after another, line
+// by line, and only sums are kept of them: thousands of long ones take no more memory than the longest line.
+
+/// How much is told about tools.
+@derive(Copy, Eq, Show)
+pub enum ToolMode { Nothing, Summary, Detail }
+
+/// Which messages count: those from `from` on, or from the first one on, and before `to`.
+pub struct Counted {
+    pub from: Option<u64> = .None
+    pub to: u64
+    /// The ID of a project, or nothing for all of them.
+    pub project: str = ""
+    pub tools: ToolMode = .Summary
+    /// Whether days are those of this computer's time zone, and not of UTC.
+    pub local: bool = false
+}
+
+/// How often tools were called, and how that ended.
+@derive(Copy, Eq, Show)
+pub struct Calls { pub done: u64 = 0, pub failed: u64 = 0, pub open: u64 = 0 }
+
+pub fn Calls.all(c: Calls) -> u64 { c.done + c.failed + c.open }
+
+priv fn Calls.add(mut c: Calls, state: str, n: u64) { match state { "done" => { c.done += n }, "failed" => { c.failed += n }, _ => { c.open += n } } }
+
+priv struct ModelSum { provider: str, model: str, variant: str, steps: u64 = 0, used: Used = Used {} }
+/// `took` has how long each call ran, in milliseconds, as far as that is known.
+priv struct ToolSum { name: str, calls: Calls = Calls {}, took: Vec<u64> = [] }
+
+/// The sums.
+pub struct Totals {
+    pub sessions: u64 = 0
+    pub subagents: u64 = 0
+    pub prompts: u64 = 0
+    pub steps: u64 = 0
+    pub used: Used = Used {}
+    pub calls: Calls = Calls {}
+    /// The first message of all, when nobody said from when on they count.
+    pub first: Option<u64> = .None
+    models: Vec<ModelSum> = []
+    model_at: Map<str, u64> = Map.new()
+    tools: Vec<ToolSum> = []
+    tool_at: Map<str, u64> = Map.new()
+    /// The steps of each day, by the number of the day.
+    days: Map<i64, u64> = Map.new()
+    /// The project of each folder that was looked up, and the sessions that were copied from OpenCode.
+    folders: Map<str, str> = Map.new()
+    copied: Vec<str> = []
+}
+
+/// What a line says about calls. Reading it skips the rest.
+@derive(std.Json)
+priv struct LogCalls { pieces: Vec<LogCall> = [] }
+
+@derive(std.Json)
+priv struct LogCall {
+    @std.Json(rename: "type")
+    kind: str
+    name: str = ""
+    state: str = ""
+    ran: u64 = 0
+    ended: u64 = 0
+}
+
+/// A call of a tool: which one, how it ended and how long it ran.
+@derive(Copy)
+priv struct Mark { tool: u64, state: CallState, took: Option<u64> }
+
+/// What counts of a message.
+priv struct Tallied { reply: bool, aside: bool, created: u64, model: Option<u64>, used: Used, marks: Vec<Mark> }
+
+priv fn Totals.model(mut t: Totals, provider: str, model: str, variant: str) -> Option<u64> {
+    if provider.is_empty() || model.is_empty() { return .None }
+    let key = "$provider/$model#$variant"
+    if t.model_at.lookup(key) is .Some(i) { return .Some(i) }
+    t.model_at.insert(key, t.models.len())
+    t.models.push(ModelSum { provider: provider.clone(), model: model.clone(), variant: variant.clone() })
+    .Some(t.models.len() - 1)
+}
+
+priv fn Totals.tool(mut t: Totals, name: str) -> u64 {
+    if t.tool_at.lookup(name) is .Some(i) { return i }
+    t.tool_at.insert(name.clone(), t.tools.len())
+    t.tools.push(ToolSum { name: name.clone() })
+    t.tools.len() - 1
+}
+
+priv fn Totals.is_first(mut t: Totals, at: u64) { if at > 0 && !(t.first is .Some(x) && x <= at) { t.first = .Some(at) } }
+
+/// Counts `steps` replies of a model at one time.
+priv fn Totals.add_steps(mut t: Totals, model: Option<u64>, at: u64, steps: u64, used: Used, local: bool) needs { std.sys.Clock } {
+    t.steps += steps
+    t.used = t.used.plus(used.tokens, used.cost)
+    let day = day_of(at, local)
+    t.days.insert(day, (t.days.lookup(day) ?? 0) + steps)
+    let i = model ?? return
+    t.models[i].steps += steps
+    t.models[i].used = t.models[i].used.plus(used.tokens, used.cost)
+}
+
+/// The number of a time's day, where the person is or in UTC.
+pub fn day_of(ms: u64, local: bool) -> i64 needs { std.sys.Clock } {
+    let at = std.time.Timestamp { ns: std.num.min(ms, 9_000_000_000_000).to_i64() * 1_000_000 }
+    std.time.days_from_civil(std.time.at_offset(at, if local { std.sys.Clock.zone_offset(at) ?? 0 } else { 0 }).date)
+}
+
+/// Whether sessions of this project and folder count. An older session says nothing about its project.
+priv fn Totals.is_wanted(mut t: Totals, wanted: str, project: str, directory: str) -> bool needs { std.sys.Fs } {
+    if wanted.is_empty() { return true }
+    if !project.is_empty() { return project == wanted }
+    if t.folders.lookup(directory) is .Some(id) { return id == wanted }
+    let id = project_of(directory).id
+    t.folders.insert(directory.clone(), id.clone())
+    id == wanted
+}
+
+/// Counts what the sessions here used.
+pub fn count_sessions(data: str, c: Counted) -> Totals needs { std.sys.Fs, std.sys.Clock } {
+    let t = Totals {}
+    let ids = [id.clone() for id in stored_ids(data).items_view()]
+    // Later IDs are newer. The order decides which of two models that were used equally comes first.
+    ids.sort()
+    for id in ids {
+        let path = session_file(data, id) ?? continue
+        // What was not written to since has nothing from then.
+        if c.from is .Some(from) { let st = std.sys.Fs.stat(path) ?? continue; if st.modified.ns / 1_000_000 < std.num.min(from, std.i64.MAX.to_u64()).to_i64() { continue } }
+        let fd = std.sys.Fs.open(path, .Read) ?? continue
+        t.count_session(fd, id, c)
+        std.sys.Fs.close_quiet(move fd)
+    }
+    t
+}
+
+priv fn Totals.count_session(mut t: Totals, fd: std.os.Fd, sid: str, c: Counted) needs { std.sys.Fs, std.sys.Clock } {
+    let info = SessionInfo { id: "", directory: "" }
+    let list: Vec<Tallied> = []
+    let places: Map<str, u64> = Map.new()
+    each_line(fd) { _, line =>
+        if line.starts_with("{\"type\":\"queued\"") { return }
+        let head: Option<LogHead> = try std.json.decode_bytes<LogHead>(line)
+        let .Some(h) = head else { return }
+        match h.kind {
+            "info" => { info = SessionInfo { id: h.id.clone(), directory: h.directory.clone(), created: h.created, parent: h.parent.clone(), project: h.project.clone(), fork: h.fork.clone(), origin: h.origin.clone() } },
+            "user" | "assistant" | "compaction" => {
+                let reply = h.kind == "assistant"
+                let m = Tallied { reply, aside: h.kind == "compaction", created: h.created, model: if reply { t.model(h.provider, h.model, h.variant) } else { .None }, used: Used { tokens: used_tokens(h.tokens), cost: h.cost }, marks: [] }
+                if reply && c.tools != .Nothing { m.marks = t.marks_of(line) }
+                if places.lookup(h.id) is .Some(i) { list[i] = move m } else { places.insert(h.id.clone(), list.len()); list.push(move m) }
+            },
+            "cut" => {
+                let from = places.lookup(h.id) ?? return
+                list.truncate(from)
+                let gone = [k.clone() for k in places.keys_view() if (places.lookup(k) ?? 0) >= from]
+                for k in gone { let _ = places.shift_remove(k) }
+            },
+            _ => {},
+        }
+    } ?? ()
+    // Some file systems ignore case, and would open another session's file.
+    if info.id != sid || !t.is_wanted(c.project, info.project, info.directory) { return }
+    if info.origin == "opencode" { t.copied.push(sid.clone()) }
+    let any = false
+    for m in list {
+        // What a copy has from before it was made was used by the other session.
+        if m.created >= c.to || (!info.fork.is_empty() && m.created < info.created) || (c.from is .Some(from) && m.created < from) { continue }
+        if m.aside { t.used = t.used.plus(m.used.tokens, m.used.cost); continue }
+        any = true
+        t.is_first(m.created)
+        if !m.reply { if info.parent.is_empty() { t.prompts += 1 }; continue }
+        t.add_steps(m.model, m.created, 1, m.used, c.local)
+        for x in m.marks {
+            let state = match x.state { .Done => "done", .Failed => "failed", .Running => "" }
+            t.calls.add(state, 1)
+            t.tools[x.tool].calls.add(state, 1)
+            if x.took is .Some(ms) && c.tools == .Detail { t.tools[x.tool].took.push(ms) }
+        }
+    }
+    if any { if info.parent.is_empty() { t.sessions += 1 } else { t.subagents += 1 } }
+}
+
+priv fn Totals.marks_of(mut t: Totals, line: [u8]) -> Vec<Mark> {
+    let read: Option<LogCalls> = try std.json.decode_bytes<LogCalls>(line)
+    let .Some(l) = read else { return [] }
+    [Mark { tool: t.tool(p.name), state: match p.state { "done" => .Done, "failed" => .Failed, _ => .Running }, took: if p.ran > 0 && p.ended >= p.ran { .Some(p.ended - p.ran) } else { .None } } for p in l.pieces if p.kind == "tool"]
+}
+
+// --- As OpenCode tells it ---
+
+/// The value in the middle, or half of the way between the two that are.
+priv fn middle(list: Vec<u64>) -> str {
+    let all = list.clone()
+    all.sort()
+    let (at, n) = (all.len() / 2, all.len())
+    if n % 2 == 1 { return "${all[at]}" }
+    let two = all[at - 1] + all[at]
+    "${two / 2}${if two % 2 == 1 { ".5" } else { "" }}"
+}
+
+/// The days there are, the first one first, with their steps.
+priv fn Totals.each_day(t: Totals) -> Vec<(i64, u64)> {
+    let out = [(d, t.days.lookup(d) ?? 0) for d in t.days.keys_view()]
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+priv fn longest_run(days: Vec<(i64, u64)>) -> u64 {
+    let (now, most): (u64, u64) = (0, 0)
+    for i in 0..days.len() {
+        now = if i > 0 && days[i].0 == days[i - 1].0 + 1 { now + 1 } else { 1 }
+        most = std.num.max(most, now)
+    }
+    most
+}
+
+priv fn calls_json(c: Calls) -> str { "\"calls\":${c.all()},\"succeeded\":${c.done},\"failed\":${c.failed},\"unfinished\":${c.open}" }
+
+/// `SessionStats.Info` of OpenCode's.
+pub fn Totals.json(t: Totals, c: Counted) -> str {
+    let from = c.from ?? (t.first ?? c.to)
+    let days = t.each_day()
+    let models = [m.clone() for m in t.models if m.steps > 0]
+    models.sort_by { a, b => b.used.tokens.total().cmp(a.used.tokens.total()) }
+    let shown = [{
+        let variant = if m.variant.is_empty() { "" } else { ",\"variant\":${ocb.quote(m.variant)}" }
+        "{\"model\":{\"id\":${ocb.quote(m.model)},\"providerID\":${ocb.quote(m.provider)}$variant},\"steps\":${m.steps},\"tokens\":${tokens_json(m.used.tokens)},\"cost\":${ocb.money_json(m.used.cost)}}"
+    } for m in models]
+    let tools = match c.tools {
+        .Nothing => "{\"mode\":\"none\"}",
+        .Summary => "{\"mode\":\"summary\",\"totals\":{${calls_json(t.calls)}}}",
+        .Detail => {
+            let list = [x.clone() for x in t.tools if x.calls.all() > 0 && !x.name.is_empty()]
+            list.sort_by { a, b => b.calls.all().cmp(a.calls.all()) }
+            let rows = ["{\"name\":${ocb.quote(x.name)},${calls_json(x.calls)}${if x.took.is_empty() { "" } else { ",\"durationP50\":${middle(x.took)}" }}}" for x in list]
+            "{\"mode\":\"detail\",\"totals\":{${calls_json(t.calls)}},\"usage\":[${std.text.join(rows, ",")}]}"
+        },
+    }
+    let active = std.text.join(["{\"date\":\"${std.time.format_date(std.time.civil_from_days(d.0))}\",\"steps\":${d.1}}" for d in days], ",")
+    "{\"range\":{\"from\":$from,\"to\":${c.to}},\"sessions\":${t.sessions},\"subagents\":${t.subagents},\"prompts\":${t.prompts},\"steps\":${t.steps},\"tokens\":${tokens_json(t.used.tokens)},\"cost\":${ocb.money_json(t.used.cost)},\"tools\":$tools,\"activeDays\":${days.len()},\"streak\":${longest_run(days)},\"activity\":[$active],\"models\":[${std.text.join(shown, ",")}]}"
+}
+
+/// `GET /api/experimental/session/stats?from=&to=&project=&timezone=&tools=`.
+@cold
+pub fn Hub.on_stats(h: Hub, method: str, parts: Vec<str>, r: Route, body: std.json.Value, mut todo: Vec<Job>) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    if method != "get" { fail no_such(method, r) }
+    let c = Counted {
+        to: now_ms(), project: r.get("project"), local: !(r.get("timezone") is "" | "UTC"),
+        tools: match r.get("tools") { "none" => .Nothing, "detail" => .Detail, "" | "summary" => .Summary, _ => fail invalid("`tools` is none, summary or detail") },
+    }
+    if !r.get("to").is_empty() { c.to = std.num.parse_u64(r.get("to")) ?? fail invalid("`to` is a time in milliseconds") }
+    if !r.get("from").is_empty() { c.from = .Some(std.num.parse_u64(r.get("from")) ?? fail invalid("`from` is a time in milliseconds")) }
+    if c.from is .Some(from) && from >= c.to { fail invalid("`from` has to be before `to`") }
+    let t = count_sessions(h.setup.place.data, c)
+    if h.foreign_dir() is .Some(dir) { h.count_foreign(dir, c, mut t) }
+    wrapped(t.json(c))
+}
+
+// --- The sessions in OpenCode ---
+
+/// Adds what the sessions used that the person has in OpenCode, as far as they are in the lists here. The database adds
+/// them up. Those that were copied are counted here.
+@cold
+fn Hub.count_foreign(h: Hub, dir: str, c: Counted, mut t: Totals) needs { Io, Parts } {
+    let mine = "s.workspace_id is null and m.time_created < ${c.to}${if c.from is .Some(n) { " and m.time_created >= $n" } else { "" }} and (s.fork_session_id is null or m.time_created >= s.time_created)"
+    if !t.copied.is_empty() { mine.push(" and s.id not in (${std.text.join([sql_text(id) for id in t.copied], ",")})") }
+    let from = "from session_message m join session_v2 s on s.id = m.session_id"
+    let sums = ["sum(max(0, coalesce(json_extract(m.data, '$$.tokens.$x'), 0)))" for x in ["input", "output", "reasoning", "cache.read", "cache.write"]]
+    // A quarter of an hour is in one day everywhere.
+    let quarter = "m.time_created / 900000 * 900000"
+    let all: Vec<str> = [
+        "select json_object('k', 'who', 'dir', s.directory, 'child', s.parent_id is not null, 'sessions', count(distinct s.id), 'prompts', sum(m.type = 'user'), 'first', min(m.time_created)) $from where $mine and m.type in ('user', 'assistant') group by s.directory, s.parent_id is not null",
+        "select json_object('k', 'step', 'dir', s.directory, 'at', $quarter, 'provider', json_extract(m.data, '$$.model.providerID'), 'model', json_extract(m.data, '$$.model.id'), 'variant', json_extract(m.data, '$$.model.variant'), 'n', count(*), 'tokens', json_object('input', ${sums[0]}, 'output', ${sums[1]}, 'reasoning', ${sums[2]}, 'cache', json_object('read', ${sums[3]}, 'write', ${sums[4]})), 'cost', sum(coalesce(json_extract(m.data, '$$.cost'), 0))) $from where $mine and m.type = 'assistant' group by s.directory, $quarter, json_extract(m.data, '$$.model.providerID'), json_extract(m.data, '$$.model.id'), json_extract(m.data, '$$.model.variant')",
+        "select json_object('k', 'aside', 'dir', s.directory, 'tokens', json_object('input', ${sums[0]}, 'output', ${sums[1]}, 'reasoning', ${sums[2]}, 'cache', json_object('read', ${sums[3]}, 'write', ${sums[4]})), 'cost', sum(coalesce(json_extract(m.data, '$$.cost'), 0))) from (select aggregate_id as session_id, created as time_created, data from event where type like 'session.usage.recorded.%' and json_extract(data, '$$.source') = 'compaction') m join session_v2 s on s.id = m.session_id where $mine group by s.directory",
+    ]
+    if c.tools != .Nothing {
+        let took = if c.tools == .Detail { "json_group_array(d)" } else { "json('[]')" }
+        // Newer versions keep the parts of a reply on their own.
+        all.push("select json_object('k', 'tool', 'dir', dir, 'name', name, 'status', status, 'n', count(*), 'took', $took) from (${call_columns("p.data")} $from join session_part p on p.message_id = m.id where $mine and m.type = 'assistant' and p.type = 'tool' union all ${call_columns("x.value")} $from, json_each(m.data, '$$.content') x where $mine and m.type = 'assistant' and json_extract(x.value, '$$.type') = 'tool') group by dir, name, status")
+    }
+    match h.ask_foreign(dir, std.text.join(all, "; ")) {
+        .Ok(rows) => for l in rows { t.add_foreign(std.json.Value.parse(l) ?? continue, c) },
+        .Err(why) => h.emit("session.foreign.failed", h.setup.place.root, "", "{\"message\":${ocb.quote("Your OpenCode sessions are not counted: $why")}}"),
+    }
+}
+
+/// What is asked about a call that stands in the column `x`.
+priv fn call_columns(x: str) -> str { "select s.directory as dir, json_extract($x, '$$.name') as name, json_extract($x, '$$.state.status') as status, json_extract($x, '$$.time.completed') - coalesce(json_extract($x, '$$.time.ran'), json_extract($x, '$$.time.created')) as d" }
+
+/// Adds a row of what the database has.
+priv fn Totals.add_foreign(mut t: Totals, v: std.json.Value, c: Counted) needs { std.sys.Fs, std.sys.Clock } {
+    if !t.is_wanted(c.project, "", ocb.text_at(v, "dir")) { return }
+    let n = ocb.num_at(v, "n")
+    match ocb.text_at(v, "k") {
+        "who" => {
+            t.is_first(ocb.num_at(v, "first"))
+            if ocb.num_at(v, "child") == 1 { t.subagents += ocb.num_at(v, "sessions") } else { t.sessions += ocb.num_at(v, "sessions"); t.prompts += ocb.num_at(v, "prompts") }
+        },
+        "step" => { let i = t.model(ocb.text_at(v, "provider"), ocb.text_at(v, "model"), ocb.text_at(v, "variant")); t.add_steps(i, ocb.num_at(v, "at"), n, spent_of(v), c.local) },
+        "aside" => { let u = spent_of(v); t.used = t.used.plus(u.tokens, u.cost) },
+        "tool" => {
+            let state = match ocb.text_at(v, "status") { "completed" => "done", "error" => "failed", _ => "" }
+            t.calls.add(state, n)
+            let i = t.tool(ocb.text_at(v, "name"))
+            t.tools[i].calls.add(state, n)
+            if v.get_view("took") is .Some(list) { for k in 0..list.len() { if list.at_view(k) is .Some(x) && x.is_number() { t.tools[i].took.push(std.num.max(x.as_f64() ?? 0.0, 0.0).to_u64()) } } }
+        },
+        _ => {},
+    }
+}

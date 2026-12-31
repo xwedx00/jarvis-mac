@@ -1,0 +1,326 @@
+namespace jarvis
+
+// The base: ocb's engine in this process. This file gives it its settings and turns its events, which are OpenCode's,
+// into ours.
+
+/// The settings that the engine reads, in OpenCode's form.
+pub fn base_settings(engine_url: str, effort: str, context: u64) -> str {
+    let free = "{\"*\":\"allow\",\"~/.ssh/**\":\"ask\",\"~/.jarvis/**\":\"ask\"}"
+    "{\"model\":\"jarvis/local\",\"snapshot\":false,\"compaction\":{\"auto\":false},\"provider\":{\"jarvis\":{\"name\":\"This Mac\",\"npm\":\"@ai-sdk/openai-compatible\",\"options\":{\"baseURL\":${q("$engine_url/v1")},\"apiKey\":\"local\"},\"models\":{\"local\":{\"name\":\"Local\",\"limit\":{\"context\":$context,\"output\":8192},\"options\":{\"reasoningEffort\":${q(effort)}}}}}},\"permission\":{\"*\":\"allow\",\"bash\":\"ask\",\"external_directory\":\"ask\",\"read\":$free,\"edit\":$free}}"
+}
+
+pub fn text_in(v: std.json.Value, key: str) -> str { ocb.text_at(v, key) }
+
+/// Why a command needs a yes in every mode, or "". The engine asks this before it looks at what was allowed for good.
+pub fn never_free(command: str, workspace: str, home: str) -> str needs { std.sys.Fs } {
+    let root = std.sys.Fs.resolve(workspace) ?? workspace.clone()
+    let g = Ground { workspace: root.clone(), guarded: ["$home/.ssh", "$home/.jarvis"] }
+    let outside = match deleted_paths(command) {
+        .None => true,
+        .Some(paths) => paths.any({ p =>
+            let whole = if p.starts_with("/") { p.clone() } else { "$root/$p" }
+            let real = std.sys.Fs.resolve(whole) ?? ""
+            !is_inside(real, root) || real == root
+        }),
+    }
+    g.always_asks(command, outside)
+}
+
+/// Takes in all that the engine has sent.
+pub fn Core.on_engine(mut c: Core) needs { World } {
+    while true {
+        match move c.out.try_recv() {
+            .Ok(item) => match item {
+                .Reply { number, status, body } => c.on_reply(number, status.to_u64(), body),
+                .Event { json } => { if (try std.json.Value.parse(json)).ok() is .Some(v) { c.on_event(text_in(v, "type"), v.get_view("data")) } },
+            },
+            .Err(_) => break,
+        }
+    }
+    for x in c.helm.take_calls() { c.on_host_call(x) }
+}
+
+priv fn Core.on_reply(mut c: Core, number: u64, status: u64, body: str) needs { World } {
+    let k = c.asked.find_index({ a => a.0 == number }) ?? return
+    let (_, why) = c.asked.remove(k) ?? return
+    match why {
+        .Nothing => { if status >= 400 { c.log("the base refused a call: $body") } },
+        .Say { agent } => {
+            if status < 400 { return }
+            if c.agent_at(agent) is .Some(i) { c.fail_agent(i, field_text(body, "message")) }
+        },
+        .Screen { fd, about } => c.on_transcript(fd, about, status, body),
+    }
+}
+
+/// Ends the work of an agent with a reason. New words of the user revive it.
+pub fn Core.fail_agent(mut c: Core, i: u64, why: str) needs { World } {
+    c.agents[i].failed = true
+    c.agents[i].why = why.clone()
+    c.agents[i].doing = .Idle
+    c.agents[i].busy = false
+    c.agents[i].words = false
+    c.store_agent(i)
+    c.tell("error", "\"text\":${q(why)},\"id\":${q(c.agents[i].id)}")
+    if c.agents[i].is_main() { c.end_speech() }
+}
+
+priv fn Core.on_event(mut c: Core, kind: str, found: Option<view std.json.Value>) needs { World } {
+    let .Some(d) = found else { return }
+    if kind == "permission.asked" { c.on_permission(d); return }
+    if kind == "permission.replied" { c.drop_ask(text_in(d, "requestID")); return }
+    if kind.starts_with("shell.") { c.on_shell(kind, d); return }
+    let i = c.agent_of(text_in(d, "sessionID")) ?? return
+    let id = c.agents[i].id.clone()
+    match kind {
+        "session.execution.started" => { c.agents[i].busy = true; c.agents[i].doing = .InLine; c.store_agent(i) },
+        "session.step.started" => {
+            c.agents[i].speaks_up = false
+            c.agents[i].doing = .Thinking
+            c.agents[i].began = now_ms()
+            c.agents[i].first = 0
+            c.agents[i].text = ""
+            c.agents[i].speech = Speech {}
+        },
+        "session.step.first-token" => { c.agents[i].doing = .Writing; c.agents[i].first = now_ms() },
+        "session.text.delta" | "session.reasoning.delta" => {
+            let delta = text_in(d, "delta")
+            let thinks = kind == "session.reasoning.delta"
+            c.tell("text", "\"id\":${q(id)},\"delta\":${q(delta)}${if thinks { ",\"think\":true" } else { "" }}")
+            if thinks { return }
+            c.agents[i].text.push(delta)
+            if id == "main" { for s in c.agents[i].speech.feed(delta) { c.say(s) } }
+        },
+        "session.step.streamed" => { if id == "main" { for s in c.agents[i].speech.finish() { c.say(s) } } },
+        "session.step.cut" => { c.agents[i].doing = .InLine },
+        "session.step.ended" => c.on_step_ended(i, d),
+        "session.tool.input.started" => { c.agents[i].runs.push(ToolRun { call: text_in(d, "id"), name: tool_said(text_in(d, "name")), began: now_ms() }) },
+        "session.tool.called" => {
+            let k = c.agents[i].runs.find_index({ r => r.call == text_in(d, "id") }) ?? return
+            let args = if d.get_view("input") is .Some(x) { x.encode() } else { "{}" }
+            c.agents[i].doing = .Tool
+            c.agents[i].runs[k].began = now_ms()
+            c.agents[i].runs[k].args = args.clone()
+            c.tell("tool", "\"id\":${q(id)},\"call\":${q(c.agents[i].runs[k].call)},\"name\":${q(c.agents[i].runs[k].name)},\"args\":$args,\"phase\":\"start\"")
+        },
+        "session.tool.progress" => {
+            let k = c.agents[i].runs.find_index({ r => r.call == text_in(d, "id") }) ?? return
+            let all = if d.get_view("metadata") is .Some(m) { plain_output(text_in(m, "output")) } else { "" }
+            let before = c.agents[i].runs[k].shown.clone()
+            if all.is_empty() || all == before { return }
+            let more = if all.starts_with(before) { all[before.len()..].clone() } else { all.clone() }
+            c.agents[i].runs[k].shown = all
+            c.tell("tool", "\"id\":${q(id)},\"call\":${q(c.agents[i].runs[k].call)},\"name\":${q(c.agents[i].runs[k].name)},\"phase\":\"out\",\"out\":${q(more)}")
+        },
+        "session.tool.success" | "session.tool.failed" => c.on_tool_ended(i, kind == "session.tool.success", d),
+        "session.retry.scheduled" => {
+            c.agents[i].doing = .InLine
+            if c.speaking && id == "main" { c.hush() }
+            c.engine_trouble(if d.get_view("error") is .Some(e) { text_in(e, "message") } else { "" })
+        },
+        "session.execution.succeeded" => c.on_rest(i, ""),
+        "session.execution.interrupted" => c.on_rest(i, "stopped"),
+        "session.execution.failed" => {
+            let why = if d.get_view("error") is .Some(e) { text_in(e, "message") } else { "it failed" }
+            c.on_rest(i, "")
+            c.fail_agent(i, why)
+        },
+        _ => {},
+    }
+}
+
+/// Our names for the engine's tools.
+priv fn tool_said(name: str) -> str { if name is "shell" | "bash" { "run" } else { name.clone() } }
+
+priv fn Core.on_step_ended(mut c: Core, i: u64, d: std.json.Value) needs { World } {
+    let now = now_ms()
+    c.agents[i].turns += 1
+    let first = if c.agents[i].first == 0 { now } else { c.agents[i].first }
+    let (read, reused, wrote): (u64, u64, u64) = if d.get_view("tokens") is .Some(t) {
+        (ocb.num_at(t, "input"), if t.get_view("cache") is .Some(k) { ocb.num_at(k, "read") } else { 0 }, ocb.num_at(t, "output") + ocb.num_at(t, "reasoning"))
+    } else { (0, 0, 0) }
+    c.agents[i].tokens = read + reused + wrote
+    c.agents[i].words = false
+    c.tell("turn", "\"id\":${q(c.agents[i].id)},\"read\":$read,\"reused\":${if reused == 0 { "null" } else { "$reused" }},\"wrote\":$wrote,\"read_ms\":${first.saturating_sub(c.agents[i].began)},\"write_ms\":${now.saturating_sub(first)}")
+}
+
+priv fn Core.on_tool_ended(mut c: Core, i: u64, ok: bool, d: std.json.Value) needs { World } {
+    let k = c.agents[i].runs.find_index({ r => r.call == text_in(d, "id") }) ?? return
+    let run = c.agents[i].runs.remove(k) ?? return
+    let id = c.agents[i].id.clone()
+    let note = ""
+    let good = ok
+    // What a quick command printed has not been shown yet.
+    if ok && run.name == "run" && d.get_view("content") is .Some(parts) && parts.at_view(0) is .Some(first) {
+        let all = plain_output(text_in(first, "text"))
+        let more = if all.starts_with(run.shown) { all[run.shown.len()..].clone() } else if run.shown.is_empty() { all.clone() } else { "" }
+        if !more.is_empty() { c.tell("tool", "\"id\":${q(id)},\"call\":${q(run.call)},\"name\":\"run\",\"phase\":\"out\",\"out\":${q(tail(more, 4000))}") }
+    }
+    if d.get_view("metadata") is .Some(m) {
+        if m.get_view("exit") is .Some(e) && e.as_i64() is .Some(code) { note = "exit $code"; good = ok && code == 0 }
+        if m.get_view("files") is .Some(files) { for x in 0..files.len() { if files.at_view(x) is .Some(f) { note = c.tell_diff(id, run.call, f) } } }
+    }
+    if !ok && d.get_view("error") is .Some(e) { note = one_line(text_in(e, "message"), 160) }
+    c.tell("tool", "\"id\":${q(id)},\"call\":${q(run.call)},\"name\":${q(run.name)},\"phase\":\"end\",\"ok\":$good,\"ms\":${now_ms().saturating_sub(run.began)},\"note\":${q(note)}")
+    if c.agents[i].runs.is_empty() { c.agents[i].doing = .InLine }
+}
+
+const DIFF_LINES: u64 = 200
+
+/// Shows a change from its unified patch, and gives it in a few signs.
+priv fn Core.tell_diff(mut c: Core, id: str, call: str, f: std.json.Value) -> str needs { World } {
+    let patch = text_in(f, "patch")
+    let rows: Vec<str> = []
+    let (added, gone): (u64, u64) = (0, 0)
+    let inside = false
+    for l in patch.split("\n") {
+        if l.starts_with("@@") { inside = true; continue }
+        if !inside || l.is_empty() || l.starts_with("\\") { continue }
+        let side = l.byte(0)
+        if side == '+' { added += 1 } else if side == '-' { gone += 1 } else if side != ' ' { continue }
+        let (sign, text) = (if side == '+' { "+" } else if side == '-' { "-" } else { " " }, l[1..].clone())
+        if rows.len() < DIFF_LINES { rows.push("[\"$sign\",${q(head(text, 500))}]") }
+    }
+    let path = if text_in(f, "path").is_empty() { text_in(f, "file") } else { text_in(f, "path") }
+    c.tell("diff", "\"id\":${q(id)},\"call\":${q(call)},\"path\":${q(path)},\"add\":$added,\"del\":$gone,\"lines\":[${std.text.join(rows, ",")}]")
+    "+$added -$gone"
+}
+
+/// An agent has nothing more to do.
+priv fn Core.on_rest(mut c: Core, i: u64, why: str) needs { World } {
+    c.agents[i].busy = false
+    c.agents[i].doing = .Idle
+    c.agents[i].words = false
+    c.agents[i].runs = []
+    c.agents[i].why = why.clone()
+    c.agents[i].last = wall_ms()
+    c.store_agent(i)
+    if c.agents[i].is_main() { c.end_speech() }
+}
+
+priv fn Core.on_shell(mut c: Core, kind: str, d: std.json.Value) needs { World } {
+    if kind != "shell.created" {
+        let id = text_in(d, "id")
+        for s in c.shells { if s.id == id { c.forget_process(s.pid) } }
+        c.shells.retain { s => s.id != id }
+        return
+    }
+    let .Some(info) = d.get_view("info") else { return }
+    let pid = ocb.num_at(info, "pid").to_i32()
+    let sid = if info.get_view("metadata") is .Some(m) { text_in(m, "sessionID") } else { "" }
+    if pid <= 1 { return }
+    c.shells.push(Shell { id: text_in(info, "id"), agent: if c.agent_of(sid) is .Some(i) { c.agents[i].id.clone() } else { "" }, pid, text: text_in(info, "command"), began: now_ms() })
+    c.note_process(pid)
+    // The user spoke just before it began: their words don't wait for it.
+    if c.agent_of(sid) is .Some(i) && c.agents[i].speaks_up { c.call("post", "/api/session/$sid/background", "", .Nothing) }
+}
+
+// --- Questions ---
+
+priv fn Core.on_permission(mut c: Core, d: std.json.Value) needs { World } {
+    let (request, sid, action) = (text_in(d, "id"), text_in(d, "sessionID"), text_in(d, "action"))
+    let i = c.agent_of(sid) ?? return
+    let things = std.text.join(ocb.texts_at(d, "resources"), "\n")
+    let command = if d.get_view("metadata") is .Some(m) { text_in(m, "command") } else { "" }
+    let guarded = things.contains("/.ssh") || things.contains("/.jarvis") || is_inside(things, c.dir)
+    let strict = if action is "shell" | "bash" { never_free(if command.is_empty() { things } else { command }, c.agents[i].workspace, c.home) } else if guarded { "Needs your yes every time: a protected folder" } else { "" }
+    if c.set.text("mode") == "auto" && strict.is_empty() { c.call("post", "/api/session/$sid/permission/$request/reply", "{\"decision\":\"once\"}", .Nothing); return }
+    let save = ocb.texts_at(d, "save")
+    let always = if strict.is_empty() && !save.is_empty() && !(action == "external_directory") { "${std.text.join(["`$s`" for s in save], ", ")} in ${c.agents[i].workspace}" } else { "" }
+    let title = if !strict.is_empty() { strict } else { match action { "shell" | "bash" => "Run a command", "edit" => "Change a file", "read" => "Read a file", "external_directory" => "Go outside the workspace", _ => "Use $action" } }
+    let options: Vec<Choice> = [Choice { key: "yes", text: "Yes" }, Choice { key: "no", text: "No" }]
+    if !always.is_empty() { options.push(Choice { key: "always", text: "Always", why: always.clone() }) }
+    c.agents[i].doing = .Asking
+    c.open_ask(Ask { n: 0, agent: c.agents[i].id.clone(), call: request, kind: .Allow, title, detail: head(if command.is_empty() { things } else { command }, 4000), options, always })
+}
+
+pub fn Core.open_ask(mut c: Core, move a: Ask) needs { World } {
+    a.n = c.next_ask
+    c.next_ask += 1
+    c.tell("ask", a.fields())
+    c.asks.push(a)
+}
+
+/// Takes a question back that nobody waits for any more.
+pub fn Core.drop_ask(mut c: Core, call: str) needs { World } {
+    let k = c.asks.find_index({ a => a.call == call }) ?? return
+    let a = c.asks.remove(k) ?? return
+    c.tell("asked", "\"ask\":${a.n},\"yes\":false")
+}
+
+/// The user's decision about a question. False when that question isn't open any more.
+pub fn Core.answer(mut c: Core, n: u64, d: Decision) -> bool needs { World } {
+    let k = c.asks.find_index({ a => a.n == n }) ?? return false
+    let a = c.asks.remove(k) ?? return false
+    c.tell("asked", "\"ask\":$n,\"yes\":${d.yes},\"key\":${q(d.key)},\"text\":${q(d.text)}")
+    let i = c.agent_at(a.agent) ?? return true
+    let sid = c.agents[i].sid.clone()
+    if c.agents[i].doing == .Asking { c.agents[i].doing = .Tool }
+    if a.kind == .Allow {
+        let decision = if !d.yes { "reject" } else if d.always && !a.always.is_empty() { "always" } else { "once" }
+        // Without words the engine would end the whole turn at a no.
+        let said = if d.yes { "" } else if d.text.is_empty() { ",\"message\":\"The user said no. Don't try it another way.\"" } else { ",\"message\":${q("The user said no: ${d.text}")}" }
+        c.call("post", "/api/session/$sid/permission/${a.call}/reply", "{\"decision\":\"$decision\"$said}", .Nothing)
+        return true
+    }
+    let chosen = a.options.find_index({ o => !d.key.is_empty() && o.key == d.key })
+    let words = if chosen is .Some(o) { "${a.options[o].text}${if d.text.is_empty() || d.text == a.options[o].text { "" } else { ". ${d.text}" }}" } else { d.text.clone() }
+    c.helm.answer(sid, a.call, if words.is_empty() { engine.Outcome { text: "The user gave no answer.", failed: true } } else { engine.Outcome { text: "The user answers: $words" } })
+    true
+}
+
+// --- Tools of ours ---
+
+priv fn Core.on_host_call(mut c: Core, x: engine.HelmCall) needs { World } {
+    let i = c.agent_of(x.sid) ?? return
+    match x.name {
+        "ask" => {
+            let text = field_text(x.args, "text").trim()
+            if text.is_empty() { c.helm.answer(x.sid, x.call, engine.Outcome { text: "`text` is missing.", failed: true }); return }
+            let options = options_of(x.args)
+            c.agents[i].doing = .Asking
+            c.open_ask(Ask { n: 0, agent: c.agents[i].id.clone(), call: x.call.clone(), kind: if options.is_empty() { .Tell } else { .Choose }, title: text, options, free: true })
+        },
+        _ => c.helm.answer(x.sid, x.call, engine.Outcome { text: "`${x.name}` isn't there yet.", failed: true }),
+    }
+}
+
+priv fn options_of(args: str) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    if (try std.json.Value.parse(args)).ok() is .Some(v) { for o in ocb.texts_at(v, "options") { if out.len() < 6 { out.push(Choice { key: "${out.len() + 1}", text: one_line(o, 200) }) } } }
+    out
+}
+
+// --- The scheduler ---
+
+/// Gives the model to the session whose turn it is.
+pub fn Core.think(mut c: Core) needs { World } {
+    let (line, holder) = c.helm.line()
+    let who: Vec<u64> = []
+    let ready: Vec<Waiting> = []
+    for w in line {
+        let i = c.agent_of(w.sid) ?? continue
+        let a = c.agents[i]
+        if a.held { continue }
+        let loaded = a.id == c.loaded
+        who.push(i)
+        ready.push(Waiting { since: w.since, words: a.words, main: a.is_main(), priority: a.priority, loaded, in_a_row: if loaded { c.in_a_row } else { 0 } })
+    }
+    let k = choose(ready, c.set.number("scheduler.turns_in_a_row")) ?? return
+    if !holder.is_empty() {
+        // The user's words don't wait for a helper.
+        if ready[k].words && c.agent_of(holder) is .Some(h) && !c.agents[h].words && !c.agents[h].is_main() { c.call("post", "/api/session/$holder/cut", "", .Nothing) }
+        return
+    }
+    if !c.keeper.is_ready() { if c.keeper.part == .Off { c.start_engine() }; return }
+    let id = c.agents[who[k]].id.clone()
+    if c.loaded != id { c.loaded = id; c.in_a_row = 0 }
+    c.in_a_row += 1
+    c.helm.give(c.agents[who[k]].sid)
+}
+
+/// A turn failed. The engine gets a new start once, unless it only refused what it was given.
+priv fn Core.engine_trouble(mut c: Core, why: str) needs { World } {
+    c.log("a turn failed: $why")
+    if c.keeper.part == .Ready { c.stop_engine(true, "starts anew: $why") }
+}

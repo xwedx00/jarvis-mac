@@ -1,0 +1,29 @@
+namespace jarvis
+
+test "cuts keep whole characters" {
+    assert tail("aä€", 3) == "€"
+    assert tail("aä€", 4) == "€"
+    assert head("aä€", 2) == "a"
+    assert half_character(std.bytes.of_str("ab")) == 0
+    let euro = std.bytes.of_str("€")
+    assert half_character(euro) == 0
+    assert half_character(euro.view_of()[..2]) == 2
+    assert half_character(euro.view_of()[..1]) == 1
+}
+
+test "words, lines and terminal colours" {
+    assert first_words("one two\nthree four", 3) == "one two\nthree ..."
+    assert first_words("one two", 3) == "one two"
+    assert plain_output("\u{1b}[31mred\u{1b}[0m\n10%\r20%\rdone\r\nend") == "red\ndone\nend"
+    assert seconds(1767170000007) == "1767170000.007"
+    assert one_line("a\n\n b ", 10) == "a  b"
+}
+
+test "json text" {
+    assert q("a\"\n") == "\"a\\\"\\n\""
+    assert is_object("{\"a\":[1,{}]} ")
+    assert !is_object("{\"a\":1")
+    assert !is_object("[1]")
+    assert !is_object("{} x")
+    assert field_raw("{\"a\": {\"b\": 1}}", "a") == .Some("{\"b\": 1}")
+}

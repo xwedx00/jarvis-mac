@@ -1,0 +1,38 @@
+namespace jarvis
+
+/// The messages of a session, from OpenCode's form into a short one: `{role, content, calls: [{name, args, state, result}]}`.
+pub fn messages_said(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let whole = std.json.Value.parse(body) ?? return out
+    let .Some(list) = whole.get_view("data") else { return out }
+    for i in 0..list.len() {
+        let .Some(m) = list.at_view(i) else { continue }
+        let kind = text_in(m, "type")
+        if kind != "assistant" {
+            let text = text_in(m, "text")
+            if !text.is_empty() { out.push("{\"role\":\"user\",\"content\":${q(text)}${if kind == "user" { "" } else { ",\"from\":\"jarvis\"" }}}") }
+            continue
+        }
+        let text = ""
+        let calls: Vec<str> = []
+        if m.get_view("content") is .Some(parts) {
+            for k in 0..parts.len() {
+                let .Some(p) = parts.at_view(k) else { continue }
+                if text_in(p, "type") == "text" { text.push(text_in(p, "text")) }
+                if text_in(p, "type") == "tool" { calls.push(call_said(p)) }
+            }
+        }
+        let error = if m.get_view("error") is .Some(e) { ",\"error\":${q(text_in(e, "message"))}" } else { "" }
+        out.push("{\"role\":\"assistant\",\"content\":${q(text)}${if calls.is_empty() { "" } else { ",\"calls\":[${std.text.join(calls, ",")}]" }}$error}")
+    }
+    out
+}
+
+priv fn call_said(p: std.json.Value) -> str {
+    let .Some(state) = p.get_view("state") else { return "{}" }
+    let args = if state.get_view("input") is .Some(i) { i.encode() } else { "{}" }
+    let result = ""
+    if state.get_view("content") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { result.push(text_in(x, "text")) } } }
+    if state.get_view("error") is .Some(e) { result.push(text_in(e, "message")) }
+    "{\"name\":${q(tool_said(text_in(p, "name")))},\"args\":$args,\"state\":${q(text_in(state, "status"))},\"result\":${q(tail(result, 4000))}}"
+}

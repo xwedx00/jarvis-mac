@@ -1,0 +1,170 @@
+namespace engine
+
+// What a model gives a tool is held against the tool's schema. What only has the wrong form, such as a number written as
+// a text, is put right as OpenCode does it, and the rest is told to the model in OpenCode's words.
+
+/// How deep arguments are looked into.
+priv const MENDS_DEEP: u64 = 6
+
+priv fn sort_in(v: std.json.Value) -> str {
+    if v.is_null() { "null" } else if v.is_object() { "object" } else if v.is_array() { "array" } else if v.as_str_view().is_some() { "string" } else if v.as_bool().is_some() { "boolean" } else { "number" }
+}
+
+/// The types that a schema allows. Several schemas of which one has to fit count as theirs.
+priv fn sorts_of(schema: std.json.Value) -> Vec<str> {
+    let .Some(t) = schema.get_view("type") else {
+        let out: Vec<str> = []
+        for s in branches(schema) { out.append_move(sorts_of(s)) }
+        return out
+    }
+    if t.as_str() is .Some(one) { [one] } else { [(t.at(i) ?? std.json.Value.Null).as_str() ?? "" for i in 0..t.len()] }
+}
+
+priv fn branches(schema: std.json.Value) -> Vec<std.json.Value> {
+    for k in ["anyOf", "oneOf"] { if schema.get_view(k) is .Some(list) { return [list.at(i) ?? std.json.Value.Null for i in 0..list.len()] } }
+    []
+}
+
+/// A list in JSON made of these.
+priv fn list_of(items: Vec<std.json.Value>) -> std.json.Value { std.json.Value.parse("[${std.text.join([x.encode() for x in items], ",")}]") ?? std.json.Value.Null }
+
+/// The value with what only has the wrong form put right: a text that holds the JSON that is wanted, `"20"` for `20`,
+/// `null` where something could be left out, fields that nobody knows, and one thing where a list of them goes.
+pub fn mended(v: std.json.Value, schema: std.json.Value, depth: u64 = 0) -> std.json.Value {
+    if depth > MENDS_DEEP { return v.clone() }
+    let sorts = sorts_of(schema)
+    let real = [s.clone() for s in sorts if s != "null"]
+    if real.len() != 1 || (v.is_null() && sorts.contains("null")) { return v.clone() }
+    if schema.get_view("type").is_none() { for b in branches(schema) { if sorts_of(b) == real { return mended(v, b, depth + 1) } } }
+    let text = v.as_str() ?? ""
+    match real[0] {
+        "integer" | "number" => {
+            let n = std.num.parse_f64(text.trim()) ?? return v.clone()
+            if real[0] == "number" { return std.json.Value.from_f64(n) }
+            let whole = std.num.parse_i64(text.trim()) ?? return v.clone()
+            std.json.Value.parse("$whole") ?? v.clone()
+        },
+        "boolean" => if text == "true" { .Bool(true) } else if text == "false" { .Bool(false) } else { v.clone() },
+        "object" => {
+            let o = if text.is_empty() { v.clone() } else { std.json.Value.parse(text) ?? std.json.Value.Null }
+            if o.is_object() { mended_object(o, schema, depth) } else { v.clone() }
+        },
+        "array" => {
+            let items = schema.get("items") ?? std.json.Value.Null
+            let a = if text.is_empty() { v.clone() } else { std.json.Value.parse(text) ?? std.json.Value.Null }
+            if a.is_array() { return list_of([mended(a.at(i) ?? std.json.Value.Null, items, depth + 1) for i in 0..a.len()]) }
+            if !items.is_object() { return v.clone() }
+            let one = mended(v, items, depth + 1)
+            let wants = sorts_of(items)
+            if wants.contains(sort_in(one)) || (wants.contains("integer") && one.as_i64().is_some()) { list_of([one]) } else { v.clone() }
+        },
+        _ => v.clone(),
+    }
+}
+
+priv fn mended_object(o: std.json.Value, schema: std.json.Value, depth: u64) -> std.json.Value {
+    let known = schema.get("properties") ?? std.json.Value.Null
+    let needed = ocb.texts_at(schema, "required")
+    // Only when all that has to be there is: otherwise one of the others may be meant for it.
+    let closed = schema.get_view("additionalProperties") is .Some(x) && x.as_bool() == .Some(false) && needed.all({ k => o.get_view(k).is_some() })
+    let out = std.json.object()
+    for k in fields_of(o) {
+        let .Some(x) = o.get_view(k) else { continue }
+        let .Some(s) = known.get_view(k) else { if !closed { out.push(k, x) }; continue }
+        let bare = !needed.contains(k) && s.get_view("type") is .Some(t) && t.as_str().is_some() && s.get_view("enum").is_none()
+        if bare && (x.is_null() || (x.is_object() && x.len() == 0 && !sorts_of(s).contains("object"))) { continue }
+        out.push(k, mended(x, s, depth + 1))
+    }
+    out.finish()
+}
+
+/// What is wrong with a value, each with where it is.
+priv fn faults_in(v: std.json.Value, schema: std.json.Value, at: str, mut out: Vec<str>) {
+    let here = if at.is_empty() { "root" } else { at.clone() }
+    let wants = sorts_of(schema)
+    if wants.is_empty() { return }
+    let is = sort_in(v)
+    if schema.get_view("enum").is_some() {
+        let all = ocb.texts_at(schema, "enum")
+        if !all.contains(v.as_str() ?? "") || is != "string" { out.push("- $here: Expected ${std.text.join([ocb.quote(x) for x in all], " | ")}") }
+        return
+    }
+    if !(wants.contains(is) || (is == "number" && wants.contains("integer"))) {
+        let real = [w.clone() for w in wants if w != "null"]
+        out.push("- $here: Expected ${std.text.join([if w == "integer" { "number" } else { w.clone() } for w in real], " | ")}")
+        return
+    }
+    match is {
+        "number" => {
+            let n = v.as_f64() ?? 0.0
+            if wants.contains("integer") && std.f64.floor(n) != n { out.push("- $here: Expected an integer"); return }
+            if schema.get_view("exclusiveMinimum") is .Some(m) && n <= (m.as_f64() ?? 0.0) { out.push("- $here: Expected a value greater than ${m.encode()}") }
+            if schema.get_view("minimum") is .Some(m) && n < (m.as_f64() ?? 0.0) { out.push("- $here: Expected a value greater than or equal to ${m.encode()}") }
+        },
+        "string" => {
+            let text = v.as_str() ?? ""
+            if text.is_empty() && ocb.num_at(schema, "minLength") > 0 { out.push("- $here: ${if at == "pattern" { "Pattern must not be empty" } else { "Expected a value with a length of at least ${ocb.num_at(schema, "minLength")}" }}") }
+            if ocb.text_at(schema, "pattern") is "^ses" && !text.starts_with("ses") { out.push("- $here: Expected a string matching the RegExp ^ses") }
+        },
+        "array" => {
+            if v.len() < ocb.num_at(schema, "minItems") { out.push("- $here: Expected a value with a length of at least ${ocb.num_at(schema, "minItems")}") }
+            if schema.get_view("items") is .Some(items) { for i in 0..v.len() { if v.at_view(i) is .Some(x) { faults_in(x, items, "$at[$i]", mut out) } } }
+        },
+        "object" => {
+            let needed = ocb.texts_at(schema, "required")
+            let .Some(known) = schema.get_view("properties") else { return }
+            for k in fields_of(known) {
+                let path = if at.is_empty() { k.clone() } else { "$at.$k" }
+                let .Some(x) = v.get_view(k) else { if needed.contains(k) { out.push("- $path: Missing key") }; continue }
+                if known.get_view(k) is .Some(s) { faults_in(x, s, path, mut out) }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// The most faults that are told at once.
+priv const MOST_FAULTS: u64 = 5
+
+/// What the model is told when its arguments do not fit, or nothing.
+pub fn wrong_arguments(tool: str, v: std.json.Value, schema: std.json.Value) -> str {
+    let all: Vec<str> = []
+    faults_in(v, schema, "", mut all)
+    if all.is_empty() { return "" }
+    let shown = all.slice(0, std.num.min(all.len(), MOST_FAULTS))
+    if all.len() > MOST_FAULTS { shown.push("- ...and ${all.len() - MOST_FAULTS} more ${if all.len() == MOST_FAULTS + 1 { "issue" } else { "issues" }}") }
+    wrong_text(tool, shown, v)
+}
+
+pub fn wrong_text(tool: str, faults: Vec<str>, v: std.json.Value) -> str { "Invalid arguments for tool ${ocb.quote(tool)}:\n${std.text.join(faults, "\n")}\n\nArguments provided:\n${ocb.pretty(v)}\n\nUpdate the arguments and call the tool again." }
+
+/// How much of arguments that are no JSON is shown to the model.
+priv const EXCERPT: u64 = 2_048
+
+pub fn broken_arguments(text: str) -> str {
+    let end = 0u64
+    let (shown, all) = (0u64, text.char_count())
+    while shown < EXCERPT && end < text.len() { end += std.text.decode_char(text, end).len; shown += 1 }
+    "The tool input could not be parsed as JSON, so the call was not executed. Reissue the call with valid JSON arguments.\n\nInput excerpt (first $shown of $all characters):\n${text[..end]}"
+}
+
+pub fn no_such_tool(name: str) -> str { "No tool named ${ocb.quote(name)} is currently available. Please use a tool from the available tool list." }
+
+/// The name that a call from another program's habit is meant for.
+pub fn usual_name(name: str) -> Option<str> { if name is "bash" | "Bash" { .Some("shell") } else { .None } }
+
+/// Models that know `cwd` from elsewhere mean `workdir`. Left out, the command would run in the wrong folder.
+pub fn with_workdir(args: std.json.Value) -> std.json.Value {
+    let .Some(cwd) = args.get_view("cwd") else { return args.clone() }
+    if args.get_view("workdir").is_some() { return args.clone() }
+    let out = std.json.object()
+    for k in fields_of(args) { if k != "cwd" && args.get_view(k) is .Some(x) { out.push(k, x) } }
+    out.push("workdir", cwd)
+    out.finish()
+}
+
+/// What stands before the result of a call that ran under another name.
+pub fn repair_note(called: str, tool: str) -> str { "<tool-repair>\nThere is no \"$called\" tool, so this ran as \"$tool\". Call \"$tool\" next time.\n</tool-repair>\n" }
+
+/// OpenCode's name for the kind of a tool's failure.
+pub fn kind_of_fault(text: str) -> str { if text.starts_with("Cannot read binary file: ") || text.starts_with("Unable to fetch ") || text.starts_with("Unable to execute command: ") { "unknown" } else { "tool.execution" } }

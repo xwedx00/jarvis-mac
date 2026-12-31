@@ -1,0 +1,11 @@
+namespace jarvis
+
+test "options" {
+    let good = read_options(["--port", "5000", "--home=/tmp/x", "--print-url"])
+    assert good is .Ok(o) && o.port == 5000 && o.home == "/tmp/x" && o.print_url
+    let doctor = read_options(["doctor"])
+    assert doctor is .Ok(d) && d.doctor
+    for bad in ["--port", "--port=0", "--port=70000", "--nope", "x"] { assert read_options([bad.clone()]).is_err() }
+    assert engine_address("http://localhost:8080/v1") is .Ok(a) && a == std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 8080)
+    for bad in ["https://x", "http://some.where:80", "http://127.0.0.1:0"] { assert engine_address(bad).is_err() }
+}

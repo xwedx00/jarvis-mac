@@ -1,0 +1,20 @@
+namespace jarvis
+
+test "the user's words, main, the loaded agent, priority, age" {
+    let old = Waiting { since: 1 }
+    let new = Waiting { since: 9 }
+    let loaded = Waiting { since: 9, loaded: true, in_a_row: 5 }
+    let spent = Waiting { since: 0, loaded: true, in_a_row: 6 }
+    let words = Waiting { since: 10, words: true }
+    let main = Waiting { since: 10, main: true }
+    let urgent = Waiting { since: 9, priority: 1 }
+    assert choose([], 6) == .None
+    assert choose([new, old], 6) == .Some(1)
+    assert choose([old, urgent], 6) == .Some(1)
+    assert choose([urgent, loaded], 6) == .Some(1)
+    assert choose([spent, new, old], 6) == .Some(2)
+    assert choose([spent], 6) == .Some(0)
+    assert choose([old, loaded, main], 6) == .Some(2)
+    assert choose([main, words], 6) == .Some(1)
+    assert choose([words, Waiting { since: 3, words: true }], 6) == .Some(1)
+}

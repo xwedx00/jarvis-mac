@@ -1,0 +1,214 @@
+namespace jarvis
+
+// The connections of the screen and the app.
+
+pub struct Conn {
+    pub fd: i32
+    pub inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Whether it listens to the events.
+    pub listens: bool = false
+    /// Whether it ends once everything is sent.
+    pub last: bool = false
+    pub waits_to_write: bool = false
+    /// Whether its request is still being answered.
+    pub busy: bool = false
+}
+
+/// A screen that is this far behind doesn't read any more.
+const MOST_BEHIND: u64 = 1_048_576
+const MOST_CONNS: u64 = 64
+
+pub fn Core.accept(mut c: Core, listener: i32) needs { World } {
+    while true {
+        let l = std.os.from_raw(listener)
+        let got: Option<i32> = try { .Some(std.os.into_raw(std.sys.Net.accept_nonblocking(l)?)) } catch { std.sys.IoError { .. } => .None }
+        let _ = std.os.into_raw(move l)
+        let .Some(fd) = got else { return }
+        if c.conns.len() >= MOST_CONNS { close_socket(fd); continue }
+        std.sys.Poll.register(mut c.poll, fd, std.sys.Token { raw: mark_of(FROM_SCREEN, fd) }, std.sys.Interest.of(.Readable)) catch { _ => { close_socket(fd); continue } }
+        c.conns.push(Conn { fd })
+    }
+}
+
+priv fn Core.hang_up(mut c: Core, k: u64) needs { World } {
+    let fd = c.conns[k].fd
+    std.sys.Poll.deregister(mut c.poll, fd) ?? ()
+    close_socket(fd)
+    let _ = (try c.conns.swap_remove(k)).ok()
+}
+
+pub fn Core.on_conn(mut c: Core, fd: i32) needs { World } {
+    let .Some(k) = (c.conns.find_index { x => x.fd == fd }) else { return }
+    let f = std.os.from_raw(fd)
+    let ended = try { std.sys.Net.recv_upto(f, mut c.conns[k].inbox, 65_536)? == 0 } catch { std.sys.IoError { kind, .. } => !(kind is .WouldBlock || std.sys.IoKind.is_interrupted(kind)) }
+    let _ = std.os.into_raw(move f)
+    if ended { c.hang_up(k); return }
+    if c.conns[k].listens { c.conns[k].inbox.clear(); return }
+    c.read_requests(k)
+}
+
+priv fn Core.read_requests(mut c: Core, k: u64) needs { World } {
+    while !c.conns[k].last && !c.conns[k].listens && !c.conns[k].busy {
+        match move read_request(c.conns[k].inbox) {
+            .More => { return },
+            .Bad(status) => { c.conns[k].last = true; c.respond(k, status, "application/json", std.bytes.of_str("{\"error\":\"${reason_of(status)}\"}")); return },
+            .Whole { request, used } => {
+                c.conns[k].inbox.consume(used)
+                if !request.stays { c.conns[k].last = true }
+                c.handle(k, request)
+            },
+        }
+    }
+}
+
+priv fn Core.respond(mut c: Core, k: u64, status: u64, kind: str, body: [u8]) {
+    let out = "HTTP/1.1 $status ${reason_of(status)}\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n"
+    // Text of the model must not be able to load or send anything, whatever the screen does with it.
+    if kind.starts_with("text/html") { out.push("Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n") }
+    out.push(if c.conns[k].last { "Connection: close\r\n\r\n" } else { "\r\n" })
+    c.conns[k].out.push_str(out)
+    c.conns[k].out.push_bytes(body)
+}
+
+/// The conversation of an agent has come from the engine.
+pub fn Core.on_transcript(mut c: Core, fd: i32, about: str, status: u64, body: str) needs { World } {
+    let k = c.conns.find_index({ x => x.fd == fd && x.busy }) ?? return
+    c.conns[k].busy = false
+    if status >= 400 { c.refuse(k, status, field_text(body, "message")) }
+    else { c.respond(k, 200, "application/json", std.bytes.of_str("{$about,\"messages\":[${std.text.join(messages_said(body), ",")}]}")) }
+    c.read_requests(k)
+}
+
+priv fn Core.refuse(mut c: Core, k: u64, status: u64, why: str) { c.respond(k, status, "application/json", std.bytes.of_str("{\"error\":${q(why)}}")) }
+
+priv fn Core.done(mut c: Core, k: u64, r: Result<(), str>) {
+    match r { .Ok(_) => c.respond(k, 200, "application/json", std.bytes.of_str("{\"ok\":true}")), .Err(e) => c.refuse(k, 400, e) }
+}
+
+priv fn Core.handle(mut c: Core, k: u64, r: Request) needs { World } {
+    if !r.is_ours(c.port) { c.conns[k].last = true; c.refuse(k, 403, "this address or page isn't allowed"); return }
+    let get = r.method == "GET"
+    let is_page = r.path == "/" || r.path == "/index.html"
+    let is_call = r.path is "/events" | "/state" | "/say" | "/stop" | "/freeze" | "/thaw" | "/answer" | "/settings" | "/heard" | "/level" | "/open" | "/jobs" || r.path.starts_with("/agents/")
+    let given = if !r.token.is_empty() { r.token.clone() } else if is_page || r.path is "/events" | "/open" { r.asked("t") } else { "" }
+    let known = same_secret(given, c.token)
+    // The files of the screen hold nothing secret, and a page can't send a header for its own scripts.
+    if !known && (is_page || is_call || !get) { c.refuse(k, 401, "the token is missing or wrong"); return }
+    if !is_call { if get { c.send_file(k, r.path) } else { c.refuse(k, 405, "only GET") }; return }
+    if get { c.handle_get(k, r); return }
+    if r.method != "POST" { c.refuse(k, 405, "only GET and POST"); return }
+    let body = if r.body.trim().is_empty() { "{}" } else { r.body.clone() }
+    if !is_object(body) { c.refuse(k, 400, "the body isn't a JSON object"); return }
+    match r.path {
+        "/say" => { let to = field_text(body, "to"); let done = c.say_to(if to.is_empty() { "main" } else { to }, field_text(body, "text")); c.done(k, done) },
+        "/stop" => { let done = c.stop(field_text(body, "id")); c.done(k, done) },
+        "/freeze" => { let done = c.freeze(field_text(body, "id")); c.done(k, done) },
+        "/thaw" => { let done = c.thaw(field_text(body, "id")); c.done(k, done) },
+        "/answer" => {
+            let key = field_text(body, "key")
+            let always = (field_flag(body, "always") ?? false) || key == "always"
+            let d = Decision { yes: field_flag(body, "yes") ?? (key != "no" && (!key.is_empty() || !field_text(body, "text").is_empty())), key, text: field_text(body, "text"), always }
+            let open = c.answer(field_number(body, "ask"), d)
+            c.done(k, if open { .Ok(()) } else { .Err("that question isn't open any more") })
+        },
+        "/settings" => { let done = c.change_settings(body); c.done(k, done) },
+        "/heard" => { c.tell("heard", "\"text\":${q(field_text(body, "text"))},\"final\":${field_flag(body, "final") ?? false}"); c.done(k, .Ok(())) },
+        "/level" => {
+            let who = if field_text(body, "who") == "user" { "user" } else { "jarvis" }
+            let v = std.num.clamp(std.json.Cursor.new(body).f64_or("v", 0.0) ?? 0.0, 0.0, 1.0)
+            c.events.tell_now(wall_ms(), "level", "\"who\":\"$who\",\"v\":${std.text.fmt_f64_fixed(v, 3)}")
+            c.done(k, .Ok(()))
+        },
+        _ => c.refuse(k, 405, "only GET"),
+    }
+}
+
+priv fn Core.handle_get(mut c: Core, k: u64, r: Request) needs { World } {
+    if r.path == "/events" {
+        c.conns[k].listens = true
+        c.conns[k].out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\nretry: 1000\n\n")
+        // What isn't sent yet goes to all screens anyway, so this one starts after it.
+        c.send_fresh_except(k)
+        let since = if r.last_event.is_empty() { r.asked("since") } else { r.last_event.clone() }
+        let missed: Option<str> = if since.is_empty() { .None } else { c.events.after(number_of(since)) }
+        let text = missed ?? c.events.hello(wall_ms(), c.hello())
+        c.conns[k].out.push_str(text)
+        return
+    }
+    if r.path == "/state" { let text = "{${c.hello()}}"; c.respond(k, 200, "application/json", std.bytes.of_str(text)); return }
+    if r.path == "/settings" { let text = c.set.json(); c.respond(k, 200, "application/json", std.bytes.of_str(text)); return }
+    if r.path.starts_with("/agents/") {
+        let id = r.path[8..].clone()
+        let .Some(i) = c.agent_at(id) else { c.refuse(k, 404, "there is no agent $id"); return }
+        // The engine has it, and answers in a moment.
+        let (sid, fields, fd) = (c.agents[i].sid.clone(), c.agents[i].fields(), c.conns[k].fd)
+        c.conns[k].busy = true
+        c.call("get", "/api/session/$sid/message", "", .Screen { fd, about: fields })
+        return
+    }
+    c.refuse(k, 405, "only POST")
+}
+
+priv fn Core.change_settings(mut c: Core, body: str) -> Result<(), str> needs { World } {
+    let patch = body.clone()
+    if field_raw(body, "workspace").is_some() {
+        let named = field_text(body, "workspace")
+        let path = std.sys.Fs.resolve(if named.starts_with("~/") { "${c.home}/${named[2..]}" } else { named }) ?? return .Err("there is no such folder")
+        if path == "/" || !((std.sys.Fs.stat(path) ?? return .Err("there is no such folder")).kind is .Dir) { return .Err("the workspace has to be a folder, and not the whole disk") }
+        // Of two fields with one name the last one counts.
+        let rest = ["${q(f.0)}:${f.1}" for f in object_fields(body) if f.0 != "workspace"]
+        rest.push("\"workspace\":${q(path)}")
+        patch = "{${std.text.join(rest, ",")}}"
+    }
+    c.set.change(c.dir, patch)
+}
+
+priv fn Core.send_file(mut c: Core, k: u64, path: str) needs { World } {
+    let name = if path == "/" { "index.html" } else { percent_decoded(path[1..]) }
+    for part in name.split("/") { if part.is_empty() || part.starts_with(".") { c.refuse(k, 404, "there is no $path"); return } }
+    let root = std.sys.Fs.resolve(c.screen) ?? ""
+    let file = std.sys.Fs.resolve("$root/$name") ?? ""
+    if !c.screen.is_empty() && is_inside(file, root) && (std.sys.Fs.stat(file) ?? std.sys.Stat { kind: .Other, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 }).kind is .File {
+        if (try std.sys.Fs.read(file)).ok() is .Some(bytes) { c.respond(k, 200, type_of(name), bytes); return }
+    }
+    if name == "index.html" { c.respond(k, 200, "text/html; charset=utf-8", std.bytes.of_str("<!doctype html><title>Jarvis</title><p>Jarvis is running, but the folder of the screen wasn't found. Start it with <code>--screen DIR</code>.")) }
+    else { c.refuse(k, 404, "there is no $path") }
+}
+
+/// Hands the new events to every open screen.
+pub fn Core.send_fresh(mut c: Core) { c.send_fresh_except(std.u64.MAX) }
+
+priv fn Core.send_fresh_except(mut c: Core, but: u64) {
+    if c.events.fresh.is_empty() { return }
+    let fresh = std.mem.replace(mut c.events.fresh, std.bytes.Bytes.new())
+    for k in 0..c.conns.len() { if k != but && c.conns[k].listens { c.conns[k].out.push_bytes(fresh) } }
+}
+
+/// Keeps quiet connections alive, and finds out which are gone.
+pub fn Core.ping(mut c: Core) { for x in mut c.conns { if x.listens && x.out.is_empty() { x.out.push_str(": \n\n") } } }
+
+/// Sends as much as the connections take.
+pub fn Core.flush(mut c: Core) needs { World } {
+    let k: u64 = 0
+    while k < c.conns.len() {
+        if c.conns[k].out.is_empty() { if c.conns[k].last && !c.conns[k].busy { c.hang_up(k) } else { k += 1 }; continue }
+        let fd = c.conns[k].fd
+        let f = std.os.from_raw(fd)
+        let sent: u64 = 0
+        let broken = try {
+            while sent < c.conns[k].out.len() { sent += std.sys.Net.send_from(f, c.conns[k].out, sent)? }
+            false
+        } catch { std.sys.IoError { kind, .. } => !(kind is .WouldBlock || std.sys.IoKind.is_interrupted(kind)) }
+        let _ = std.os.into_raw(move f)
+        c.conns[k].out.consume(sent)
+        let left = !c.conns[k].out.is_empty()
+        if broken || c.conns[k].out.len() > MOST_BEHIND || (!left && c.conns[k].last) { c.hang_up(k); continue }
+        if left != c.conns[k].waits_to_write {
+            c.conns[k].waits_to_write = left
+            let interest = if left { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+            std.sys.Poll.modify(mut c.poll, fd, std.sys.Token { raw: mark_of(FROM_SCREEN, fd) }, interest) ?? ()
+        }
+        k += 1
+    }
+}

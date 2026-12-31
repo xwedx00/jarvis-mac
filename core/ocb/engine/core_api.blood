@@ -1,0 +1,186 @@
+namespace engine
+
+// The paths the screen calls, with the replies OpenCode's server gives.
+
+/// A refused call: the status, OpenCode's name for the error, and what to show. `about` holds the
+/// fields that only this error has, as JSON.
+pub struct Refusal { pub status: u16, pub tag: str, pub message: str, pub about: str = "" }
+
+priv fn invalid(message: str) -> Refusal { Refusal { status: 400, tag: "InvalidRequestError", message: message.clone() } }
+/// `field` is where OpenCode puts the ID that was not found.
+priv fn missing(what: str, field: str, id: str) -> Refusal {
+    Refusal { status: 404, tag: "${what}NotFoundError", message: "$what not found: $id", about: "\"$field\":${ocb.quote(id)}," }
+}
+priv fn unsaved(e: std.sys.IoError) -> Refusal { Refusal { status: 500, tag: "UnknownError", message: "Could not save: ${io_text(e)}" } }
+
+/// What a call that worked answers. OpenCode sends 204 and nothing when there is nothing to say.
+priv fn wrapped(data: str) -> (u16, str) { (200, "{\"data\":$data}") }
+priv const NOTHING: (u16, str) = (204, "")
+
+/// A path cut into its parts, without `/api`, and its query.
+pub struct Route { pub parts: Vec<str>, pub query: Vec<(str, str)> }
+
+/// Undoes percent-encoding. A broken escape stays as it is.
+pub fn decoded(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() {
+            let hi = hex_digit(b[i + 1])
+            let lo = hex_digit(b[i + 2])
+            if hi < 16 && lo < 16 {
+                out.push_byte(hi * 16 + lo)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(if b[i] == '+' { ' ' } else { b[i] })
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// The value of a hexadecimal digit, or 16 for anything else.
+priv fn hex_digit(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10 }
+    16
+}
+
+pub fn Route.parse(path: str) -> Route {
+    let end = path.find("?") ?? path.len()
+    let parts: Vec<str> = []
+    let before: str = path[0..end].clone()
+    for p in before.split("/") { if !p.is_empty() { parts.push(decoded(p)) } }
+    if !parts.is_empty() && parts[0] == "api" { let _ = std.Vec.remove(mut parts, 0) ?? "" }
+    let query: Vec<(str, str)> = []
+    if end < path.len() {
+        let after: str = path[end + 1..path.len()].clone()
+        for pair in after.split("&") {
+            let eq = pair.find("=") ?? pair.len()
+            query.push((decoded(pair[0..eq]), if eq < pair.len() { decoded(pair[eq + 1..pair.len()]) } else { "" }))
+        }
+    }
+    Route { parts, query }
+}
+
+pub fn Route.get(r: Route, key: str) -> str {
+    for q in r.query { if q.0 == key { return q.1.clone() } }
+    ""
+}
+
+/// Whether answering a call may take long: git, a model, a big file, or work that has to end first. Such calls
+/// are answered by a task of their own, so that the engine's loop goes on.
+pub fn is_slow(method: str, parts: Vec<str>) -> bool {
+    let p = if !parts.is_empty() && parts[0] == "experimental" { parts.slice(1, parts.len()) } else { parts.clone() }
+    if p.is_empty() { return false }
+    if p[0] is "vcs" | "worktree" | "reference" { return true }
+    if p[0] != "session" { return false }
+    // The list also has OpenCode's sessions, which another program reads.
+    if p.len() < 2 { return method == "get" }
+    // An empty title has a model find one.
+    if method == "patch" && p.len() == 2 { return true }
+    p[1] is "import" | "stats" || (p.len() > 2 && p[2] is "revert" | "diff" | "fork" | "export" | "move" | "generate" | "wait" | "shell")
+}
+
+/// Whether prompts for the session that are sent after such a call wait until it is answered.
+priv fn comes_first(parts: Vec<str>) -> bool { parts.len() > 2 && parts[0] == "session" && parts[2] is "revert" | "fork" | "move" }
+
+/// Waits until a session has nothing to do any more. False when the engine closes first.
+pub fn Hub.wait_idle(h: Hub, sid: str) -> bool {
+    while !raised(h.quit) {
+        if !h.state.with({ mut s => s.lives.any({ l => l.sid == sid }) }) { return true }
+        let _ = h.pause.acquire_timeout(1, std.time.millis(20))
+    }
+    false
+}
+
+/// Answers one call. Runs, titles and model lists it starts are added to `todo`.
+pub fn Hub.answer(h: Hub, c: Call, mut todo: Vec<Job>) -> (u16, str) needs { Io, Parts } {
+    // What was pasted, and folders: this program answers that itself, and here it has a task for it.
+    if c.path == ocb.LOOK { return ocb.looked_at(c.body) }
+    let r = Route.parse(c.path)
+    let method = ocb.lower(c.method)
+    // An empty body is a call without arguments.
+    let body = if c.body.trim().is_empty() { std.json.Value.Null } else {
+        std.json.Value.parse(c.body) ?? return refused(invalid("The body is not valid JSON"))
+    }
+    try {
+        let n = r.parts.len()
+        let first = if n > 0 { r.parts[0].clone() } else { "" }
+        if first == "session" { return h.on_session(method, r, body, mut todo)? }
+        if first == "integration" && n > 1 { return h.on_integration(method, r, body, mut todo)? }
+        if first == "project" && n == 2 && r.parts[1] == "settings" { return h.on_settings(method, r, body, mut todo)? }
+        // What is still being tried out has paths of its own in OpenCode.
+        let at: u64 = if first == "experimental" { 1 } else { 0 }
+        let area = if n > at { r.parts[at].clone() } else { "" }
+        let rest = r.parts.slice(std.num.min(at + 1, n), n)
+        if area == "mcp" { return h.on_mcp(method, rest, r, body, mut todo)? }
+        if area == "plugin" { return h.on_plugin(method, rest, r, body, mut todo)? }
+        if area == "fs" { return h.on_files(method, rest, r, mut todo)? }
+        if area == "job" { return h.on_jobs(method, rest, r)? }
+        // `experimental/session/ID/wait`
+        if area == "session" && method == "post" && rest.len() == 2 && rest[1] == "wait" { h.wait_idle(rest[0]); return NOTHING }
+        if area == "session" && (rest == ["import"] || (rest.len() == 2 && rest[1] == "export")) { return h.on_session(method, Route { parts: r.parts.slice(1, n), query: r.query.clone() }, body, mut todo)? }
+        if area == "session" && rest == ["stats"] && at == 1 { return h.on_stats(method, rest, r, body, mut todo)? }
+        if area == "shell" { return h.on_shells(method, rest, r, body, mut todo)? }
+        if area == "vcs" { return h.on_vcs(method, rest, r, body, mut todo)? }
+        if area == "worktree" { return h.on_worktrees(method, rest, r, body, mut todo)? }
+        if area == "project" { return h.on_projects(method, rest, r, body, mut todo)? }
+        if area == "skill" { return h.on_skills(method, rest, r, body, mut todo)? }
+        if area == "reference" { return h.on_references(method, rest, r, body, mut todo)? }
+        if area == "location" { return h.on_location(method, rest, r, body, mut todo)? }
+        if area == "credential" { return h.on_credentials(method, rest, r, body, mut todo)? }
+        if area == "permission" && !rest.is_empty() && rest[0] == "saved" { return h.on_saved_rules(method, rest.slice(1, rest.len()), r, body, mut todo)? }
+        if method == "get" { if h.listed(std.text.join(r.parts, "/"), mut todo) is .Some(text) { return (200, text) } }
+        no_path(c)
+    } catch { Refusal { status, tag, message, about } => refused(Refusal { status, tag, message, about }) }
+}
+
+priv fn refused(r: Refusal) -> (u16, str) { (r.status, "{\"_tag\":${ocb.quote(r.tag)},${r.about}\"message\":${ocb.quote(r.message)}}") }
+
+priv fn no_path(c: Call) -> (u16, str) {
+    refused(Refusal { status: 404, tag: "NotFoundError", message: "Not found: ${c.method} ${c.path[0..c.path.find("?") ?? c.path.len()]}" })
+}
+
+// --- Lists ---
+
+/// The lists that belong to the directory rather than to a session.
+fn Hub.listed(h: Hub, name: str, mut todo: Vec<Job>) -> Option<str> needs { Io, Parts } {
+    let items: Vec<str> = match name {
+        "info" => return .Some(info_json()),
+        "model" => {
+            for j in h.missing_models() { todo.push(j.clone()) }
+            h.state.with { mut s => [model_info_json(m) for m in s.models] }
+        },
+        "provider" => h.state.with { mut s => [provider_json(p) for p in s.providers if is_usable(p, s.models)] },
+        "agent" => h.agents_json(),
+        "command" => h.all_commands(mut todo),
+        "permission/request" => h.state.with { mut s => [a.json() for a in s.asks if a.verdict.is_none()] },
+        "form" => h.state.with { mut s => [f.json.clone() for f in s.forms if f.end.is_none()] },
+        "integration" => h.state.with { mut s => [integration_json(p, is_usable(p, s.models), h.setup.env, s.models_of(p)) for p in s.providers] },
+        _ => return .None,
+    }
+    .Some("{\"location\":{\"directory\":${ocb.quote(h.setup.place.root)}},\"data\":[${std.text.join(items, ",")}]}")
+}
+
+priv fn info_json() -> str { "{\"version\":${ocb.quote(ocb.VERSION)},\"pid\":${std.os.current_pid()},\"urls\":[],\"paths\":{\"tmp\":\"/tmp\"}}" }
+
+/// A price as OpenCode has it: dollars for a million tokens.
+priv fn price_json(p: Price) -> str {
+    let tier = if p.above == 0 { "" } else { "\"tier\":{\"type\":\"context\",\"size\":${p.above}}," }
+    let (input, output, read, write) = (ocb.money_json(p.input * 1_000_000), ocb.money_json(p.output * 1_000_000), ocb.money_json(p.read * 1_000_000), ocb.money_json(p.write * 1_000_000))
+    "{$tier\"input\":$input,\"output\":$output,\"cache\":{\"read\":$read,\"write\":$write}}"
+}
+
+priv fn model_info_json(m: ModelInfo) -> str {
+    let id = ocb.quote(m.id)
+    "{\"id\":$id,\"modelID\":$id,\"providerID\":${ocb.quote(m.provider)},\"type\":\"chat\",\"name\":${ocb.quote(m.name)},\"capabilities\":{\"tools\":true,\"input\":[\"text\"${if m.sees { ",\"image\"" } else { "" }}${if m.reads_pdf { ",\"pdf\"" } else { "" }}],\"output\":[\"text\"]},\"variants\":[${std.text.join(["{\"id\":${ocb.quote(v.id)}}" for v in m.variants], ",")}],\"time\":{\"released\":${m.released}},\"cost\":[${std.text.join([price_json(p) for p in m.prices], ",")}],\"status\":\"active\",\"enabled\":true,\"limit\":{\"context\":${m.context},\"output\":${m.output}${if m.input_limit == 0 { "" } else { ",\"input\":${m.input_limit}" }}}}"
+}
+
+priv fn no_such(method: str, r: Route) -> Refusal {
+    Refusal { status: 404, tag: "NotFoundError", message: "Not found: $method /api/${std.text.join(r.parts, "/")}" }
+}
+

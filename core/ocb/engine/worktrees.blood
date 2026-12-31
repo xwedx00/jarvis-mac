@@ -1,0 +1,110 @@
+namespace engine
+
+// Worktrees of a project. Git knows them, so nothing is kept about them here.
+
+/// A folder that a repository is checked out in. `main` is the one that it belongs to.
+@derive(Eq, Show)
+pub struct Tree { pub dir: str, pub main: bool }
+
+/// `/api/worktree`.
+@cold
+pub fn Hub.on_worktrees(h: Hub, method: str, parts: Vec<str>, r: Route, body: std.json.Value, mut todo: Vec<Job>) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    // A project may be named by any folder in it.
+    let named = if method == "get" { r.get("projectID") } else { ocb.text_at(body, "projectID") }
+    let project = if named.is_empty() { "" } else { project_of(named).id }
+    if parts.len() == 1 && parts[0] == "refresh" && method == "post" {
+        // They are looked up each time.
+        let _ = h.trees_of(project)?
+        return NOTHING
+    }
+    if !parts.is_empty() { fail no_such(method, r) }
+    match method {
+        "get" => (200, "[${std.text.join(["{\"directory\":${ocb.quote(t.dir)}${if t.main { "" } else { ",\"strategy\":\"git\"" }}}" for t in h.trees_of(project)?], ",")}]"),
+        "post" => h.add_tree(project, body)?,
+        "delete" => h.remove_tree_at(project, ocb.text_at(body, "directory"), if body.get_view("force") is .Some(f) { f.as_bool() ?? false } else { false })?,
+        _ => fail no_such(method, r),
+    }
+}
+
+priv fn tree_fault(why: str, force: bool = false) -> Refusal {
+    Refusal { status: 400, tag: "WorktreeError", message: why.clone(), about: "\"name\":\"WorktreeError\",\"data\":{\"message\":${ocb.quote(why)}${if force { ",\"forceRequired\":true" } else { "" }}}," }
+}
+
+/// The worktrees of a project that are there, the main one first. A project is named by its folder.
+fn Hub.trees_of(h: Hub, project: str) -> Vec<Tree> needs { Io } fails { Refusal } {
+    let p = project_of(project)
+    if project.is_empty() || (!(std.sys.Fs.exists(project) ?? false)) { fail missing("Project", "projectID", project) }
+    // A folder without a repository is all there is of it. One without a checkout of its own has only the others.
+    if p.git.is_empty() && !(std.sys.Fs.exists("$project/HEAD") ?? false) { return [Tree { dir: project.clone(), main: true }] }
+    let (code, said, why) = h.git_in(project).git(["worktree", "list", "--porcelain", "-z"])
+    if code != 0 { fail tree_fault(if code == 127 { "git is not installed" } else { ocb.fit(ocb.tidy(why), 300) }) }
+    let out: Vec<Tree> = []
+    let bare = false
+    let first = true
+    for l in nuls(said) {
+        if l == "bare" && out.len() == 1 { bare = true }
+        if !l.starts_with("worktree ") { continue }
+        let real = std.sys.Fs.resolve(l[9..].clone()) ?? { first = false; continue }
+        if is_folder(real) { out.push(Tree { dir: real, main: first }) }
+        first = false
+    }
+    if bare { let _ = std.Vec.remove(mut out, 0) ?? return out }
+    out
+}
+
+/// `POST /api/worktree {projectID, name?, branch?, from?, directory?}`
+fn Hub.add_tree(h: Hub, project: str, body: std.json.Value) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    let _ = h.trees_of(project)?
+    let from = ocb.text_at(body, "from")
+    let source = h.git_in(if from.is_empty() { project.clone() } else { from })
+    if project_of(source.dir).git.is_empty() && !(std.sys.Fs.exists("${source.dir}/HEAD") ?? false) { fail tree_fault("Worktrees need a git repository, and $project has none") }
+    let parent = ocb.text_at(body, "directory")
+    if parent.is_empty() { parent = h.trees_dir(project) }
+    let name = tree_name(ocb.text_at(body, "name"))
+    if name.is_empty() { name = ocb.new_slug(std.sys.Clock.wall().ns.to_u64()) }
+    make_log_dirs(parent) catch { e => fail tree_fault("The folder $parent cannot be made: ${io_text(e)}") }
+    let dir = "$parent/$name"
+    let n: u64 = 1
+    while std.sys.Fs.exists(dir) ?? true {
+        n += 1
+        if n > 10 { fail tree_fault("There is a folder $dir already") }
+        dir = "$parent/$name-$n"
+    }
+    let ref = ocb.text_at(body, "branch").trim().clone()
+    if ref.starts_with("-") { fail tree_fault("There is no branch $ref") }
+    let (code, _, why) = source.git(["worktree", "add", "--detach", "--", dir.clone(), if ref.is_empty() { "HEAD" } else { ref }])
+    if code != 0 { fail tree_fault(if why.is_empty() { "git worktree add failed" } else { ocb.fit(ocb.tidy(why), 300) }) }
+    let real = std.sys.Fs.resolve(dir) ?? dir
+    h.emit("worktree.updated", h.setup.place.root, "", "{\"projectID\":${ocb.quote(project)}}")
+    (200, "{\"directory\":${ocb.quote(real)}}")
+}
+
+/// Where new worktrees of a project go: `worktree.directory` of its settings, or a folder of ocb's own.
+fn Hub.trees_dir(h: Hub, project: str) -> str needs { std.sys.Fs } {
+    let .Some(w) = h.small_for(project).worktree else { return "${h.setup.place.data}/worktree/${hash_of(project)[..6]}" }
+    if w.text == "~" || w.text.starts_with("~/") { return "${h.setup.place.home}${w.text[1..]}" }
+    std.path.normalize(if w.text.starts_with("/") { w.text.clone() } else { "${w.dir}/${w.text}" })
+}
+
+/// A name that can be a folder's, without leading anywhere else.
+priv fn tree_name(name: str) -> str {
+    let out = name.trim().replace("/", "-").replace("\0", "")
+    if out == "." || out == ".." { "" } else { out }
+}
+
+/// `DELETE /api/worktree {projectID, directory, force}`. Without `force` git refuses when something in it is not
+/// committed.
+fn Hub.remove_tree_at(h: Hub, project: str, directory: str, force: bool) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    let real = std.sys.Fs.resolve(directory) ?? directory.clone()
+    let all = h.trees_of(project)?
+    let known = all.find_index({ t => t.dir == real && !t.main }) ?? fail tree_fault("That is no worktree of this project: $directory")
+    let busy = h.state.with { mut s => [l.sid.clone() for l in s.lives] }
+    for sid in busy { if h.info(sid) is .Some(i) && path_within(real, i.directory) { fail tree_fault("A session is working in it") } }
+    let words: Vec<str> = ["worktree", "remove"]
+    if force { words.push("--force") }
+    words.push(all[known].dir.clone())
+    let (code, _, why) = h.git_in(project).git(words)
+    if code != 0 { fail tree_fault(if why.is_empty() { "git worktree remove failed" } else { ocb.fit(ocb.tidy(why), 300) }, !force && (ocb.lower(why).contains("contains modified or untracked files") || ocb.lower(why).contains("is dirty"))) }
+    h.emit("worktree.updated", h.setup.place.root, "", "{\"projectID\":${ocb.quote(project)}}")
+    NOTHING
+}

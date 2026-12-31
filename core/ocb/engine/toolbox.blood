@@ -1,0 +1,152 @@
+namespace engine
+
+// Tools beyond the built-in ones: those of MCP servers and plugins, and the one that starts
+// subagents. Whoever makes them puts them on the table and takes them off again while sessions work.
+// A step offers what is on the table when it starts, and a call finds its tool when it runs.
+
+/// Whose a tool is, which says who runs it.
+@derive(Eq, Show)
+pub enum Maker {
+    Mcp { server: str }
+    Plugin { id: str }
+    Agents
+    /// Built-in ones that come and go with a model or a setting: see `Hub.run_turn_tool`.
+    Turn
+    /// The one for skills: see `Hub.run_words_tool`.
+    Words
+    /// Ours: the program around the engine, see `helm.blood`.
+    Host
+}
+
+pub struct ExtraTool {
+    /// What the model calls it, and what its maker does.
+    pub name: str
+    pub own_name: str
+    pub maker: Maker
+    pub about: str = ""
+    /// A JSON Schema object.
+    pub schema: str = "{\"type\":\"object\",\"properties\":{}}"
+    /// What rules in the settings call it, when that is not its name.
+    pub action: str = ""
+    /// The argument that says what it acts on, for rules about that. Without one a rule is about all of it.
+    pub acts_on: str = ""
+    /// Whether the person is asked before each call that no rule decides.
+    pub asks: bool = true
+    /// Whether it only looks, so that several calls may run at once.
+    pub reads: bool = false
+}
+
+/// A name that both APIs take, as OpenCode makes it of a server's name and a tool's.
+pub fn tool_name(owner: str, name: str) -> str {
+    let clean = sent_name_of(name)
+    if owner.is_empty() { clean } else { "${sent_name_of(owner)}_$clean" }
+}
+
+priv fn sent_name_of(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in name.chars() { out.push_byte(if c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '_' || c == '-') { c.to_u8() } else { '_' }) }
+    out.into_str_lossy()
+}
+
+/// The longest name of a tool that both APIs take.
+priv const TOOL_NAME_MAX: u64 = 64
+/// The most tools one maker can add. Every one of them is sent with every request.
+priv const TOOLS_MAX: u64 = 256
+
+/// Puts all tools of `maker` on the table, in place of those it had. Returns what was left out and why.
+pub fn Hub.set_tools(h: Hub, maker: Maker, tools: Vec<ExtraTool>) -> Vec<str> needs { Parts } {
+    let own = [t.name.clone() for t in Parts.specs()]
+    let refused: Vec<str> = []
+    h.state.with { mut s =>
+        s.tools.retain { t => t.maker != maker }
+        // The same order at every start, or the provider could not use what it has cached.
+        let at: u64 = 0
+        while at < s.tools.len() && std.text.cmp("${s.tools[at].maker}", "$maker") == .Less { at += 1 }
+        let added: u64 = 0
+        for given in tools {
+            let t = ExtraTool { maker: maker.clone(), ..given.clone() }
+            let why = tool_fault(t, own, s.tools)
+            if why.is_empty() && added == TOOLS_MAX { why = "there are more than $TOOLS_MAX" }
+            if !why.is_empty() { refused.push("${t.name}: $why"); continue }
+            s.tools.insert(at + added, t) ?? ()
+            added += 1
+        }
+    }
+    refused
+}
+
+/// Takes all tools of `maker` off the table.
+pub fn Hub.drop_tools(h: Hub, maker: Maker) { h.state.with { mut s => s.tools.retain { t => t.maker != maker } } }
+
+/// Why a tool cannot be offered, or nothing.
+priv fn tool_fault(t: ExtraTool, own: Vec<str>, there: Vec<ExtraTool>) -> str {
+    if t.name.is_empty() || t.name != sent_name_of(t.name) { return "its name holds characters that models cannot use" }
+    if t.name.len() > TOOL_NAME_MAX { return "its name is longer than $TOOL_NAME_MAX characters" }
+    // A plugin can stand in for a built-in tool, as in OpenCode. A server must not.
+    if t.name == "question" || (own.contains(t.name) && !(t.maker is .Plugin { .. })) { return "a built-in tool has that name" }
+    if there.any({ x => x.name == t.name }) { return "another tool has that name" }
+    // It goes into requests as it is.
+    let schema = whole_object(t.schema) ?? return "what it takes is not described by a JSON object"
+    if ocb.text_at(std.json.Value.parse(schema) ?? std.json.Value.Null, "type") != "object" { return "what it takes is not an object" }
+    ""
+}
+
+/// The tool a call is for, unless it is a built-in one.
+pub fn Hub.extra_tool(h: Hub, name: str) -> Option<ExtraTool> {
+    h.state.with { mut s =>
+        for t in s.tools { if t.name == name { return .Some(t.clone()) } }
+        .None
+    }
+}
+
+pub fn ExtraTool.rule_name(t: ExtraTool) -> str { if t.action.is_empty() { t.name.clone() } else { t.action.clone() } }
+
+/// The tools a model is offered: those that the rules leave some use for. The question tool is the
+/// agent's own.
+pub fn Hub.tools_for(h: Hub, rules: Vec<Rule>) -> Vec<ToolSpec> needs { Parts } {
+    let out = Parts.specs()
+    if !out.any({ t => t.name == "question" }) { out.push(ToolSpec { name: "question", about: QUESTION_ABOUT, schema: QUESTION_SCHEMA }) }
+    let extra = h.state.with { mut s => s.tools.clone() }
+    out.retain { t => !is_shut(rules, action_named(t.name)) && !extra.any({ x => x.name == t.name }) }
+    for t in extra { if !is_shut(rules, t.rule_name()) { out.push(ToolSpec { name: t.name.clone(), about: t.about.clone(), schema: t.schema.clone() }) } }
+    out
+}
+
+// --- Permission ---
+
+// --- Running them ---
+
+/// Runs a call of an added tool that was allowed.
+pub fn Hub.run_extra(h: Hub, r: Run, m: Saved, c: Asked, t: ExtraTool, args: std.json.Value, given: Gate) -> Ended needs { Io, Parts } {
+    match t.maker {
+        .Mcp { server } => h.run_mcp_tool(r, m, c, t, server, args),
+        .Plugin { id } => h.run_plugin_tool(r, m, c, t, id, args),
+        .Agents => h.run_agent_tool(r, m, c, t, args),
+        .Turn => h.run_turn_tool(r, m, c, t, args, given),
+        .Words => h.run_words_tool(r, m, c, t, args),
+        .Host => h.run_host_tool(r, c, args),
+    }
+}
+
+/// Tells the screen how far a call is. `metadata` is a JSON object.
+pub fn Hub.progress(h: Hub, r: Run, message: str, call: str, metadata: str) needs { std.sys.Clock, Parts } {
+    h.emit("session.tool.progress", r.place.root, r.sid, step_json(r.sid, message, "\"id\":${ocb.quote(call)},\"metadata\":${hide_keys(metadata, h.keys())}"))
+}
+
+/// What a tool said, short enough for the model. The whole of a longer text is kept in a file, and the
+/// model is told where, as with commands.
+pub fn fit_output(text: str, data: str, room: Room = Room {}) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if text.len() <= room.bytes && text.count("\n") < room.lines { return text.clone() }
+    let kept: Option<str> = (try keep_output(text, data, room)).ok()
+    kept ?? clipped(text, room.bytes)
+}
+
+priv fn keep_output(text: str, data: str, room: Room) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let part = new_output_file(data)?
+    let fd = std.sys.Fs.open(part, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+    let path = "${part[..part.len() - 5]}.out"
+    std.sys.Fs.rename(part, path)?
+    cut_output(path, text.len(), room)?
+}

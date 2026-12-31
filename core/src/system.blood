@@ -1,0 +1,316 @@
+namespace jarvis
+
+/// The few calls that the standard library doesn't have.
+shareable extern service Kernel {
+    fn kill(pid: i32, sig: i32) -> i32 = "kill";
+    @target(os: "macos")
+    fn sysctl(name: std.ffi.CStr, @ptr mut old: [u8], mut size: u64, fresh: Option<std.ffi.Ptr<u8>>, fresh_size: u64) -> i32 = "sysctlbyname";
+    @target(os: "macos")
+    fn host() -> u32 = "mach_host_self";
+    @target(os: "macos")
+    fn host_stats(host: u32, flavor: i32, @ptr mut into: [u8], mut count: u32) -> i32 = "host_statistics64";
+    @target(os: "macos")
+    fn group_pids(group: i32, @ptr mut into: [u8], size: i32) -> i32 = "proc_listpgrppids";
+    @target(os: "macos")
+    fn usage(pid: i32, flavor: i32, @ptr mut into: [u8]) -> i32 = "proc_pid_rusage";
+    @target(os: "macos")
+    fn timebase(@ptr mut into: [u8]) -> i32 = "mach_timebase_info";
+    @target(os: "macos")
+    fn notify_open(name: std.ffi.CStr, mut token: i32) -> u32 = "notify_register_check";
+    @target(os: "macos")
+    fn notify_state(token: i32, mut state: u64) -> u32 = "notify_get_state";
+    fn disk(path: std.ffi.CStr, @ptr mut into: [u8]) -> i32 = "statfs";
+    fn priority(which: i32, who: u32, value: i32) -> i32 = "setpriority";
+}
+
+/// All that the program needs from the computer.
+pub layer World = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Random.Live, std.sys.SystemProcess, std.sys.ProcSys, std.os.Libc, Kernel }
+
+const TERM: i32 = 15
+const KILL: i32 = 9
+const STOP: i32 = if std.os.linux() { 19 } else { 17 }
+const CONT: i32 = if std.os.linux() { 18 } else { 19 }
+
+/// Sends a signal to a process and all in its group. False when there are none.
+pub fn signal_group(pid: i32, sig: i32) -> bool needs { Kernel } { pid > 1 && Kernel.kill(-pid, sig) == 0 }
+
+/// Milliseconds that only grow, and those since 1970.
+pub fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+pub fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// The day here, as "2026-12-31".
+pub fn today() -> str needs { std.sys.Clock } { std.time.format_date((std.time.local(std.sys.Clock.wall()) ?? std.time.utc(std.sys.Clock.wall())).date) }
+
+pub fn weekday() -> str needs { std.sys.Clock } { std.time.weekday_long(std.time.weekday((std.time.local(std.sys.Clock.wall()) ?? std.time.utc(std.sys.Clock.wall())).date)) }
+
+/// Reads a text, or "" when there is none.
+pub fn read_or_empty(path: str) -> str needs { std.sys.Fs } { if (try std.sys.Fs.read(path)).ok() is .Some(b) { std.text.from_utf8_lossy(b) } else { "" } }
+
+/// Adds to a file that only the user can read.
+pub fn append_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// Replaces a file as a whole: a crash leaves either the old one or the new one.
+pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 0o600)?
+    f.write_all(bytes) catch { e => { std.sys.AtomicFile.abort(move f); fail e } }
+    std.sys.AtomicFile.commit(move f)?
+}
+
+pub fn make_private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+// --- What the computer says about processes and memory ---
+//
+// Every number of macOS here was looked up in Apple's published sources (apple-oss-distributions, xnu-12377.121.6):
+// `struct vm_statistics64` and HOST_VM_INFO64 in osfmk/mach/{vm_statistics,host_info}.h, `struct rusage_info_v0` in
+// bsd/sys/resource.h, `struct xsw_usage` in bsd/sys/sysctl.h, `struct statfs` in bsd/sys/mount.h, the pressure levels in
+// bsd/kern/kern_memorystatus_notify.c, the battery's bits in IOKitUser/ps.subproj/IOPowerSourcesPrivate.h, and the names of
+// the thermal levels in Libc/include/libkern/OSThermalNotification.h. None of it has run on a Mac yet.
+
+/// Fields of a file under /proc that come after the name of the program, which may hold spaces.
+priv fn stat_fields(text: str) -> Vec<str> { text[(text.rfind(")") ?? return []) + 1..].trim().split(" ") }
+
+/// Something that tells a process from a later one with the same number, or 0 when there is none.
+pub fn birth_of(pid: i32) -> u64 needs { World } {
+    if std.os.target() is .MacOs {
+        let info: [u8; 96] = [0; 96]
+        if Kernel.usage(pid, 0, mut info) != 0 { return 0 }
+        return std.bytes.load_u64_le(info, 80)
+    }
+    let f = stat_fields(read_or_empty("/proc/$pid/stat"))
+    // A dead child that nobody has asked about yet doesn't count.
+    if f.len() < 20 || f[0] == "Z" { 0 } else { number_of(f[19]) }
+}
+
+/// A process with all that belong to its group.
+@derive(Copy, Eq, Show)
+pub struct Group {
+    pub pid: i32
+    pub mb: u64 = 0
+    /// Its share of the processor since the last reading, in percent of one core.
+    pub cpu: u64 = 0
+    pub processes: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Pressure { Normal, Warning, Critical }
+
+/// What was read in one moment. Memory in MB of 1,048,576 bytes.
+pub struct Readings {
+    pub at: u64 = 0
+    pub total_mb: u64 = 8192
+    /// What programs can get without anything being compressed or swapped.
+    pub available_mb: u64 = 0
+    pub compressed_mb: u64 = 0
+    pub swap_mb: u64 = 0
+    pub pressure: Pressure = .Normal
+    /// The load of all cores together, 0 to 100.
+    pub cpu: u64 = 0
+    pub cores: u64 = 8
+    pub disk_free_mb: u64 = 1_000_000
+    pub battery: bool = false
+    /// 0 is cool, 1 moderate, 2 and more: the Mac slows itself down.
+    pub thermal: u64 = 0
+    pub groups: Vec<Group> = []
+}
+
+/// What has to be remembered between two readings.
+pub struct Sensor {
+    host: u32 = 0
+    page: u64 = 0
+    /// Nanoseconds per tick of the processor times, as a fraction.
+    numer: u64 = 1
+    denom: u64 = 1
+    battery: i32 = -1
+    thermal: i32 = -1
+    busy: u64 = 0
+    all: u64 = 0
+    at: u64 = 0
+    times: Map<i32, u64> = Map.new()
+}
+
+/// macOS keeps the files of running programs in memory, too. So much of it counts as used, because without it every
+/// click reads from the SSD. A choice, not a measurement: to be checked on the Mac.
+const FILES_MB: u64 = 500
+
+const MOST_PIDS: u64 = 1024
+
+/// Reads everything. `groups` are the processes whose groups are of interest, `dir` a folder on the disk to look at.
+pub fn Sensor.read(mut s: Sensor, groups: Vec<i32>, dir: str) -> Readings needs { World } {
+    let r = Readings { at: now_ms() }
+    if std.os.target() is .MacOs { s.read_mac(mut r) } else { s.read_linux(mut r) }
+    r.disk_free_mb = disk_free_mb(dir)
+    let passed = r.at.saturating_sub(s.at)
+    let times: Map<i32, u64> = Map.new()
+    let of = if groups.is_empty() || std.os.macos() { [] } else { linux_groups() }
+    for g in groups {
+        let sum = Group { pid: g }
+        let ns: u64 = 0
+        for pid in s.pids(g, of) {
+            let (mb, time) = s.usage(pid)
+            sum.mb += mb
+            sum.processes += 1
+            ns += time.saturating_sub(s.times.lookup(pid) ?? (if s.at == 0 { time } else { 0 }))
+            times.insert(pid, time)
+        }
+        sum.mb /= 1024
+        if passed > 0 { sum.cpu = ns / 10_000 / passed }
+        r.groups.push(sum)
+    }
+    s.times = times
+    s.at = r.at
+    r
+}
+
+/// Free space for the user of the disk that holds `dir`. When it can't be read, plenty.
+pub fn disk_free_mb(dir: str) -> u64 needs { World } {
+    let b: [u8; 4096] = [0; 4096]
+    let failed = provide { std.mem.Arena } { Kernel.disk(std.ffi.CStr.from_str(dir) ?? c"/", mut b) != 0 }
+    if failed { return 1_000_000 }
+    if std.os.target() is .MacOs { std.bytes.load_u32_le(b, 0).to_u64() * (std.bytes.load_u64_le(b, 24) / 1024) / 1024 }
+    else { std.bytes.load_u64_le(b, 8) * (std.bytes.load_u64_le(b, 32) / 1024) / 1024 }
+}
+
+/// The processes of a group.
+priv fn Sensor.pids(s: Sensor, group: i32, of: Vec<(i32, i32)>) -> Vec<i32> needs { World } {
+    if std.os.target() is .MacOs {
+        let b: [u8; 4096] = [0; 4096]
+        let n = Kernel.group_pids(group, mut b, 4096)
+        let out: Vec<i32> = []
+        for i in 0..std.num.min(n.to_i64(), MOST_PIDS.to_i64()).to_u64() { if n > 0 { out.push(std.bytes.load_u32_le(b, i * 4).to_i32()) } }
+        return out
+    }
+    [x.0 for x in of if x.1 == group]
+}
+
+/// The memory of a process in KB and its processor time in nanoseconds.
+priv fn Sensor.usage(s: Sensor, pid: i32) -> (u64, u64) needs { World } {
+    if std.os.target() is .MacOs {
+        let info: [u8; 96] = [0; 96]
+        if Kernel.usage(pid, 0, mut info) != 0 { return (0, 0) }
+        let ticks = std.bytes.load_u64_le(info, 16) + std.bytes.load_u64_le(info, 24)
+        return (std.bytes.load_u64_le(info, 72) / 1024, ticks / s.denom * s.numer)
+    }
+    let m = read_or_empty("/proc/$pid/statm").split(" ")
+    let f = stat_fields(read_or_empty("/proc/$pid/stat"))
+    if m.len() < 3 || f.len() < 13 { return (0, 0) }
+    // Pages that are shared with others don't come back when it ends.
+    (number_of(m[1]).saturating_sub(number_of(m[2])) * 4, (number_of(f[11]) + number_of(f[12])) * 10_000_000)
+}
+
+priv fn linux_groups() -> Vec<(i32, i32)> needs { World } {
+    let out: Vec<(i32, i32)> = []
+    for e in std.sys.Fs.list("/proc") ?? [] {
+        let pid = number_of(e.name)
+        if pid == 0 { continue }
+        let f = stat_fields(read_or_empty("/proc/$pid/stat"))
+        if f.len() > 2 { out.push((pid.to_i32(), number_of(f[2]).to_i32())) }
+    }
+    out
+}
+
+/// The load since the last call, from counters that only grow.
+priv fn Sensor.load(mut s: Sensor, busy: u64, all: u64) -> u64 {
+    let (b, a) = (busy.saturating_sub(s.busy), all.saturating_sub(s.all))
+    let first = s.all == 0
+    s.busy = busy
+    s.all = all
+    if first || a == 0 { 0 } else { std.num.min(100, b * 100 / a) }
+}
+
+priv fn mac_number(name: std.ffi.CStr) -> u64 needs { World } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let b: [u8; 8] = [0; 8]
+    let size: u64 = 8
+    if Kernel.sysctl(name, mut b, mut size, .None, 0) != 0 { 0 } else { std.bytes.load_u64_le(b, 0) }
+}
+
+priv fn pages_mb(vm: [u8], at: u64, page: u64) -> u64 { std.bytes.load_u32_le(vm, at).to_u64() * page / 1_048_576 }
+
+priv fn Sensor.read_mac(mut s: Sensor, mut r: Readings) needs { World } {
+    if !(std.os.target() is .MacOs) { return }
+    if s.page == 0 {
+        // The right to ask is counted by the kernel each time, so it is fetched only once.
+        s.host = Kernel.host()
+        s.page = std.num.max(4096, mac_number(c"hw.pagesize"))
+        let t: [u8; 8] = [0; 8]
+        if Kernel.timebase(mut t) == 0 && std.bytes.load_u32_le(t, 4) != 0 { s.numer = std.bytes.load_u32_le(t, 0).to_u64(); s.denom = std.bytes.load_u32_le(t, 4).to_u64() }
+        if Kernel.notify_open(c"com.apple.system.powersources.percent", mut s.battery) != 0 { s.battery = -1 }
+        if Kernel.notify_open(c"com.apple.system.thermalpressurelevel", mut s.thermal) != 0 { s.thermal = -1 }
+    }
+    r.total_mb = mac_number(c"hw.memsize") / 1_048_576
+    r.cores = std.num.max(1, mac_number(c"hw.ncpu"))
+    r.pressure = match mac_number(c"kern.memorystatus_vm_pressure_level") { 4 => .Critical, 2 => .Warning, _ => .Normal }
+    let vm: [u8; 160] = [0; 160]
+    let count: u32 = 40
+    if Kernel.host_stats(s.host, 4, mut vm, mut count) == 0 {
+        // free (with what was read ahead) + purgeable + what is only a copy of a file
+        r.available_mb = pages_mb(vm, 0, s.page) + pages_mb(vm, 88, s.page) + pages_mb(vm, 136, s.page).saturating_sub(FILES_MB)
+        r.compressed_mb = pages_mb(vm, 128, s.page)
+    }
+    let swap: [u8; 32] = [0; 32]
+    let size: u64 = 32
+    if Kernel.sysctl(c"vm.swapusage", mut swap, mut size, .None, 0) == 0 { r.swap_mb = std.bytes.load_u64_le(swap, 16) / 1_048_576 }
+    let load: [u8; 16] = [0; 16]
+    let four: u32 = 4
+    if Kernel.host_stats(s.host, 3, mut load, mut four) == 0 {
+        // user, system, idle, nice
+        let t = [std.bytes.load_u32_le(load, i * 4).to_u64() for i in 0..4]
+        r.cpu = s.load(t[0] + t[1] + t[3], t[0] + t[1] + t[2] + t[3])
+    }
+    let bits: u64 = 0
+    if s.battery >= 0 && Kernel.notify_state(s.battery, mut bits) == 0 { r.battery = bits & 0x90000 == 0x80000 }
+    let level: u64 = 0
+    if s.thermal >= 0 && Kernel.notify_state(s.thermal, mut level) == 0 { r.thermal = level }
+}
+
+priv fn line_number(text: str, name: str) -> u64 {
+    let at = text.find(name) ?? return 0
+    let rest = text[at + name.len()..].clone()
+    let words = [w.clone() for w in rest.split("\n")[0].split(" ") if !w.is_empty()]
+    if words.is_empty() { 0 } else { number_of(words[0]) }
+}
+
+priv fn Sensor.read_linux(mut s: Sensor, mut r: Readings) needs { World } {
+    let m = read_or_empty("/proc/meminfo")
+    r.total_mb = line_number(m, "MemTotal:") / 1024
+    r.available_mb = line_number(m, "MemAvailable:") / 1024
+    r.compressed_mb = line_number(m, "Zswap:") / 1024
+    r.swap_mb = line_number(m, "SwapTotal:").saturating_sub(line_number(m, "SwapFree:")) / 1024
+    let stat = read_or_empty("/proc/stat")
+    r.cores = std.num.max(1, [l.clone() for l in stat.split("\n") if l.starts_with("cpu")].len().saturating_sub(1))
+    let t = [number_of(w) for w in stat.split("\n")[0].split(" ") if !w.is_empty() && w != "cpu"]
+    if t.len() >= 8 {
+        let all: u64 = 0
+        for i in 0..8 { all += t[i] }
+        r.cpu = s.load(all - t[3] - t[4], all)
+    }
+    for l in read_or_empty("/proc/pressure/memory").split("\n") {
+        let at = l.find("avg10=") ?? continue
+        let words = l[at + 6..].clone().split(" ")
+        let stalled = std.num.parse_f64(words[0]) ?? 0.0
+        if l.starts_with("full") && stalled > 20.0 { r.pressure = .Critical } else if l.starts_with("some") && stalled > 10.0 && r.pressure == .Normal { r.pressure = .Warning }
+    }
+    for d in std.sys.Fs.list("/sys/class/power_supply") ?? [] { if read_or_empty("/sys/class/power_supply/${d.name}/status").trim() == "Discharging" { r.battery = true } }
+}
+
+/// All processes of a group that run now.
+pub fn group_pids(group: i32) -> Vec<i32> needs { World } { (Sensor {}).pids(group, if std.os.macos() { [] } else { linux_groups() }) }
+
+/// `set_calm` for a whole group. What its members start later inherits it (xnu, osfmk/kern/task_policy.c).
+pub fn calm_group(group: i32, on: bool) needs { World } { for pid in group_pids(group) { set_calm(pid, on) } }
+
+/// Puts a process into the background or back: on a Mac on the slow cores and with slow access to the SSD, which can be
+/// undone at any time. On Linux only a lower priority, which can't.
+pub fn set_calm(pid: i32, on: bool) needs { Kernel } {
+    if std.os.target() is .MacOs { let _ = Kernel.priority(4, pid.to_u32(), if on { 0x1000 } else { 0 }) }
+    else if on { let _ = Kernel.priority(0, pid.to_u32(), 10) }
+}

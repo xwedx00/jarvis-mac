@@ -1,0 +1,238 @@
+namespace engine
+
+// Settings files: JSON that may hold comments and commas after the last entry, and may take values
+// from the environment and from other files.
+
+/// The most of a settings file, or of a file one takes a value from, that is read.
+pub const SETTINGS_MAX: u64 = 1_048_576
+
+/// Where a text in quotes that starts at `from` ends: after its closing quote.
+priv fn after_quoted(b: [u8], from: u64) -> u64 {
+    let i = from + 1
+    while i < b.len() {
+        if b[i] == '\\' { i += 2; continue }
+        if b[i] == '"' { return i + 1 }
+        i += 1
+    }
+    b.len()
+}
+
+/// Where a comment that starts at `at` ends, or `at` itself when none does.
+priv fn after_comment(b: [u8], at: u64) -> u64 {
+    if b[at] != '/' || at + 1 >= b.len() { return at }
+    if b[at + 1] == '/' { return std.bytes.find_byte(b, at, b.len(), '\n') }
+    if b[at + 1] != '*' { return at }
+    let end = std.bytes.find(b, at + 2, b.len(), b"*/")
+    std.num.min(end + 2, b.len())
+}
+
+/// JSON with its comments and its last commas blanked out. Line breaks stay, so that a fault is
+/// still found on the line it is on.
+priv fn plain_json(text: str) -> std.bytes.Bytes {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    // Where the last comma went that nothing has followed yet.
+    let comma: Option<u64> = .None
+    // Whether an entry stands before the next comma.
+    let entry = false
+    let i: u64 = 0
+    while i < b.len() {
+        let end = after_comment(b, i)
+        if end > i {
+            for k in i..end { out.push_byte(if b[k] == '\n' { '\n' } else { ' ' }) }
+            i = end
+            continue
+        }
+        let c = b[i]
+        if c == '"' {
+            comma = .None
+            entry = true
+            let stop = std.num.min(after_quoted(b, i), b.len())
+            out.push_bytes(b[i..stop])
+            i = stop
+            continue
+        }
+        if (c == '}' || c == ']') && comma is .Some(at) {
+            let there = out.slice_mut(at, at + 1)
+            there[0] = ' '
+        }
+        if c == ',' && entry { comma = .Some(out.len()) } else if !(c is ' ' | '\t' | '\n' | '\r') { comma = .None }
+        if !(c is ' ' | '\t' | '\n' | '\r') { entry = !(c is ',' | '{' | '[') }
+        out.push_byte(c)
+        i += 1
+    }
+    out
+}
+
+/// The value of a settings file, or `None` when it is no JSON.
+pub fn read_jsonc(text: str) -> Option<std.json.Value> {
+    let from: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    let clean = plain_json(text[from..])
+    (try std.json.Value.parse_bytes(clean.view_of())).ok()
+}
+
+/// The line on which a settings file stops being JSON, for telling a person. Never what is there: it
+/// could be a key.
+pub fn fault_line(text: str) -> u64 {
+    let clean = plain_json(text)
+    let read: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(clean.view_of())
+    let .Err(e) = read else { return 0 }
+    1 + std.bytes.count_byte(clean.view_of()[..std.num.min(e.at, clean.len())], '\n')
+}
+
+/// What the values of a settings file may be taken from. A project that nobody has allowed gets
+/// nothing, so that it cannot send a key or a private file to somebody by naming it.
+pub struct Sources {
+    pub env: view std.sys.EnvMap
+    /// The directory of the settings file, which relative paths start at.
+    pub dir: str
+    pub home: str
+    pub fill: Fill = .Nothing
+    /// The project's repository, which its own files are in.
+    pub top: str = ""
+}
+
+/// Which values are put in.
+@derive(Copy, Eq)
+pub enum Fill {
+    Nothing
+    /// Only what is in files of the project itself. The others stay as they are written.
+    Theirs
+    All
+}
+
+/// Whether a file belongs to the project, wherever a link of that name leads.
+pub fn Sources.is_theirs(s: Sources, path: str) -> bool needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) ?? path.clone()
+    path_within(s.top, real) || path_within(s.dir, real)
+}
+
+/// What was put in for `{env:…}` and `{file:…}`.
+pub struct Taken {
+    /// The names of the variables, and all values but those of no more than three letters.
+    pub names: Vec<str> = []
+    pub values: Vec<str> = []
+    /// What stood there, as it was written, also when it was left out because the project may not have it.
+    pub marks: Vec<str> = []
+    /// The files read for that. Each is read once, so that it is the same text wherever it counts.
+    pub texts: Vec<(str, Option<str>)> = []
+}
+
+/// A text with its `{env:NAME}` and `{file:PATH}` replaced. What is not there becomes nothing, as in
+/// OpenCode. A value is put in as it is and never looked through again.
+priv fn filled(text: str, s: Sources, mut taken: Taken) -> str needs { std.sys.Fs } {
+    if !text.contains("{env:") && !text.contains("{file:") { return text.clone() }
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let open = text.find_from("{", at) ?? text.len()
+        out.push(text[at..open])
+        if open == text.len() { break }
+        let rest: view str = text[open..]
+        let is_env = rest.starts_with("{env:")
+        let end = if is_env { text.find_from("}", open) ?? text.len() } else { file_end(text, open) }
+        if (!is_env && !rest.starts_with("{file:")) || end == text.len() {
+            out.push("{")
+            at = open + 1
+            continue
+        }
+        at = end + 1
+        let name = text[open + (if is_env { 5 } else { 6 })..end].clone()
+        let mark = text[open..end + 1].clone()
+        if !taken.marks.contains(mark) { taken.marks.push(mark.clone()) }
+        if s.fill == .Nothing { continue }
+        let path = if is_env { "" } else { file_meant(name, s, mut taken) }
+        if s.fill == .Theirs && (is_env || !s.is_theirs(path)) { out.push(mark); continue }
+        let value = if is_env { from_env(name, s, mut taken) } else { taken.text_at(path) ?? "" }
+        if value.len() > 3 && !is_everyday(name) && !taken.values.contains(value) { taken.values.push(value.clone()) }
+        out.push(value)
+    }
+    out
+}
+
+/// Where a `{file:…}` that starts at `open` ends. Its path may hold `{env:…}`.
+priv fn file_end(text: str, open: u64) -> u64 {
+    let at = open + 1
+    while true {
+        let close = text.find_from("}", at) ?? return text.len()
+        let inner = text.find_from("{env:", at) ?? text.len()
+        if inner > close { return close }
+        at = close + 1
+    }
+    text.len()
+}
+
+priv fn from_env(name: str, s: Sources, mut taken: Taken) -> str {
+    if !taken.names.contains(name) { taken.names.push(name.clone()) }
+    s.env.get(name) ?? ""
+}
+
+/// The path of the file that a `{file:…}` means.
+pub fn file_meant(name: str, s: Sources, mut taken: Taken) -> str {
+    let path = name.clone()
+    while (try path.find("{env:")).ok() is .Some(from) {
+        let to = path.find_from("}", from) ?? return ""
+        path = "${path[..from]}${from_env(path[from + 5..to].clone(), s, mut taken)}${path[to + 1..]}"
+    }
+    if path == "~" || path.starts_with("~/") { "${s.home}${path[1..]}" } else if path.starts_with("/") { path } else { "${s.dir}/$path" }
+}
+
+/// What is in a file, without the space around it. `None` when it cannot be read.
+pub fn Taken.text_at(mut taken: Taken, path: str) -> Option<str> needs { std.sys.Fs } {
+    for t in taken.texts { if t.0 == path { return t.1.clone() } }
+    let text: Option<str> = if read_small(path) is .Some(x) { .Some(x.trim().clone()) } else { .None }
+    taken.texts.push((path.clone(), text.clone()))
+    text
+}
+
+/// The text of a file of a sensible size, also through a link, as many keep their settings. A pipe or a
+/// device would never end, so it is not even opened.
+pub fn read_small(path: str) -> Option<str> needs { std.sys.Fs } {
+    // Following a name to its end takes a look at each folder in it, and most of these files are not there.
+    let real = path.clone()
+    let st = std.sys.Fs.stat(real) ?? return .None
+    if st.kind is .Symlink { real = std.sys.Fs.resolve(path) ?? return .None; st = std.sys.Fs.stat(real) ?? return .None }
+    if !(st.kind is .File) || st.len > SETTINGS_MAX { return .None }
+    let bytes = std.sys.Fs.read(real) ?? return .None
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+/// A value with the texts in it filled in. The names of its fields stay as they are.
+pub fn fill_values(v: std.json.Value, s: Sources, mut taken: Taken) -> std.json.Value needs { std.sys.Fs } {
+    match v {
+        .Str(text) => .Str(filled(text, s, mut taken)),
+        .List { .. } => {
+            let items: buf<std.json.Value> = std.buf.new()
+            for i in 0..v.len() { if v.at_view(i) is .Some(x) { items.push(fill_values(x, s, mut taken)) } }
+            .List { items }
+        },
+        .Object { keys, .. } => {
+            let out = std.json.object()
+            for k in names_in(keys.view_of()) { if v.get_view(k) is .Some(x) { out.push(k, fill_values(x, s, mut taken)) } }
+            out.finish()
+        },
+        _ => v.clone(),
+    }
+}
+
+/// The names in an object, each once: of a name written twice the last value counts.
+priv fn names_in(keys: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in keys { if !out.contains(k) { out.push(k.clone()) } }
+    out
+}
+
+/// The fields of an object, in the order they are written.
+pub fn fields_of(v: std.json.Value) -> Vec<str> { if v is .Object { keys, .. } { names_in(keys.view_of()) } else { [] } }
+
+/// `under` with what `over` says on top. Objects are merged field by field, anything else is replaced.
+pub fn merged(under: std.json.Value, over: std.json.Value) -> std.json.Value {
+    if !under.is_object() || !over.is_object() { return over.clone() }
+    let out = std.json.object()
+    for k in fields_of(under) {
+        let .Some(old) = under.get_view(k) else { continue }
+        if over.get_view(k) is .Some(new) { out.push(k, merged(old, new)) } else { out.push(k, old) }
+    }
+    for k in fields_of(over) { if under.get_view(k).is_none() && over.get_view(k) is .Some(new) { out.push(k, new) } }
+    out.finish()
+}

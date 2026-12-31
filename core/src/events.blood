@@ -1,0 +1,54 @@
+namespace jarvis
+
+// What the screen is told. The newest events stay in memory, so that a screen that was away can catch up.
+
+priv struct Told { pub seq: u64, pub frame: str }
+
+pub struct Events {
+    pub seq: u64
+    /// Written for the open screens, and not sent yet.
+    pub fresh: std.bytes.Bytes = std.bytes.Bytes.new()
+    kept: Vec<Told> = []
+    kept_bytes: u64 = 0
+}
+
+const KEPT_BYTES: u64 = 400_000
+
+/// `start` has to be higher than all numbers of earlier runs, or a screen could miss events after a restart.
+pub fn Events.new(start: u64) -> Events { Events { seq: start } }
+
+priv fn frame(seq: u64, at: u64, kind: str, fields: str) -> str {
+    "id: $seq\ndata: {\"seq\":$seq,\"at\":${seconds(at)},\"type\":\"$kind\"${if fields.is_empty() { "" } else { "," }}$fields}\n\n"
+}
+
+pub fn Events.tell(mut e: Events, at: u64, kind: str, fields: str) {
+    e.seq += 1
+    let f = frame(e.seq, at, kind, fields)
+    e.fresh.push_str(f)
+    e.kept_bytes += f.len()
+    e.kept.push(Told { seq: e.seq, frame: f })
+    if e.kept_bytes > KEPT_BYTES {
+        let half = e.kept.len() / 2
+        let old = std.mem.replace(mut e.kept, [])
+        let i: u64 = 0
+        e.kept_bytes = 0
+        for t in move old { if i >= half { e.kept_bytes += t.frame.len(); e.kept.push(move t) }; i += 1 }
+    }
+}
+
+/// Tells something that is worth nothing a moment later, like loudness.
+pub fn Events.tell_now(mut e: Events, at: u64, kind: str, fields: str) {
+    e.seq += 1
+    e.fresh.push_str(frame(e.seq, at, kind, fields))
+}
+
+/// All events after `since`, or nothing when some of them are gone.
+pub fn Events.after(e: Events, since: u64) -> Option<str> {
+    if e.kept.is_empty() || since > e.seq || since + 1 < e.kept[0].seq { return .None }
+    let out = ""
+    for t in e.kept { if t.seq > since { out.push(t.frame) } }
+    .Some(out)
+}
+
+/// `hello` for one screen. It has the number of the last event, because it holds everything up to there.
+pub fn Events.hello(e: Events, at: u64, fields: str) -> str { frame(e.seq, at, "hello", fields) }

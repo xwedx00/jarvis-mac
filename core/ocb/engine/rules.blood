@@ -1,0 +1,549 @@
+namespace engine
+
+// Permission rules: what the settings and an agent say about using a tool. The last rule that
+// matches counts, as in OpenCode. Where no rule says anything, the person is asked.
+
+@derive(Copy, Eq, Show)
+pub enum Effect { Allow, Ask, Deny }
+
+/// `resource` is a path, a command, or `*` for tools that act on nothing in particular. In both
+/// texts `*` stands for any text and `?` for one character.
+@derive(Eq, Show)
+pub struct Rule {
+    pub action: str
+    pub resource: str
+    pub effect: Effect
+    /// Whether it is from a project that nobody has allowed. Such rules only take something away: what they
+    /// ask about can still be forbidden by the others.
+    pub guest: bool = false
+    /// Whether the settings say it about this very agent, and not about all of them.
+    pub named: bool = false
+}
+
+pub fn effect_of(word: str) -> Option<Effect> {
+    match word { "allow" => .Some(.Allow), "ask" => .Some(.Ask), "deny" => .Some(.Deny), _ => .None }
+}
+
+/// The action that rules name for a tool. Older settings use the tools' older names.
+pub fn action_named(name: str) -> str {
+    match name {
+        "write" | "patch" | "apply_patch" => "edit",
+        "task" => "subagent",
+        "bash" => "shell",
+        _ => name.clone(),
+    }
+}
+
+/// Whether a text fits a pattern. One that ends in ` *` also fits without anything after it, so
+/// that `git diff *` covers `git diff`.
+pub fn fits(text: str, pattern: str, any_case: bool) -> bool {
+    if any_case && !(text.is_ascii() && pattern.is_ascii()) && fits(name_form(text), name_form(pattern), false) { return true }
+    fits_whole(text, pattern, any_case) || (pattern.ends_with(" *") && fits_whole(text, pattern[..pattern.len() - 2].clone(), any_case))
+}
+
+/// A `\` is taken for a `/`, as in OpenCode.
+priv fn same_letter(a: u8, b: u8, any_case: bool) -> bool { a == b || (any_case && std.text.ascii_lower(a) == std.text.ascii_lower(b)) || (a is '\\' | '/' && b is '\\' | '/') }
+
+priv fn fits_whole(text: str, pattern: str, any_case: bool) -> bool {
+    let t: [u8] = text
+    let p: [u8] = pattern
+    let (i, k): (u64, u64) = (0, 0)
+    // The last `*`, and how much of the text it stands for so far.
+    let star: Option<(u64, u64)> = .None
+    while i < t.len() {
+        if k < p.len() && p[k] == '*' {
+            star = .Some((k, i))
+            k += 1
+            continue
+        }
+        if k < p.len() && p[k] == '?' {
+            i += std.text.decode_char(text, i).len
+            k += 1
+            continue
+        }
+        if k < p.len() && same_letter(t[i], p[k], any_case) {
+            i += 1
+            k += 1
+            continue
+        }
+        let .Some((at, from)) = star else { return false }
+        // On whole characters, or a `?` after it would start in the middle of one.
+        let next = from + std.text.decode_char(text, from).len
+        star = .Some((at, next))
+        i = next
+        k = at + 1
+    }
+    while k < p.len() && p[k] == '*' { k += 1 }
+    k == p.len()
+}
+
+/// Marks that belong to the letter before them.
+fn is_mark(c: u32) -> bool {
+    (c >= 0x300 && c < 0x370) || (c >= 0x483 && c < 0x488) || (c >= 0x591 && c < 0x5C8) || (c >= 0x610 && c < 0x61B) || (c >= 0x64B && c < 0x671) || (c >= 0x6D6 && c < 0x6EE)
+        || (c >= 0x93C && c < 0x94E) || (c >= 0x1AB0 && c < 0x1B00) || (c >= 0x1DC0 && c < 0x1E00) || (c >= 0x20D0 && c < 0x2100) || c is 0x3099 | 0x309A || (c >= 0xFE20 && c < 0xFE30)
+}
+
+/// The name of a file in the one form that all names of it come to: macOS opens `École` as `école` too, and with its
+/// accent as a letter of its own.
+pub fn name_form(name: str) -> str {
+    let out = ""
+    let marks: Vec<u32> = []
+    for letter in name.chars() {
+        let c: u32 = letter
+        let more: Vec<u32> = []
+        if c >= 0xAC00 && c < 0xD7A4 {
+            // Korean syllables have their letters in their number.
+            let n = c - 0xAC00
+            more = [0x1100 + n / 588, 0x1161 + n % 588 / 28]
+            if n % 28 > 0 { more.push(0x11A7 + n % 28) }
+        } else if c >= 128 && (try LETTERS.find(" ${std.text.from_scalar(c)}")) is .Ok(at) {
+            let from = at + 1 + std.text.from_scalar(c).len()
+            for x in LETTERS[from..LETTERS.find_from(" ", from) ?? LETTERS.len()].chars() { let n: u32 = x; more.push(n) }
+        } else { let n: u32 = std.text.fold_char(letter); more.push(n) }
+        for x in more {
+            if is_mark(x) { marks.push(x); continue }
+            push_marks(mut out, mut marks)
+            out.push(std.text.from_scalar(x))
+        }
+    }
+    push_marks(mut out, mut marks)
+    out
+}
+
+/// Several marks of one letter mean the same in any order.
+priv fn push_marks(mut out: str, mut marks: Vec<u32>) {
+    if marks.is_empty() { return }
+    marks.sort()
+    for m in marks { out.push(std.text.from_scalar(m)) }
+    marks.clear()
+}
+
+/// Whether a command fits a pattern that forbids some. macOS starts `rm` for `RM` too.
+priv fn fits_command(text: str, pattern: str) -> bool { fits(text, pattern, false) || fits(small_program(text), small_program(pattern), false) }
+
+/// A command with the name of its program in small letters.
+priv fn small_program(line: str) -> str { let end = line.skip_bytes(0, { b => b != ' ' }); "${ocb.lower(line[..end])}${line[end..]}" }
+
+/// macOS opens `.ENV` as `.env`, so a rule about a path must hold for both.
+priv fn is_about_paths(action: str) -> bool { action is "read" | "edit" | "external_directory" }
+
+priv fn is_any(pattern: str) -> bool {
+    for i in 0..pattern.len() { if pattern.byte(i) != '*' && pattern.byte(i) != ' ' { return false } }
+    pattern.starts_with("*")
+}
+
+// --- What every agent starts with ---
+
+priv fn rule(action: str, resource: str, effect: Effect) -> Rule { Rule { action: action.clone(), resource: resource.clone(), effect } }
+
+/// The rules that every agent has before those of the settings. Only files that usually hold keys are asked for.
+pub fn usual_rules() -> Vec<Rule> { [rule("*", "*", .Allow), rule("read", "*.env", .Ask), rule("read", "*.env.*", .Ask), rule("read", "*.env.example", .Allow)] }
+
+/// The folder that Plan may write to.
+pub fn plan_folder(home: str) -> str { "$home/.opencode/plan" }
+
+/// The rules of the agents that are always there, as in OpenCode.
+pub fn built_in_rules(agent: str, home: str) -> Vec<Rule> {
+    let out = usual_rules()
+    match agent {
+        "build" => out.push(rule("question", "*", .Allow)),
+        "plan" => for r in [rule("question", "*", .Allow), rule("edit", "*", .Deny), rule("edit", "${plan_folder(home)}/*", .Allow)] { out.push(r.clone()) },
+        "general" => out.push(rule("question", "*", .Deny)),
+        "explore" => {
+            out.push(rule("*", "*", .Deny))
+            for a in ["shell", "grep", "glob", "webfetch", "websearch"] { out.push(rule(a, "*", .Allow)) }
+            for r in usual_rules() { out.push(Rule { action: "read", ..r.clone() }) }
+            out.push(rule("subagent", "*", .Deny))
+            out.push(rule("external_directory", "*", .Allow))
+        },
+        _ => {},
+    }
+    out
+}
+
+// --- Weighing them ---
+
+/// Something a call does that rules can be about.
+@derive(Eq, Show)
+pub struct Want {
+    pub action: str
+    /// Each thing it acts on, by every name it goes by. The first is what the person is shown.
+    pub on: Vec<Vec<str>>
+    /// What "Always allow" saves, or nothing when that is not offered.
+    pub save: Vec<str> = []
+    /// Other names that a rule can have been meant for, such as that of a link to a file. One that forbids or asks
+    /// holds for them too, unless it is about everything.
+    pub also: Vec<Vec<str>> = []
+    /// Whether it only matters that this is not forbidden.
+    pub only_denied: bool = false
+    /// For commands: the whole line they are from.
+    pub line: str = ""
+}
+
+pub fn Want.on_anything(action: str) -> Want { Want { action: action.clone(), on: [["*"]], save: ["*"] } }
+
+/// The rule for this action and thing, which goes by any of `names`: the last one, or the last one of a
+/// project that nobody has allowed when that is stricter.
+priv fn rule_for(rules: Vec<Rule>, action: str, names: Vec<str>) -> Option<Rule> {
+    let own = last_rule(rules, false, action, names)
+    let .Some(theirs) = last_rule(rules, true, action, names) else { return own }
+    if own is .Some(r) && (r.effect == .Deny || (r.effect == .Ask && theirs.effect != .Deny)) { own } else { .Some(theirs) }
+}
+
+priv fn last_rule(rules: Vec<Rule>, guest: bool, action: str, names: Vec<str>) -> Option<Rule> {
+    let i = rules.len()
+    while i > 0 {
+        i -= 1
+        let r = rules[i]
+        if r.guest != guest || !fits(action, r.action, false) { continue }
+        for n in names { if if action == "shell" && r.effect != .Allow { fits_command(n, r.resource) } else { fits(n, r.resource, is_about_paths(action)) } { return .Some(r.clone()) } }
+    }
+    .None
+}
+
+priv fn effect_for(rules: Vec<Rule>, action: str, names: Vec<str>) -> Option<Effect> {
+    if rule_for(rules, action, names) is .Some(r) { .Some(r.effect) } else { .None }
+}
+
+/// The commands in a line, cut wherever a shell may begin another one. What stands in quotes is left whole
+/// where it surely is only text. Otherwise it is cut there as well, which gives pieces that no rule
+/// allows, and never hides one.
+priv fn commands_in(line: str) -> Vec<str> {
+    let texts = texts_in(line) ?? []
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i <= line.len() {
+        if texts.find_index({ t => t.0 == i }) is .Some(k) { i = texts[k].1; continue }
+        if i == line.len() || line.byte(i) is ';' | '&' | '|' | '\n' | '\r' | '(' | ')' | '{' | '}' | '`' {
+            let part = after_shell_words(line[from..i].trim().clone())
+            if !part.is_empty() { out.push(part) }
+            from = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// A command without the words of the shell in front of it, as in `do rm b` or `! rm b`. Nothing when there
+/// are only such words. What a loop goes through is no command.
+priv fn after_shell_words(part: str) -> str {
+    let rest = part.clone()
+    while true {
+        let end = rest.skip_bytes(0, { b => b != ' ' && b != '\t' })
+        let word = rest[..end].clone()
+        if word is "done" | "fi" | "esac" || (word is "for" | "select" && rest.contains(" in ")) { return "" }
+        if !(word is "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "!") { return rest }
+        rest = rest[end..].trim().clone()
+    }
+    rest
+}
+
+/// Programs that run a text they are given, or start another program that may.
+priv const RUN_TEXT: str = " eval sh bash zsh dash ksh csh tcsh fish source . exec command builtin env xargs parallel ssh su sudo doas watch trap alias nohup nice timeout time coproc script expect osascript find awk perl python python3 ruby node bun deno php "
+
+/// Whether a word outside of quotes, or one that is all there is in quotes, names such a program.
+priv fn runs_text(text: str) -> bool {
+    let word = ""
+    for c in "$text ".chars() {
+        if c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c is '.' | '_' | '-') { word.push(std.text.from_scalar(c)); continue }
+        if !word.is_empty() && RUN_TEXT.contains(" $word ") { return true }
+        word = ""
+    }
+    false
+}
+
+/// Where a line has texts in quotes, each from its first quote to behind its last. `None` when that is not
+/// sure: when a quote is left open, when something in the line runs text, or with what has quotes that mean
+/// nothing, such as a comment.
+priv fn texts_in(line: str) -> Option<Vec<(u64, u64)>> {
+    let b: [u8] = line
+    let out: Vec<(u64, u64)> = []
+    if line.contains("<<") || line.contains("$$'") { return .None }
+    let plain = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' { i += 2; continue }
+        if b[i] == '#' && (i == 0 || b[i - 1] is ' ' | '\t' | '\n' | ';' | '&' | '|' | '(') { return .None }
+        if !(b[i] is '\'' | '"') { i += 1; continue }
+        let end = i + 1
+        while end < b.len() && b[end] != b[i] {
+            // In these a shell still puts in what a command says.
+            if b[i] == '"' && (b[end] == '`' || (b[end] == '$' && end + 1 < b.len() && b[end + 1] is '(' | '{')) { return .None }
+            end += if b[i] == '"' && b[end] == '\\' { 2 } else { 1 }
+        }
+        if end >= b.len() { return .None }
+        let said = line[i + 1..end].clone()
+        if !said.contains(" ") && runs_text(said) { return .None }
+        plain.push("${line[from..i]} ")
+        out.push((i, end + 1))
+        from = end + 1
+        i = from
+    }
+    plain.push(line[std.num.min(from, line.len())..])
+    if runs_text(plain) { .None } else { .Some(out) }
+}
+
+/// Programs that start another one, whose name follows their options.
+priv const STARTERS: str = " command builtin exec nohup time nice ionice sudo doas env xargs timeout noglob nocorrect setsid caffeinate stdbuf watch parallel arch busybox "
+/// How deep commands that start commands are looked into.
+priv const STARTS_DEEP: u64 = 6
+
+/// Every way to read a command that a rule against some command can be meant for: without its quotes, without the
+/// folder of the program, and what it starts in turn, as in `sudo rm x`, `sh -c 'rm x'` and `find -exec rm`.
+priv fn other_readings(words: Vec<str>, deep: u64, mut out: Vec<Vec<str>>) {
+    if words.is_empty() || deep == 0 { return }
+    let text = std.text.join(words, " ")
+    let name = leaf_of(words[0])
+    let short = if name == words[0] { text.clone() } else { "$name${text[words[0].len()..]}" }
+    out.push([text, short])
+    let rest = words.slice(1, words.len())
+    if name is "eval" | "trap" | "watch" { readings_in(if name == "trap" && !rest.is_empty() { rest[0].clone() } else { std.text.join(rest, " ") }, deep - 1, mut out) }
+    if name is "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "su" {
+        if rest.find_index({ w => w.starts_with("-") && !w.starts_with("--") && w.contains("c") }) is .Some(i) && i + 1 < rest.len() { readings_in(rest[i + 1], deep - 1, mut out) }
+    }
+    if name is "find" | "fd" { for i in 0..rest.len() { if rest[i] is "-exec" | "-execdir" | "-ok" | "-okdir" | "-x" | "-X" { other_readings(rest.slice(i + 1, rest.len()), deep - 1, mut out) } } }
+    if !STARTERS.contains(" $name ") { return }
+    for i in 0..rest.len() {
+        if rest[i] == "!" || rest[i].starts_with("-") || rest[i].contains("=") || rest[i].is_empty() || std.text.is_ascii_digit(rest[i].byte(0)) { continue }
+        other_readings(rest.slice(i, rest.len()), deep - 1, mut out)
+        // What follows an option can be its value, and the program comes after that.
+        if i == 0 || !(rest[i - 1] == "!" || rest[i - 1].starts_with("-")) { return }
+    }
+}
+
+/// The same for every command in a line.
+priv fn readings_in(line: str, deep: u64, mut out: Vec<Vec<str>>) {
+    for p in read_line(line).parts { other_readings(p.words, deep, mut out) }
+    for piece in commands_in(line) { out.push([piece.clone()]) }
+}
+
+/// Every effect that using a tool can have, by the rules of a project that nobody has allowed or by the
+/// others. Asking is among them unless a rule covers everything.
+priv fn reach(rules: Vec<Rule>, action: str, guest: bool) -> Vec<Effect> {
+    let out: Vec<Effect> = [.Ask]
+    for r in rules {
+        if r.guest != guest || !fits(action, r.action, false) { continue }
+        if is_any(r.resource) { out.clear() }
+        if !out.contains(r.effect) { out.push(r.effect) }
+    }
+    out
+}
+
+/// Whether nothing at all can be done with a tool, so that the model need not hear of it.
+pub fn is_shut(rules: Vec<Rule>, action: str) -> bool { reach(rules, action, false) == [Effect.Deny] || reach(rules, action, true) == [Effect.Deny] }
+
+/// Why a rule against some command keeps this line from being run, or nothing: nobody can tell what is in it.
+priv fn unsure_line(rules: Vec<Rule>, w: Want) -> str {
+    if w.line.is_empty() || !(reach(rules, w.action, false).contains(.Deny) || reach(rules, w.action, true).contains(.Deny)) { return "" }
+    let l = read_line(w.line)
+    let why = if !l.odd.is_empty() { l.odd.clone() } else if l.parts.any({ p => !p.named }) { "dynamic-command-name" } else { return "" }
+    "Portable shell scanner cannot analyze command: $why. A shell deny rule is configured and the command cannot be checked against it; rewrite it without eval or other dynamic execution."
+}
+
+/// What the rules say about something a call wants, all of it together. `None` when they leave some
+/// of it open.
+pub fn word_on(rules: Vec<Rule>, w: Want) -> Option<Effect> {
+    let out: Option<Effect> = .Some(.Allow)
+    for names in w.on {
+        let says = effect_for(rules, w.action, names)
+        if says == .Some(.Deny) { return says }
+        if says == .Some(.Ask) { out = says } else if says.is_none() && out != .Some(.Ask) { out = .None }
+    }
+    let also = w.also.clone()
+    // Most people have no rule about some command, and then there is nothing to look for.
+    if !w.line.is_empty() && rules.any({ r => r.effect != .Allow && fits(w.action, r.action, false) }) { also.push([w.line.clone()]); readings_in(w.line, STARTS_DEEP, mut also) }
+    for names in also {
+        let .Some(r) = rule_for(rules, w.action, names) else { continue }
+        // One about everything was weighed already.
+        if is_any(r.resource) { continue }
+        if r.effect == .Deny { return .Some(.Deny) }
+        if r.effect == .Ask { out = .Some(.Ask) }
+    }
+    if w.only_denied { .Some(.Allow) } else { out }
+}
+
+/// What the rules make of a call.
+@derive(Eq, Show)
+pub enum Judged {
+    /// The person has to be asked for this.
+    Asks { gate: Gate }
+    Free
+    Refused { why: str }
+}
+
+/// Weighs everything a call wants against the rules. What is forbidden is refused before anything is asked. The
+/// others are asked for one after the other, each with the question that `asking` makes for it.
+pub fn judge(rules: Vec<Rule>, wants: Vec<Want>, asking: (Want) -> Gate) -> Judged {
+    for w in wants {
+        if word_on(rules, w) == .Some(.Deny) { return .Refused { why: "Permission denied: ${w.action}" } }
+        let why = unsure_line(rules, w)
+        if !why.is_empty() { return .Refused { why } }
+    }
+    let gates: Vec<Gate> = []
+    for w in wants {
+        if word_on(rules, w) == .Some(.Allow) { continue }
+        let some = [names.clone() for names in w.on if effect_for(rules, w.action, names) != .Some(.Allow)]
+        gates.push(Gate { open: if some.is_empty() { w.on.clone() } else { some }, ..asking(w) })
+    }
+    if gates.is_empty() { return .Free }
+    .Asks { gate: Gate { then: gates.slice(1, gates.len()), ..gates[0].clone() } }
+}
+
+// --- What the built-in tools want ---
+
+/// Every name that a path goes by in rules: from the project, whole, and from the home folder as it is written.
+priv fn path_names(p: ToolPath, place: Place) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = [p.shown.clone()]
+    if p.real != p.shown { out.push(p.real.clone()) }
+    if part_below(p.real, place.home) is .Some(rest) {
+        let from_home = if rest.is_empty() { place.home.clone() } else { "${place.home}/$rest" }
+        if !out.contains(from_home) { out.push(from_home) }
+    }
+    out
+}
+
+/// The names of the link that a path goes through, when it does.
+priv fn link_names(p: ToolPath, place: Place) -> Vec<Vec<str>> {
+    if p.full == p.real || p.full.is_empty() { return [] }
+    [[if path_within(place.root, p.full) { rest_after(p.full, place.root.len()) } else { p.full.clone() }, p.full.clone()]]
+}
+
+priv fn path_wants(action: str, p: ToolPath, place: Place) -> Vec<Want> needs { std.sys.Fs } {
+    let here = Want { action: action.clone(), on: [path_names(p, place)], save: ["*"], also: link_names(p, place) }
+    if p.inside { [here] } else { [outside_want(p, place), here] }
+}
+
+/// The wish to go to a file or folder outside the project. It is about the folder, written as `FOLDER/*`. "Always
+/// allow" is for all of the project that this folder belongs to.
+priv fn outside_want(p: ToolPath, place: Place) -> Want needs { std.sys.Fs } {
+    let folder = if is_folder(p.real) { p.real.clone() } else { folder_of(p.real) }
+    let all = if folder == "/" { "/*" } else { "$folder/*" }
+    let names: Vec<str> = [all.clone()]
+    if part_below(folder, place.home) is .Some(rest) { names.push(if rest.is_empty() { "${place.home}/*" } else { "${place.home}/$rest/*" }) }
+    let project = project_of(folder)
+    let save = if project.git.is_empty() || project.top == "/" { all } else { "${project.top}/*" }
+    let also = link_names(p, place)
+    also.push(path_names(p, place))
+    Want { action: "external_directory", on: [names], save: [save], also }
+}
+
+/// What a command line does: each command in it, and the folders outside the project that it goes to. `dir` is where
+/// it starts.
+pub fn shell_wants(line: str, dir: str, place: Place) -> Vec<Want> needs { std.sys.Fs } {
+    let l = read_line(line)
+    if !l.odd.is_empty() {
+        // It may go anywhere, so only a rule for every folder settles that, and nothing is offered for good.
+        return [Want { action: "external_directory", on: [["*"]], also: [[to.clone()] for to in outside_folders(folders_gone_to(line), dir, place)] }, line_want(line, l)]
+    }
+    let out: Vec<Want> = []
+    let outside = Want { action: "external_directory", on: [] }
+    let folders: Vec<str> = [dir.clone()]
+    folders.append_cloned(l.folders)
+    for to in folders {
+        let p = locate_path(from_folder(dir, to), place) ?? continue
+        if p.inside { continue }
+        let w = outside_want(p, place)
+        outside.also.append_cloned(w.also)
+        if outside.on.contains(w.on[0]) { continue }
+        outside.on.push(w.on[0].clone())
+        outside.save.push(w.save[0].clone())
+    }
+    if !outside.on.is_empty() { out.push(outside) }
+    if !l.parts.is_empty() { out.push(line_want(line, l)) }
+    out
+}
+
+/// What a line wants to run: each command in it, or all of it when it cannot be taken apart.
+priv fn line_want(line: str, l: ShellLine) -> Want {
+    if !l.odd.is_empty() { return Want { action: "shell", on: [[line.clone()]], line: line.clone() } }
+    Want { action: "shell", on: [[p.text.clone()] for p in l.parts], save: [p.save.clone() for p in l.parts], line: line.clone() }
+}
+
+/// A folder as a command names it that starts in `dir`.
+priv fn from_folder(dir: str, to: str) -> str { if to.starts_with("/") || to == "~" || to.starts_with("~/") { to.clone() } else { "$dir/$to" } }
+
+priv fn outside_folders(names: Vec<str>, dir: str, place: Place) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for to in names {
+        let p = locate_path(from_folder(dir, to), place) ?? continue
+        if !p.inside { out.push(p.real.clone()); out.push("${p.real}/*") }
+    }
+    out
+}
+
+/// Where the `cd`s in a line lead that name a folder plainly.
+priv fn folders_gone_to(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in commands_in(line) {
+        let end = c.skip_bytes(0, { b => b != ' ' && b != '\t' })
+        if !(c[..end].clone() is "cd" | "chdir" | "pushd") { continue }
+        let to = c[end..].trim().clone()
+        if to.starts_with("-- ") { to = to[3..].trim().clone() }
+        if to.len() > 1 && to.byte(0) is '"' | '\'' && to.byte(to.len() - 1) == to.byte(0) { to = to[1..to.len() - 1].clone() } else { to = to.replace("\\ ", " ") }
+        if to.is_empty() { to = "~" }
+        if !to.starts_with("-") && !to.contains("$$") && !to.contains("`") { out.push(to) }
+    }
+    out
+}
+
+/// What a call of a built-in tool does, for the rules. Nothing for bad arguments, which the tool
+/// itself reports.
+pub fn tool_wants(name: str, args: std.json.Value, place: Place) -> Vec<Want> needs { std.sys.Fs } {
+    match name {
+        "read" | "write" | "edit" => {
+            let p = locate_path(arg_text(args, "path") ?? return [], place) ?? return []
+            path_wants(action_named(name), p, place)
+        },
+        "glob" | "grep" => {
+            let p = locate_path(arg_text(args, "path") ?? ".", place) ?? return []
+            let out: Vec<Want> = []
+            if !p.inside { out.push(outside_want(p, place)) }
+            // Looking for words in one file is reading it. That is not asked for, as in OpenCode, but what is
+            // forbidden to read stays so.
+            if name == "grep" && !is_folder(p.real) { out.push(Want { only_denied: true, ..path_wants("read", ToolPath { inside: true, ..p.clone() }, place)[0].clone() }) }
+            out.push(Want { action: name.clone(), on: [[arg_text(args, "pattern") ?? ""]], save: ["*"] })
+            out
+        },
+        "shell" => {
+            let command = arg_text(args, "command") ?? return []
+            let p = locate_path(arg_text(args, "workdir") ?? ".", place) ?? return []
+            shell_wants(command, p.real, place)
+        },
+        _ => [Want.on_anything(name)],
+    }
+}
+
+/// The question for something that a call wants. `always` is what "Always allow" saves when the want does not say.
+pub fn gate_for_want(w: Want) -> Gate { Gate { action: w.action.clone(), resources: [names[0].clone() for names in w.on], save: if w.save.is_empty() { usual_saves(w) } else { w.save.clone() } } }
+
+/// What "Always allow" saves for the actions of tools that do not say it themselves.
+priv fn usual_saves(w: Want) -> Vec<str> {
+    match w.action {
+        "webfetch" => site_of(w.on[0][0]),
+        "websearch" | "read" | "edit" | "glob" | "grep" => ["*"],
+        "skill" | "subagent" => [w.on[0][0].clone()],
+        _ => [],
+    }
+}
+
+/// The site of an address, with and without a path: one page allowed is not every address. The site ends where
+/// programs end it, also at a `\`. One with a name and a password in it, or a pattern, saves less.
+pub fn site_of(url: str) -> Vec<str> {
+    let low = std.text.ascii_lower_str(url)
+    let from: u64 = if low.starts_with("https://") { 8 } else if low.starts_with("http://") { 7 } else { 0 }
+    let end = url.skip_bytes(from, { b => !(b is '/' | '\\' | '?' | '#' | '@' | '*') && b > ' ' })
+    if from > 0 && end > from && (end == url.len() || url.byte(end) is '/' | '\\' | '?' | '#') { return [url[..end].clone(), "${url[..end]}/*"] }
+    if url.contains("*") || url.contains("?") { [] } else { [url.clone()] }
+}
+
+/// The question for something that a built-in tool wants. For a change it shows the change.
+pub fn gate_asked_by_rule(w: Want, name: str, args: std.json.Value, place: Place) -> Gate needs { std.sys.Fs } {
+    let g = gate_for_want(w)
+    if w.action == "shell" { g.metadata = "{\"command\":${ocb.quote(arg_text(args, "command") ?? "")}}" }
+    if w.action != "edit" { return g }
+    let p = locate_path(arg_text(args, "path") ?? "", place) ?? return g
+    g.metadata = change_preview(name, args, p, place)
+    g
+}

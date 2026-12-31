@@ -1,0 +1,63 @@
+namespace jarvis
+
+// One request to the engine, without ever waiting for it.
+
+@derive(Copy, Eq)
+priv enum LinkPart { Connecting, Sending, Reading }
+
+pub struct Link {
+    pub fd: i32
+    pub reply: Reply = Reply {}
+    part: LinkPart
+    out: std.bytes.Bytes
+    sent: u64 = 0
+}
+
+@derive(Eq, Show)
+pub enum LinkState { Open, Ended, Broken(str) }
+
+pub fn send_request(mut poll: std.sys.Poller, token: u64, addr: std.sys.SocketAddr, method: str, path: str, body: [u8]) -> Link needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 256)
+    out.push_str("$method $path HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAccept: */*\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n")
+    out.push_bytes(body)
+    let fd = match move std.sys.Net.connect_start(addr)? {
+        .Connected { fd } => std.os.into_raw(move fd),
+        .InProgress { fd } => std.os.into_raw(move fd),
+    }
+    std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: token }, std.sys.Interest.of(.Writable)) catch { e => { close_socket(fd); fail e } }
+    Link { fd, part: .Connecting, out }
+}
+
+pub fn close_socket(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+
+/// Goes on as far as it can. What arrives of the answer is added to `body`.
+pub fn Link.step(mut l: Link, mut poll: std.sys.Poller, token: u64, mut body: std.bytes.Bytes) -> LinkState needs { std.sys.Net, std.sys.Poll } {
+    let f = std.os.from_raw(l.fd)
+    let state: LinkState = try {
+        if l.part == .Connecting {
+            std.sys.Net.connect_finish(f)?
+            l.part = .Sending
+        }
+        while l.part == .Sending {
+            l.sent += std.sys.Net.send_from(f, l.out, l.sent)?
+            if l.sent == l.out.len() {
+                l.part = .Reading
+                l.out = std.bytes.Bytes.new()
+                std.sys.Poll.modify(mut poll, l.fd, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))?
+            }
+        }
+        let piece = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv_upto(f, mut piece, 65_536)?
+        l.reply.feed(piece, mut body)
+        if l.reply.is_done() || (n == 0 && l.reply.may_end()) { .Ended } else if n == 0 { .Broken("the engine closed the connection") } else { .Open }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock || std.sys.IoKind.is_interrupted(kind) { .Open } else { .Broken("the engine can't be reached: ${kind.message()}") },
+    }
+    let _ = std.os.into_raw(move f)
+    state
+}
+
+pub fn Link.close(l: Link, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    std.sys.Poll.deregister(mut poll, l.fd) ?? ()
+    close_socket(l.fd)
+}

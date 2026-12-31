@@ -1,0 +1,72 @@
+namespace engine
+
+// When files were last read, to see what changed since. Nothing watches them: whoever is about to use what came
+// from files looks at their times first, which is some twenty calls of `stat`.
+
+/// A file or folder at the moment it was read, or was not there.
+@derive(Eq, Show)
+pub struct Stamp { pub path: str, ns: i64 = 0, size: u64 = 0 }
+
+/// What is at a path, also where a link leads.
+priv fn stat_through(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return .None
+    if !(st.kind is .Symlink) { return .Some(st) }
+    let real = std.sys.Fs.resolve(path) ?? return .None
+    (try std.sys.Fs.stat(real)).ok()
+}
+
+pub fn stamp_of(path: str) -> Stamp needs { std.sys.Fs } {
+    if stat_through(path) is .Some(st) { Stamp { path: path.clone(), ns: st.modified.ns, size: st.len } } else { Stamp { path: path.clone() } }
+}
+
+/// Whether one of them is not any more what it was. Each step asks, and most of the files are not there and never were.
+/// Where a folder is missing, all in it are.
+pub fn are_old(stamps: Vec<Stamp>) -> bool needs { std.sys.Fs } {
+    let missing: Vec<str> = []
+    let there: Vec<str> = []
+    for s in stamps {
+        if s.ns == 0 && s.size == 0 {
+            let dir = folder_of(s.path)
+            if missing.any({ m => path_within(m, dir) }) { continue }
+            if !there.contains(dir) {
+                if !(std.sys.Fs.exists(dir) ?? true) { missing.push(dir); continue }
+                there.push(dir)
+            }
+        }
+        if stamp_of(s.path) != s { return true }
+    }
+    false
+}
+
+/// Reads the settings again when one of the files they come from has changed, and forgets the skills when one of
+/// theirs has. For whoever is about to use them: before a prompt, a step and a list. The settings of other folders
+/// than the one this program was started in are read again after a second anyway.
+pub fn Hub.look_again(h: Hub, root: str, mut todo: Vec<Job>) needs { Io, Parts } {
+    if root != h.setup.place.root { return }
+    let (settings, skills) = h.state.with { mut s => (s.settings.stamps.clone(), s.settings.skill_stamps.clone()) }
+    if are_old(settings) { h.read_anew(mut todo); return }
+    if !are_old(skills) { return }
+    h.state.with { mut s => s.settings.skills = .None; s.settings.skill_stamps = [] }
+    h.emit("skill.updated", root, "", "{}")
+}
+
+/// Reads the settings and all that belongs to them again.
+fn Hub.read_anew(h: Hub, mut todo: Vec<Job>) needs { Io, Parts } {
+    let (pages, faults) = h.state.with { mut s => (s.settings.pages.clone(), s.settings.faults.clone()) }
+    h.reload_settings(mut todo)
+    // A page that cannot be had now stays as it was.
+    let news = h.state.with { mut s =>
+        s.settings.pages = [WebPage { fresh: false, ..p.clone() } for p in pages]
+        s.settings.faults != faults
+    }
+    let root = h.setup.place.root.clone()
+    if news { h.emit("project.settings.updated", root, "", h.settings_json()) }
+    for kind in ["config.updated", "command.updated", "skill.updated", "reference.updated"] { h.emit(kind, root, "", "{}") }
+}
+
+/// `/api/location/reload`: reading everything again.
+pub fn Hub.on_location(h: Hub, method: str, parts: Vec<str>, r: Route, body: std.json.Value, mut todo: Vec<Job>) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    if method != "post" || parts != ["reload"] { fail no_such(method, r) }
+    h.read_anew(mut todo)
+    NOTHING
+}

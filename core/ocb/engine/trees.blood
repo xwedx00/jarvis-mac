@@ -1,0 +1,518 @@
+namespace engine
+
+// Trees of a project's files, kept beside the project and never in it.
+//
+// Each worktree has a folder of git's under `snapshots/` in the data folder. It borrows the objects of the
+// project's own repository, so that only what changed is stored. A tree has what is on the disk, byte for byte: no
+// line endings are changed and no filter runs. Left out are ignored files, untracked ones above 2 MB, and what is
+// in a repository of its own, such as a submodule. The project's own `.git` is only ever read.
+
+/// Why git could not do something, in words for the person.
+@derive(Eq, Show)
+pub struct GitFault { pub text: str }
+
+/// The snapshots of one worktree, as far as one folder in it goes.
+@derive(Eq, Show)
+pub struct Trees {
+    /// Where they are, and the worktree, both without links in their paths.
+    pub dir: str
+    pub top: str
+    /// The folder below `top` that is looked at. Empty for all of it.
+    pub scope: str
+    /// The project's own folder of git.
+    pub git: str
+    /// More variables for git. Tests keep it from the settings of whoever runs them.
+    pub env: Vec<str> = []
+}
+
+/// What a tree has at a path. Without a mode it has nothing there.
+@derive(Eq, Show)
+pub struct Blob { pub mode: str = "", pub id: str = "" }
+
+pub fn Blob.is_none(b: Blob) -> bool { b.mode.is_empty() }
+
+/// A path that differs between two trees.
+@derive(Eq, Show)
+pub struct TreeChange { pub path: str, pub was: Blob, pub now: Blob }
+
+pub const NO_REPOSITORY: str = "the folder is not in a git repository"
+pub const MAX_UNTRACKED: u64 = 2 * 1024 * 1024
+/// So many loose objects are worth packing, and so often it is looked at.
+priv const MANY_LOOSE: u64 = 2_048
+priv const PACK_EVERY_NS: u64 = 600_000_000_000
+
+/// What git has to leave alone in a store: `git init` reads the settings of the person, as every command does.
+priv const STORE_CONFIG: str = """
+[core]
+	autocrlf = false
+	safecrlf = false
+	longpaths = true
+	symlinks = true
+	fsmonitor = false
+	untrackedCache = true
+	splitIndex = false
+	fsyncMethod = batch
+	attributesFile = /dev/null
+	hooksPath = /dev/null
+[gc]
+	auto = 0
+
+"""
+
+/// These win over every `.gitattributes`: a file goes in and comes out as it is.
+priv const STORE_ATTRIBUTES: str = "* -text -crlf -eol -filter -ident -working-tree-encoding\n"
+
+/// A path in the one form that all names of a file come to, for comparing two of them. macOS opens a file whose accent is
+/// a letter of its own by the name in which it is a part of its letter, and git gives new ones the second name.
+pub fn one_name(path: str) -> str { if path.is_ascii() || !(std.os.target() is .MacOs) { ocb.lower(path) } else { name_form(path) } }
+
+/// Whether a path can have another name than this one, letters aside.
+priv fn has_accents(path: str) -> bool { !path.is_ascii() && std.os.target() is .MacOs }
+
+/// The snapshots for a folder, or why it can have none.
+pub fn trees_for(root: str, home: str, data: str, env: Vec<str> = []) -> Result<Trees, str> needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(root) ?? return .Err("the folder is not there")
+    let kept = std.sys.Fs.resolve(data) ?? data.clone()
+    if real == "/" { return .Err("the folder is the whole disk") }
+    if !home.is_empty() && real == (std.sys.Fs.resolve(home) ?? home.clone()) { return .Err("the folder is the home folder") }
+    if below_folder(kept, real) { return .Err("ocb keeps its own files in this folder") }
+    let p = project_of(real)
+    if p.git.is_empty() { return .Err(NO_REPOSITORY) }
+    .Ok(Trees { dir: "$kept/snapshots/${hash_of(p.id)[..16]}/${hash_of(p.top)[..16]}", top: p.top.clone(), scope: rest_after(real, p.top.len()), git: p.git, env: env.clone() })
+}
+
+/// The parts of what git wrote with a NUL after each. One that is no text is left out: nothing here can name it.
+priv fn nuls(b: std.bytes.Bytes) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < b.len() {
+        let end = std.bytes.find_byte(b.view_of(), from, b.len(), 0)
+        if end > from { if (try b.to_str_range(from, end)) is .Ok(s) { out.push(s) } }
+        from = end + 1
+    }
+    out
+}
+
+priv fn nul_list(paths: Vec<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for p in paths { out.push_str(p); out.push_byte(0) }
+    out
+}
+
+/// Runs git on the store with the worktree's files. What it says has to be good.
+pub fn Trees.run(s: Trees, args: Vec<str>, input: [u8] = [], index: str = "") -> std.bytes.Bytes needs { Io } fails { GitFault } {
+    let (out, more) = s.run_git(args, input, index, GIT_MOST)?
+    if more { fail GitFault { text: "git said more than can be read" } }
+    out
+}
+
+/// The first bytes of what git says, and whether there was more.
+pub fn Trees.run_most(s: Trees, args: Vec<str>, most: u64) -> (std.bytes.Bytes, bool) needs { Io } fails { GitFault } { s.run_git(args, [], "", most)? }
+
+fn Trees.run_git(s: Trees, args: Vec<str>, input: [u8], index: str, most: u64) -> (std.bytes.Bytes, bool) needs { Io } fails { GitFault } {
+    let words: Vec<str> = ["--git-dir=${s.dir}", "--work-tree=${s.top}", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+    words.append_cloned(args)
+    let env = s.env.clone()
+    if !index.is_empty() { env.push("GIT_INDEX_FILE=$index") }
+    let (code, out, why) = git_with(s.top, words, input, env, most)
+    if code == 129 { return (out, true) }
+    if code != 0 { fail GitFault { text: if code == 127 { "git is not installed" } else if why.is_empty() { "git ${args[0]} failed" } else { ocb.fit(ocb.tidy(why), 300) } } }
+    (out, false)
+}
+
+/// Asks the project's own repository something. Nothing that is asked this way writes to it.
+fn Trees.source(s: Trees, args: Vec<str>, input: [u8] = []) -> (u64, std.bytes.Bytes, str) needs { Io } {
+    let words: Vec<str> = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+    words.append_cloned(args)
+    git_with(s.top, words, input, s.env)
+}
+
+/// Waits until nobody else works on the store, in this program or another, and keeps them out until it is closed.
+pub fn Trees.hold(s: Trees) -> std.os.Fd needs { std.sys.Fs } fails { GitFault } {
+    make_log_dirs(folder_of(s.dir)) catch { e => fail no_store(e) }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${s.dir}.lock"), .ReadWriteCreate, 0o600) catch { e => fail no_store(e) }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .Exclusive) catch { e => fail no_store(e) }
+    fd
+}
+
+priv fn no_store(e: std.sys.IoError) -> GitFault { GitFault { text: "The folder for snapshots cannot be used: ${io_text(e)}" } }
+
+// --- Making a store ---
+
+/// The folder that all worktrees of the project share, where its objects are.
+fn Trees.common(s: Trees) -> str needs { std.sys.Fs } {
+    let shared = git_file("${s.git}/commondir")
+    if shared.is_empty() { s.git.clone() } else { git_path(s.git, shared) }
+}
+
+fn Trees.prepare(s: Trees) needs { Io } fails { GitFault } {
+    if std.sys.Fs.exists("${s.dir}/ready") ?? false { return }
+    // What a kill left of it is not worth anything.
+    std.sys.Fs.remove_tree(s.dir) catch { e => fail no_store(e) }
+    let (_, format, _) = s.source(["rev-parse", "--show-object-format"])
+    let hash = (format.to_str() ?? "").trim().clone()
+    let init: Vec<str> = ["init", "-q", "--bare", "--template="]
+    if hash == "sha256" { init.push("--object-format=sha256") }
+    init.push(s.dir.clone())
+    let (code, _, why) = git_with(folder_of(s.dir), init, [], s.env)
+    if code != 0 { fail GitFault { text: if code == 127 { "git is not installed" } else { ocb.fit(ocb.tidy(why), 300) } } }
+    // How the disk that the project is on treats names, as its own repository found out.
+    let (_, own, _) = s.source(["config", "--get-regexp", "^core\\.(ignorecase|precomposeunicode|filemode)$"])
+    let config = STORE_CONFIG.clone()
+    // Without a word git takes names as they are, but a new store on a Mac says otherwise.
+    config.push("[core]\n\tprecomposeunicode = false\n")
+    for line in (own.to_str() ?? "").split("\n") {
+        let at = line.find(" ") ?? continue
+        if line[at + 1..] is "true" | "false" { config.push("[core]\n\t${line[5..at]} = ${line[at + 1..]}\n") }
+    }
+    let objects = "${s.common()}/objects"
+    try {
+        let had = std.sys.Fs.read_text("${s.dir}/config") ?? ""
+        std.sys.write_text("${s.dir}/config", "$had\n$config")?
+        std.sys.Fs.make_dir_all("${s.dir}/info")?
+        std.sys.write_text("${s.dir}/info/attributes", STORE_ATTRIBUTES)?
+        // A name with a line break in it cannot be written there. Then nothing is borrowed.
+        if !objects.contains("\n") { std.sys.write_text("${s.dir}/objects/info/alternates", "$objects\n")? }
+    } catch { e => fail no_store(e) }
+    s.seed()
+    std.sys.Fs.write("${s.dir}/ready", []) catch { e => fail no_store(e) }
+}
+
+/// Takes over what the project's own index knows, so that the first tree need not read every file again. Without it
+/// everything is read once.
+fn Trees.seed(s: Trees) needs { Io } {
+    let from = "${s.git}/index"
+    let to = "${s.dir}/index"
+    let st = std.sys.Fs.stat(from) ?? return
+    if s.is_plain() {
+        let copied = (try std.sys.Fs.copy_file(from, to)).is_ok()
+        // By the time of the index git tells which files may have changed right after it was written.
+        let same_age = copied && (try std.sys.Fs.set_times(to, .Omit, .At { value: st.modified })).is_ok()
+        if same_age && s.has_only_files() { return }
+        remove_quiet(to)
+    }
+    // Only names and objects: nothing is taken for unchanged that was not read. A line for each path, with NUL and
+    // line break in each other's place, without submodules and what a merge left open.
+    let script = """
+    git -c core.fsmonitor=false ls-files -s -z | tr '\\0\\n' '\\n\\0' | grep -av -e '^160000 ' -e '^[0-7]* [0-9a-f]* [123]	' | tr '\\n\\0' '\\0\\n' |
+      GIT_INDEX_FILE="$$1/index" git --git-dir="$$1" --work-tree="$$2" update-index -z --index-info &&
+    GIT_INDEX_FILE="$$1/index" git --git-dir="$$1" --work-tree="$$2" update-index -q --refresh
+    true
+    """
+    let cmd = std.sys.command("/usr/bin/env")
+    for name in GIT_STRAYS { cmd.args.push("-u"); cmd.args.push(name.clone()) }
+    cmd.args.append_cloned(s.env)
+    for w in ["GIT_OPTIONAL_LOCKS=0", "LC_ALL=C", "/bin/sh", "-c", script, "sh", s.dir.clone(), s.top.clone()] { cmd.args.push(w.clone()) }
+    cmd.cwd = s.top.clone()
+    cmd.timeout_ns = GIT_NS
+    // Without what this gives everything is read once.
+    if (try std.sys.run_bytes(cmd, 1_000_000)).is_err() { remove_quiet(to) }
+    remove_quiet("$to.lock")
+}
+
+/// Whether the project's index says of every file what is on the disk: nothing changes files on the way in, and it
+/// is in one piece.
+fn Trees.is_plain(s: Trees) -> bool needs { Io } {
+    let names = std.sys.Fs.list(s.git) ?? return false
+    if names.any({ e => e.name.starts_with("sharedindex.") }) { return false }
+    let common = s.common()
+    for f in ["$common/info/attributes", "${s.top}/.gitattributes"] { if std.sys.Fs.exists(f) ?? true { return false } }
+    let (_, own, _) = s.source(["config", "--get-regexp", "^core\\.(autocrlf|eol|attributesfile|checkstat|trustctime)$"])
+    if !own.is_empty() { return false }
+    // The attributes of the person, wherever they are: git says what applies to a file of any name.
+    let (code, said, _) = s.source(["check-attr", "-a", "--", "a", "a.txt"])
+    if code != 0 || !said.is_empty() { return false }
+    let (found, attributes, _) = s.source(["ls-files", "-z", "--", ":(glob)**/.gitattributes"])
+    found == 0 && attributes.is_empty()
+}
+
+/// Whether an index that was taken over has nothing but files as they are on the disk: none that git was told to
+/// take for unchanged or to leave out, no submodule, and no merge.
+fn Trees.has_only_files(s: Trees) -> bool needs { Io } {
+    let script = "git --git-dir=\"$$1\" --work-tree=\"$$2\" ls-files -v -s -z | tr '\\0\\n' '\\n\\0' | grep -av -e '^H 1[02]0[0-7]* [0-9a-f]* 0	' | head -c 1"
+    let cmd = std.sys.command("/usr/bin/env")
+    for name in GIT_STRAYS { cmd.args.push("-u"); cmd.args.push(name.clone()) }
+    cmd.args.append_cloned(s.env)
+    for w in ["LC_ALL=C", "/bin/sh", "-c", script, "sh", s.dir.clone(), s.top.clone()] { cmd.args.push(w.clone()) }
+    cmd.cwd = s.top.clone()
+    cmd.timeout_ns = GIT_NS
+    let done = std.sys.run_bytes(cmd, 1_000) ?? return false
+    done.stdout.is_empty() && done.stderr.is_empty()
+}
+
+// --- What is on the disk ---
+
+/// What there is at a path of the worktree, and nothing when a folder on the way to it is a link or a file: git does
+/// not look behind those either.
+pub fn Trees.seen(s: Trees, path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    if !s.leads_inside(folder_below(path)) { return .None }
+    (try std.sys.Fs.lstat("${s.top}/$path")).ok()
+}
+
+/// The folder of a path below the worktree, or nothing for the worktree itself.
+priv fn folder_below(path: str) -> str { let at = std.text.rfind(path, "/") ?? return ""; path[..at].clone() }
+
+fn Trees.leads_inside(s: Trees, folder: str) -> bool needs { std.sys.Fs } {
+    let from: u64 = 0
+    while from < folder.len() {
+        let end = folder.find_from("/", from) ?? folder.len()
+        let st = std.sys.Fs.lstat("${s.top}/${folder[..end]}") ?? return false
+        if !(st.kind is .Dir) { return false }
+        from = end + 1
+    }
+    true
+}
+
+// --- Taking a tree ---
+
+/// The files as they are now, as a tree. Only while the store is held. `also` are files that count although they are ignored
+/// or large.
+pub fn Trees.capture(s: Trees, also: Vec<str> = []) -> str needs { Io } fails { GitFault } {
+    s.prepare()?
+    let first = try s.capture_once(false, also)
+    if first is .Ok(tree) { return tree.clone() }
+    // The index may be damaged, or name objects that the project has no more. Everything is read again.
+    remove_quiet("${s.dir}/index")
+    s.capture_once(true, also)?
+}
+
+fn Trees.capture_once(s: Trees, all: bool, also: Vec<str>) -> str needs { Io } fails { GitFault } {
+    let index = "${s.dir}/index"
+    let work = "$index.work"
+    remove_quiet(work)
+    remove_quiet("$work.lock")
+    // Git replaces an index and never writes into one, so a second name for it is as good as a copy.
+    if std.sys.Fs.exists(index) ?? false { std.sys.Fs.link_os(std.path.OsPath.from_str(index), std.path.OsPath.from_str(work)) catch { e => fail GitFault { text: io_text(e) } } }
+    defer remove_quiet(work)
+    let anew = all || !(std.sys.Fs.exists(work) ?? false)
+    // Git may know a folder with an accent by another name. Then it says everything, and what is elsewhere is left out here.
+    let below: Vec<str> = if s.scope.is_empty() || has_accents(s.scope) { [] } else { [s.scope.clone()] }
+    let known: Vec<str> = ["diff-files", "--name-only", "--ignore-submodules=all", "-z", "--"]
+    known.append_cloned(below)
+    let changed = if std.sys.Fs.exists(work) ?? false { nuls(s.run(known, [], work)?) } else { [] }
+    let new: Vec<str> = ["ls-files", "--others", "--exclude-standard", "-z"]
+    let exclude = "${s.common()}/info/exclude"
+    if std.sys.Fs.exists(exclude) ?? false { new.push("--exclude-from=$exclude") }
+    new.push("--")
+    new.append_cloned(below)
+    let others = nuls(s.run(new, [], work)?)
+    // Files that the project keeps count although they are ignored or large.
+    let kept: Set<str> = Set.new()
+    if anew {
+        let (code, list, _) = s.source(["ls-files", "-z"])
+        if code == 0 { for p in nuls(list) { if s.seen(p) is .Some(st) && !(st.kind is .Dir) { let _ = kept.insert(p.clone()) } } }
+    }
+    if has_accents(s.scope) { changed.retain { p => s.is_in_scope(p) }; others.retain { p => s.is_in_scope(p) } }
+    let gone: Vec<str> = if others.any({ p => has_accents(p) }) { s.renamed(mut others, mut kept, if anew { "" } else { work })? } else { [] }
+    changed.retain { p => !gone.contains(p) }
+    for p in also { if s.seen(p) is .Some(st) && s.is_readable(p, st) && !s.is_apart(p) { let _ = kept.insert(p.clone()) } }
+    let there: Vec<str> = []
+    for p in changed { if s.seen(p) is .Some(st) && s.is_readable(p, st) { there.push(p.clone()) } else { gone.push(p.clone()) } }
+    let large: Vec<str> = s.filtered(there)
+    if !large.is_empty() { gone.append_cloned(large); there.retain { p => !large.contains(p) } }
+    for p in others {
+        // A repository of its own ends in a slash.
+        if p.ends_with("/") || kept.contains(p) { continue }
+        let .Some(st) = s.seen(p) else { continue }
+        if st.kind is .File && st.len > MAX_UNTRACKED { large.push(p.clone()); continue }
+        if s.is_readable(p, st) { there.push(p.clone()) }
+    }
+    for p in kept.items_view() { there.push(p.clone()) }
+    s.note_large(large)
+    if !there.is_empty() {
+        let ignored = s.ignored(there)?
+        if !ignored.is_empty() {
+            for p in changed { if ignored.contains(p) { gone.push(p.clone()) } }
+            there.retain { p => !ignored.contains(p) || kept.contains(p) }
+        }
+    }
+    if !gone.is_empty() { let _ = s.run(["update-index", "--force-remove", "-z", "--stdin"], nul_list(gone).view_of(), work)? }
+    if !there.is_empty() { let _ = s.run(["update-index", "--add", "--remove", "--replace", "-z", "--stdin"], nul_list(there).view_of(), work)? }
+    let tree = (s.run(["write-tree"], [], work)?.to_str() ?? "").trim().clone()
+    if !is_object(tree) { fail GitFault { text: "git gave no tree" } }
+    if std.sys.Fs.exists(work) ?? false { std.sys.Fs.rename(work, index) catch { e => fail GitFault { text: io_text(e) } } }
+    tree
+}
+
+/// Files that the store has under a name with the accent written in the other way, as the project's own repository can have
+/// them. Git shows such a file as a new one too, so it would be there twice. It gets the name that git reads from the disk,
+/// which is also the one it has once it was taken away and set back. What comes back are the names it had in the index.
+/// One that only has other capital letters now keeps its name, as git does it for names without accents.
+@cold
+fn Trees.renamed(s: Trees, mut new: Vec<str>, mut kept: Set<str>, index: str) -> Vec<str> needs { Io } fails { GitFault } {
+    let known: Map<str, str> = Map.new()
+    for p in kept.items_view() { if has_accents(p) { known.insert(one_name(p), p.clone()) } }
+    if !index.is_empty() { for p in nuls(s.run(["ls-files", "-z"], [], index)?) { if has_accents(p) { known.insert(one_name(p), p.clone()) } } }
+    let (gone, stay): (Vec<str>, Set<str>) = ([], Set.new())
+    for p in new {
+        if !has_accents(p) { continue }
+        let .Some(o) = known.lookup(one_name(p)) else { continue }
+        // Some disks tell capital letters apart, and then these are two files.
+        if o == p || !(s.seen(p) is .Some(a) && s.seen(o) is .Some(b) && a.file_id() == b.file_id()) { continue }
+        if capitals(o) != capitals(p) { let _ = stay.insert(p.clone()); continue }
+        if kept.remove(o) { let _ = kept.insert(p.clone()) }
+        if !index.is_empty() { gone.push(o) }
+    }
+    if !stay.is_empty() { new.retain { p => !stay.contains(p) } }
+    gone
+}
+
+/// Which letters of a name are capitals, whatever way its accents are written.
+priv fn capitals(name: str) -> str { std.text.join([if std.text.fold_char(c) == c { "a" } else { "A" } for c in name.chars() if !is_mark(c)], "") }
+
+pub fn is_object(id: str) -> bool { (id.len() == 40 || id.len() == 64) && id.skip_bytes(0, { b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }) == id.len() }
+
+/// Whether git can take a file in. One that nobody may read would keep it from taking in any.
+fn Trees.is_readable(s: Trees, path: str, st: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    if st.kind is .Symlink { return true }
+    if !(st.kind is .File) { return false }
+    let fd = std.sys.Fs.open("${s.top}/$path", .Read) ?? return false
+    std.sys.Fs.close_quiet(move fd)
+    true
+}
+
+/// Whether a file is in a repository of its own below the worktree.
+fn Trees.is_apart(s: Trees, path: str) -> bool needs { std.sys.Fs } {
+    let folder = folder_below(path)
+    while !folder.is_empty() {
+        if std.sys.Fs.exists("${s.top}/$folder/.git") ?? false { return true }
+        folder = folder_below(folder)
+    }
+    false
+}
+
+/// Takes in files that were just set, so that the next tree has them also when they are ignored or large.
+fn Trees.learn(s: Trees, paths: Vec<str>) needs { Io } {
+    let there = [p.clone() for p in paths if s.has_file(p) && !s.is_apart(p)]
+    // Without it they are looked for as new ones are.
+    if !there.is_empty() { let _ = s.run(["update-index", "--add", "--replace", "-z", "--stdin"], nul_list(there).view_of()) ?? return }
+}
+
+/// Those of these that are large, and that the project keeps elsewhere, as Git LFS does: it has only a note about
+/// them. Taking them in whole could fill the disk.
+fn Trees.filtered(s: Trees, paths: Vec<str>) -> Vec<str> needs { Io } {
+    let large: Vec<str> = []
+    for p in paths { if s.seen(p) is .Some(st) && st.kind is .File && st.len > MAX_UNTRACKED { large.push(p.clone()) } }
+    if large.is_empty() { return [] }
+    // Path, attribute and value, one after the other.
+    let said = nuls(s.source(["check-attr", "--stdin", "-z", "filter"], nul_list(large).view_of()).1)
+    [said[i * 3].clone() for i in 0..said.len() / 3 if !(said[i * 3 + 2] is "unspecified" | "unset")]
+}
+
+/// Which of these the project's rules ignore. What it keeps in its repository is never ignored.
+fn Trees.ignored(s: Trees, paths: Vec<str>) -> Set<str> needs { Io } fails { GitFault } {
+    let out: Set<str> = Set.new()
+    // With the index it would look through all of that for each path.
+    let (code, list, why) = s.source(["check-ignore", "--no-index", "--stdin", "-z"], nul_list(paths).view_of())
+    // 1 says that none is.
+    if code > 1 { fail GitFault { text: ocb.fit(ocb.tidy(why), 300) } }
+    let hidden = nuls(list)
+    if hidden.is_empty() { return out }
+    for p in hidden { let _ = out.insert(p.clone()) }
+    // The project may have a name with an accent in another way than the store.
+    let accents: Map<str, str> = Map.new()
+    for p in hidden { if has_accents(p) { accents.insert(one_name(p), p.clone()) } }
+    let ask: Vec<str> = ["--literal-pathspecs", "ls-files", "-z", "--"]
+    if hidden.len() <= 500 && accents.is_empty() { ask.append_cloned(hidden) }
+    for p in nuls(s.source(ask).1) {
+        let _ = out.remove(p)
+        if !accents.is_empty() && has_accents(p) && accents.lookup(one_name(p)) is .Some(x) { let _ = out.remove(x) }
+    }
+    out
+}
+
+// --- What was left out ---
+
+/// Remembers files that were too large to take in. One that becomes smaller is not new.
+fn Trees.note_large(s: Trees, paths: Vec<str>) needs { std.sys.Fs } {
+    if paths.is_empty() { return }
+    let had = s.large()
+    let more = [p.clone() for p in paths if !had.contains(p)]
+    if more.is_empty() { return }
+    for p in had.items_view() { more.push(p.clone()) }
+    std.sys.Fs.write("${s.dir}/large", nul_list(more).into_vec()) ?? ()
+}
+
+fn Trees.large(s: Trees) -> Set<str> needs { std.sys.Fs } {
+    let out: Set<str> = Set.new()
+    let had = std.sys.Fs.read("${s.dir}/large") ?? return out
+    for p in nuls(std.bytes.Bytes.from_vec(had)) { let _ = out.insert(p.clone()) }
+    out
+}
+
+// --- Comparing trees ---
+
+/// The paths that differ, with what both trees have there. A renamed file is one that went and one that came.
+pub fn Trees.changes(s: Trees, from: str, to: str) -> Vec<TreeChange> needs { Io } fails { GitFault } {
+    if from == to { return [] }
+    if !is_object(from) || !is_object(to) { fail GitFault { text: "That is no snapshot" } }
+    let said = nuls(s.run(["diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-renames", from.clone(), to.clone()])?)
+    let out: Vec<TreeChange> = []
+    let i: u64 = 0
+    while i + 1 < said.len() {
+        // `:100644 100755 ID ID M`, and then the path.
+        let f = said[i].split(" ")
+        if f.len() < 5 || !f[0].starts_with(":") { fail GitFault { text: "git answered in a way that cannot be read" } }
+        out.push(TreeChange { path: said[i + 1].clone(), was: blob_of(f[0][1..].clone(), f[2]), now: blob_of(f[1], f[3]) })
+        i += 2
+    }
+    out
+}
+
+priv fn blob_of(mode: str, id: str) -> Blob { if mode == "000000" { Blob {} } else { Blob { mode: mode.clone(), id: id.clone() } } }
+
+/// Lines for `update-index -z --index-info` that put these in place of what an index has there.
+priv fn index_lines(wants: Vec<(str, Blob)>, zero: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    // What goes is first: a folder may take the place of a file.
+    for gone in [true, false] {
+        for w in wants {
+            if w.1.is_none() != gone { continue }
+            out.push_str(if gone { "0 $zero\t${w.0}" } else { "${w.1.mode} ${w.1.id} 0\t${w.0}" })
+            out.push_byte(0)
+        }
+    }
+    out
+}
+
+/// A tree like `base`, but with these paths.
+pub fn Trees.tree_with(s: Trees, base: str, wants: Vec<(str, Blob)>) -> str needs { Io } fails { GitFault } {
+    if wants.is_empty() { return base.clone() }
+    let index = "${s.dir}/index.made"
+    remove_quiet(index)
+    remove_quiet("$index.lock")
+    defer remove_quiet(index)
+    let _ = s.run(["read-tree", base.clone()], [], index)?
+    let _ = s.run(["update-index", "-z", "--index-info"], index_lines(wants, std.text.repeat("0", base.len())).view_of(), index)?
+    let tree = (s.run(["write-tree"], [], index)?.to_str() ?? "").trim().clone()
+    if is_object(tree) { tree } else { fail GitFault { text: "git gave no tree" } }
+}
+
+// --- Keeping it small ---
+
+/// Packs what was stored, when that is much and was not looked at for a while.
+pub fn Trees.pack(s: Trees) needs { Io } {
+    if !(std.sys.Fs.exists("${s.dir}/ready") ?? false) { return }
+    let mark = "${s.dir}/packed"
+    let last: Option<std.sys.Stat> = (try std.sys.Fs.stat(mark)).ok()
+    if last is .Some(st) && std.sys.Clock.wall().ns - st.modified.ns < PACK_EVERY_NS.to_i64() { return }
+    // It works as well with loose objects, and the next run tries again.
+    s.pack_now(mark) ?? ()
+}
+
+fn Trees.pack_now(s: Trees, mark: str) needs { Io } fails { GitFault } {
+    let fd = s.hold()?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write(mark, []) ?? ()
+    let ids = std.bytes.Bytes.new()
+    let n: u64 = 0
+    for d in std.sys.Fs.list("${s.dir}/objects") ?? [] {
+        if d.name.len() != 2 { continue }
+        for f in std.sys.Fs.list("${s.dir}/objects/${d.name}") ?? [] { if is_object("${d.name}${f.name}") { ids.push_str("${d.name}${f.name}\n"); n += 1 } }
+    }
+    if n < MANY_LOOSE { return }
+    let _ = s.run(["-c", "pack.threads=2", "-c", "pack.windowMemory=64m", "pack-objects", "-q", "--non-empty", "${s.dir}/objects/pack/pack"], ids.view_of())?
+    // Takes away only what is in a pack now.
+    let _ = s.run(["prune-packed", "-q"])?
+}

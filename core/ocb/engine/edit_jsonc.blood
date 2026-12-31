@@ -1,0 +1,105 @@
+namespace engine
+
+// Changing one setting in a file of the person's own. Everything else in it stays as it is written, comments,
+// order and all.
+
+/// Where a value ends that starts at `from`. Comments are blanks already.
+priv fn after_value(b: [u8], from: u64) -> u64 {
+    if from >= b.len() { return from }
+    if b[from] == '"' { return after_quoted(b, from) }
+    if !(b[from] is '{' | '[') {
+        let i = from
+        while i < b.len() && !(b[i] is ',' | '}' | ']' | ' ' | '\t' | '\n' | '\r') { i += 1 }
+        return i
+    }
+    let (i, open) = (from, 0u64)
+    while i < b.len() {
+        if b[i] == '"' { i = after_quoted(b, i); continue }
+        if b[i] is '{' | '[' { open += 1 }
+        if b[i] is '}' | ']' { open -= 1; if open == 0 { return i + 1 } }
+        i += 1
+    }
+    b.len()
+}
+
+priv fn after_blanks(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && b[i] is ' ' | '\t' | '\n' | '\r' | ',' { i += 1 }
+    i
+}
+
+/// The fields of the object that starts at `from`: each name with where its value starts and ends.
+priv fn fields_from(b: [u8], from: u64) -> Vec<(str, u64, u64)> {
+    let out: Vec<(str, u64, u64)> = []
+    let i = after_blanks(b, from + 1)
+    while i < b.len() && b[i] == '"' {
+        let end = after_quoted(b, i)
+        let name = (std.json.Value.parse(std.text.from_utf8_lossy(b[i..std.num.min(end, b.len())])) ?? return out).as_str() ?? ""
+        let colon = after_blanks(b, end)
+        if colon >= b.len() || b[colon] != ':' { return out }
+        let value = after_blanks(b, colon + 1)
+        let over = after_value(b, value)
+        out.push((name, value, over))
+        i = after_blanks(b, over)
+    }
+    out
+}
+
+/// A value with `at` steps of two blanks before each of its lines but the first.
+priv fn laid_out(v: std.json.Value, at: u64) -> str {
+    let pad = std.text.repeat("  ", at + 1)
+    if v.is_array() || v.len() == 0 || !v.is_object() { return if v.is_array() { "[${std.text.join([laid_out(v.at_view(i) ?? return v.encode(), at) for i in 0..v.len()], ", ")}]" } else { v.encode() } }
+    let rows: Vec<str> = []
+    for k in fields_of(v) { if v.get_view(k) is .Some(x) { rows.push("$pad${ocb.quote(k)}: ${laid_out(x, at + 1)}") } }
+    "{\n${std.text.join(rows, ",\n")}\n${std.text.repeat("  ", at)}}"
+}
+
+/// The text of a settings file with `value` at `path`, in place of what is there. `None` when the file is no JSON
+/// object, or has something else than objects on the way.
+pub fn with_setting(text: str, path: Vec<str>, value: std.json.Value) -> Option<str> {
+    let whole = if text.trim().is_empty() { "{}\n" } else { text.clone() }
+    let from: u64 = if whole.starts_with("\u{feff}") { 3 } else { 0 }
+    if !(read_jsonc(whole)?.is_object()) { return .None }
+    // As long as the file, so that a place in one is the same place in the other.
+    let plain = plain_json(whole[from..])
+    let b = plain.view_of()
+    let at = after_blanks(b, 0)
+    for deep in 0..path.len() {
+        if at >= b.len() || b[at] != '{' { return .None }
+        let fields = fields_from(b, at)
+        // The last one of a name counts.
+        let found: Option<(u64, u64)> = .None
+        for f in fields { if f.0 == path[deep] { found = .Some((f.1, f.2)) } }
+        if found is .Some((start, end)) {
+            if deep + 1 < path.len() { at = start; continue }
+            return .Some("${whole[..from + start]}${laid_out(value, deep + 1)}${whole[from + end..]}")
+        }
+        let new = value.clone()
+        for k in deep + 1..path.len() {
+            let o = std.json.object()
+            o.push(path[path.len() - 1 - (k - deep - 1)], new)
+            new = o.finish()
+        }
+        let pad = std.text.repeat("  ", deep + 1)
+        let line = "$pad${ocb.quote(path[deep])}: ${laid_out(new, deep + 1)}"
+        let close = after_value(b, at) - 1
+        if fields.is_empty() {
+            // Comments in an empty object stay.
+            let kept = whole[from + at + 1..from + close].trim_end().clone()
+            return .Some("${whole[..from + at + 1]}$kept\n$line\n${std.text.repeat("  ", deep)}${whole[from + close..]}")
+        }
+        let last = fields[fields.len() - 1].2
+        // A comma that nothing follows yet serves as it is. It can stand behind a comment.
+        let i = last
+        let comma = false
+        while i < close && !comma {
+            let over = after_comment(whole[from..], i)
+            if over > i { i = over; continue }
+            if whole.byte(from + i) == ',' { comma = true }
+            i += 1
+        }
+        let rest = whole[from + last..from + close].trim_end().clone()
+        return .Some("${whole[..from + last]}${if comma { "" } else { "," }}$rest\n$line\n${std.text.repeat("  ", deep)}${whole[from + close..]}")
+    }
+    .None
+}

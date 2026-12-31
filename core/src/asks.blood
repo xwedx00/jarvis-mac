@@ -1,0 +1,56 @@
+namespace jarvis
+
+// Questions to the user. They can be answered with a click, by typing or by voice.
+
+@derive(Eq, Show)
+pub struct Choice { pub key: str, pub text: str, pub why: str = "" }
+
+@derive(Copy, Eq, Show)
+pub enum AskKind { Allow, Choose, Tell }
+
+pub struct Ask {
+    pub n: u64
+    /// The agent and the call that wait for it.
+    pub agent: str
+    pub call: str
+    pub kind: AskKind
+    pub title: str
+    pub detail: str = ""
+    pub options: Vec<Choice> = []
+    /// What a lasting yes would allow, and the program that it is about.
+    pub always: str = ""
+    pub program: str = ""
+    pub free: bool = false
+    /// The process that stands still until this is answered.
+    pub paused: i32 = 0
+}
+
+pub fn AskKind.name(k: AskKind) -> str { match k { .Allow => "allow", .Choose => "choose", .Tell => "tell" } }
+
+pub fn Ask.fields(a: Ask) -> str {
+    let options = ["{\"key\":${q(o.key)},\"text\":${q(o.text)}${if o.why.is_empty() { "" } else { ",\"why\":${q(o.why)}" }}}" for o in a.options]
+    "\"ask\":${a.n},\"id\":${q(a.agent)},\"kind\":\"${a.kind.name()}\",\"title\":${q(a.title)},\"detail\":${q(a.detail)},\"options\":[${std.text.join(options, ",")}],\"always\":${q(a.always)},\"free\":${a.free}"
+}
+
+/// What the user decided.
+@derive(Eq, Show)
+pub struct Decision { pub yes: bool = false, pub key: str = "", pub text: str = "", pub always: bool = false }
+
+/// What spoken or typed words mean for a question, or nothing when they are about something else.
+pub fn Ask.understand(a: Ask, words: str) -> Option<Decision> {
+    let w = std.text.lower(words.trim().trim_matches(".!?, "))
+    if a.kind == .Allow {
+        if w is "always" | "yes always" | "yes, always" | "always allow" && !a.always.is_empty() { return .Some(Decision { yes: true, key: "always", always: true }) }
+        if w is "yes" | "yeah" | "yep" | "yes please" | "yes, please" | "sure" | "ok" | "okay" | "go ahead" | "do it" | "yes do it" | "yes, do it" | "allow" | "allow it" | "fine" { return .Some(Decision { yes: true, key: "yes" }) }
+        if w is "no" | "nope" | "no thanks" | "no, thanks" | "don't" | "don't do it" | "no don't" | "no, don't" | "deny" { return .Some(Decision { key: "no" }) }
+        return .None
+    }
+    let names: Vec<str> = ["one", "two", "three", "four", "five", "six"]
+    let order: Vec<str> = ["first", "second", "third", "fourth", "fifth", "sixth"]
+    for i in 0..a.options.len() {
+        let o = a.options[i]
+        let number = i < 6 && (w == names[i] || w == "option ${names[i]}" || w == "option ${i + 1}" || w == "${i + 1}" || w == order[i] || w == "the ${order[i]}" || w == "the ${order[i]} one" || w == "number ${names[i]}")
+        if number || w == std.text.lower(o.key) || w == std.text.lower(o.text) { return .Some(Decision { yes: true, key: o.key.clone(), text: o.text.clone() }) }
+    }
+    if a.free && !w.is_empty() { .Some(Decision { yes: true, text: words.trim() }) } else { .None }
+}

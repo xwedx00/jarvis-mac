@@ -1,0 +1,326 @@
+namespace engine
+
+// Skills: instructions that a model reads when it needs them. The model is told their names and what they are for,
+// and gets the rest with the tool `skill`, or because the person put one into a prompt.
+
+/// What is known of a skill. Its text is read when somebody wants it.
+@derive(Eq, Show)
+pub struct SkillDef {
+    /// The name of its folder, or of its file when it is one at the top.
+    pub id: str
+    pub name: str
+    pub about: Option<str> = .None
+    pub path: str
+    /// Whether the model may use it by itself, when the file says something about that.
+    pub auto: Option<bool> = .None
+}
+
+/// How deep below a folder for skills one can be.
+priv const SKILL_DEPTH: u64 = 6
+/// The most folders one of them is searched for skills.
+priv const MOST_SKILL_FOLDERS: u64 = 20_000
+
+/// Folders that hold what programs made. No skill is in them, and they are not among the files of one.
+priv fn is_made(name: str) -> bool { name is "node_modules" | ".git" | ".venv" | "venv" | "__pycache__" }
+
+// --- Finding them ---
+
+/// The files with skills in a folder, in the order of their paths: `SKILL.md` in it or up to six folders down, below
+/// which nothing more is looked for, and every other `.md` that is not in a folder of its own.
+priv fn skill_files(dir: str, mut stamps: Vec<Stamp>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let left: Vec<Below> = [Below { path: dir.clone(), inside: [] }]
+    let seen: u64 = 0
+    while !left.is_empty() {
+        let at = left.pop() ?? break
+        seen += 1
+        let stamp = stamp_of(at.path)
+        if seen > MOST_SKILL_FOLDERS { break }
+        let there = stat_through(at.path)
+        stamps.push(stamp)
+        let .Some(st) = there else { continue }
+        let .Some(id) = st.file_id() else { continue }
+        // A link that leads to where it stands would give the same skills once more.
+        if !(st.kind is .Dir) || at.inside.contains(id) { continue }
+        let inside = at.inside.clone()
+        inside.push(id)
+        let (skill, files, folders): (bool, Vec<str>, Vec<str>) = (false, [], [])
+        for e in std.sys.Fs.list(at.path) ?? [] {
+            if e.name.starts_with(".") || is_made(e.name) { continue }
+            let path = "${at.path}/${e.name}"
+            let kind = if e.kind is .Symlink { if stat_through(path) is .Some(x) { x.kind } else { e.kind } } else { e.kind }
+            if kind is .Dir { folders.push(path) } else if kind is .File { if e.name == "SKILL.md" { skill = true } else if e.name.ends_with(".md") { files.push(path) } }
+        }
+        if skill { out.push("${at.path}/SKILL.md"); continue }
+        if at.inside.is_empty() { out.append_move(files) }
+        if at.inside.len() < SKILL_DEPTH { for f in folders { left.push(Below { path: f.clone(), inside: inside.clone() }) } }
+    }
+    out.sort()
+    out
+}
+
+/// What `disable-model-invocation` and its like say, in all the ways people write it.
+priv fn said_yes(v: std.json.Value) -> Option<bool> {
+    if v.as_bool() is .Some(on) { return .Some(on) }
+    let text = if v.as_u64() is .Some(n) { "$n" } else { ocb.lower((v.as_str() ?? "").trim()) }
+    match text { "true" | "yes" | "on" | "1" => .Some(true), "false" | "no" | "off" | "0" => .Some(false), _ => .None }
+}
+
+/// Reads what a skill's file says about it, and the text below that. `None` when OpenCode would leave it out.
+priv fn read_skill(dir: str, path: str) -> Option<(SkillDef, str)> needs { std.sys.Fs } {
+    let text = read_small(path)?
+    if text.is_empty() { return .None }
+    let (head, body) = split_front(text)?
+    if !head.is_object() || !is_text_or_none(head, "name") || !is_text_or_none(head, "description") { return .None }
+    let leaf = leaf_of(path)
+    let id = if folder_of(path) == dir && leaf != "SKILL.md" { leaf[..leaf.len() - 3].clone() } else { leaf_of(folder_of(path)) }
+    let auto: Option<bool> = if head.get_view("disable-model-invocation") is .Some(x) && said_yes(x) == .Some(true) { .Some(false) } else { .None }
+    if head.get_view("metadata") is .Some(m) && m.get_view("opencode/autoinvoke") is .Some(x) && said_yes(x).is_some() { auto = said_yes(x) }
+    .Some((SkillDef { id: id.clone(), name: told(head, "name") ?? id, about: told(head, "description"), path: path.clone(), auto }, body))
+}
+
+/// Puts a skill in the place of one with the same ID, or behind the others.
+priv fn put_skill(mut all: Vec<SkillDef>, move d: SkillDef) { if all.find_index({ x => x.id == d.id }) is .Some(i) { all[i] = d } else { all.push(d) } }
+
+/// The folders for skills of a project, those that count least first: what other programs have in `.claude` and
+/// `.agents`, those of the settings folders, and those that the settings name. Whose each is comes with it.
+priv fn skill_folders(root: str, home: str, data: str, env: std.sys.EnvMap, named: Vec<Named>) -> Vec<(str, Voice)> needs { std.sys.Fs } {
+    let above: Vec<str> = [root.clone()]
+    while above[above.len() - 1] != "/" { above.push(folder_of(above[above.len() - 1])) }
+    above.reverse()
+    let out: Vec<(str, Voice)> = []
+    for of in [".claude", ".agents"] {
+        let own = file_id_at("$home/$of")
+        out.push(("$home/$of/skills", .Own))
+        for d in above {
+            let dir = if d == "/" { "/$of" } else { "$d/$of" }
+            let id = file_id_at(dir)
+            if id.is_some() && id != own { out.push(("$dir/skills", .Project)) }
+        }
+    }
+    for f in settings_folders(root, home, env) { for kind in ["skill", "skills"] { out.push(("${f.0}/$kind", f.1)) } }
+    for n in named {
+        if is_address(n.text) {
+            // What was fetched from there. Each skill has a folder that is looked at by itself.
+            let kept = skills_folder(data, n.text)
+            for e in std.sys.Fs.list(kept) ?? [] { if e.kind is .Dir && !e.name.starts_with(".") { out.push(("$kept/${e.name}", .Own)) } }
+            continue
+        }
+        let path = named_folder(n.text, root, home)
+        if !out.any({ o => o.0 == path }) { out.push((path, n.voice)) }
+    }
+    out
+}
+
+priv fn named_folder(text: str, root: str, home: str) -> str { std.path.normalize(if text == "~" || text.starts_with("~/") { "$home${text[1..]}" } else if text.starts_with("/") { text.clone() } else { "$root/$text" }) }
+
+/// Whether something in the settings is a place in the web.
+priv fn is_address(text: str) -> bool { text.starts_with("https://") || text.starts_with("http://") }
+
+/// Reads which skills there are. While the person has not allowed what a project wants, a link in it must not lead
+/// out of it.
+priv fn find_skills(s: Settings, root: str, home: str, data: str, env: std.sys.EnvMap, mut stamps: Vec<Stamp>) -> Vec<SkillDef> needs { std.sys.Fs } {
+    let all: Vec<SkillDef> = [OWN_SKILL.def()]
+    let top = std.sys.Fs.resolve(project_of(root).top) ?? root.clone()
+    for (dir, voice) in skill_folders(root, home, data, env, s.small.skills) {
+        for path in skill_files(dir, mut stamps) {
+            stamps.push(stamp_of(path))
+            if voice == .Project && s.trust != .Off {
+                let real = std.sys.Fs.resolve(path) ?? continue
+                // Folders that the settings name as the project's own can be such links, too.
+                let named = s.small.skills.any({ n => !leads_out(n.text) && named_folder(n.text, root, home) == dir })
+                if !path_within(top, real) && (if named { !s.may_follow(real) } else { s.is_guest() && !path_within(folder_of(folder_of(dir)), real) }) { continue }
+            }
+            if read_skill(dir, path) is .Some((d, _)) { put_skill(mut all, d) }
+        }
+    }
+    all
+}
+
+/// Whether the project's settings want something that the person has not allowed.
+pub fn Settings.is_guest(s: Settings) -> bool { s.trust is .Open | .No }
+
+/// The skills for a folder. They are looked for when somebody wants to know, and again once something changes there.
+pub fn Hub.skills_at(h: Hub, root: str) -> Vec<SkillDef> needs { std.sys.Fs } {
+    // Each step asks for them, so nothing else is copied for that.
+    if root == h.setup.place.root { if h.state.with({ mut s => s.settings.skills.clone() }) is .Some(all) { return all.clone() } }
+    let s = h.settings_for(root)
+    if s.skills is .Some(all) { return all.clone() }
+    let stamps: Vec<Stamp> = []
+    let found = find_skills(s, root, h.setup.place.home, h.setup.place.data, h.setup.env, mut stamps)
+    h.state.with { mut s =>
+        if root == h.setup.place.root { s.settings.skills = .Some(found.clone()); s.settings.skill_stamps = stamps.clone() }
+        for e in mut s.elsewhere { if e.root == root { e.settings.skills = .Some(found.clone()) } }
+    }
+    found
+}
+
+/// Those that a model is told of: they say what they are for, may be used by a model, and no rule forbids them.
+pub fn Hub.offered_skills(h: Hub, root: str, rules: Vec<Rule>) -> Vec<SkillDef> needs { std.sys.Fs } {
+    let out = h.skills_at(root)
+    out.retain { d => d.about.is_some() && d.auto != .Some(false) && effect_for(rules, "skill", [d.id.clone()]) != .Some(.Deny) }
+    out.sort_by { a, b => in_order(a.id, b.id) }
+    out
+}
+
+/// `/api/skill`: all of them, for the person.
+pub fn Hub.on_skills(h: Hub, method: str, parts: Vec<str>, r: Route, body: std.json.Value, mut todo: Vec<Job>) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    if method != "get" || !parts.is_empty() { fail no_such(method, r) }
+    let root = r.get("location[directory]")
+    if root.is_empty() { root = h.setup.place.root.clone() }
+    h.look_again(root, mut todo)
+    let items = [d.json() for d in h.skills_at(root)]
+    (200, "{\"location\":{\"directory\":${ocb.quote(root)}},\"data\":[${std.text.join(items, ",")}]}")
+}
+
+fn SkillDef.json(d: SkillDef) -> str {
+    let more = "${if d.about is .Some(x) { ",\"description\":${ocb.quote(x)}" } else { "" }}${if d.auto is .Some(on) { ",\"autoinvoke\":$on" } else { "" }}"
+    "{\"id\":${ocb.quote(d.id)},\"name\":${ocb.quote(d.name)}$more,\"path\":${ocb.quote(d.path)}}"
+}
+
+// --- Using one ---
+
+/// The most files of a skill that a model is told of.
+priv const SAMPLE: u64 = 10
+
+/// A skill as the model reads it, in OpenCode's words. `None` when it is not there any more.
+pub fn skill_text(d: SkillDef) -> Option<str> needs { std.sys.Fs } {
+    let built_in = d.path == OWN_SKILL.path
+    let dir = if built_in { "skill://${d.id}" } else { folder_of(d.path) }
+    let body = if built_in { OWN_SKILL.text.clone() } else { (read_skill("", d.path)?).1 }
+    let files: Vec<str> = []
+    if !built_in && leaf_of(d.path) == "SKILL.md" {
+        let stamps: Vec<Stamp> = []
+        files = files_below(dir, false, { name, folder => if folder { !is_made(name) } else { name != "SKILL.md" } }, mut stamps)
+        files.truncate(SAMPLE)
+    }
+    let list = std.text.join(["<file>$f</file>\n" for f in files], "")
+    .Some("<skill_content name=\"${d.name}\">\n# Skill: ${d.name}\n\n${body.trim()}\n\nBase directory for this skill: $dir\nRelative paths in this skill (e.g., scripts/, reference/) are relative to this base directory.\nNote: file list is sampled.\n\n<skill_files>\n$list</skill_files>\n</skill_content>")
+}
+
+priv const SKILL_ABOUT: str = "Load a specialized skill's instructions and resources into the current conversation when the task at hand matches its description.\n\nThe skill ID must match an available skill or a skill explicitly referenced by the user."
+priv const SKILL_SCHEMA: str = r##"{"type":"object","properties":{"id":{"type":"string","description":"The ID of an available skill or a skill explicitly referenced by the user"}},"required":["id"],"additionalProperties":false}"##
+
+/// Puts the tool for skills on the table.
+pub fn Hub.skill_tool(h: Hub) needs { Parts } {
+    // Refused only when a plugin has put a tool of its own in its place.
+    let _ = h.set_tools(.Words, [ExtraTool { name: "skill", own_name: "skill", maker: .Words, about: SKILL_ABOUT, schema: SKILL_SCHEMA, acts_on: "id", asks: false, reads: true }])
+}
+
+/// What a tool of `Maker.Words` wants to do, for the rules. `None` when `name` is not one of them.
+pub fn words_wants(name: str, args: std.json.Value, place: Place) -> Option<Vec<Want>> { .None }
+
+/// Runs a tool of `Maker.Words`.
+pub fn Hub.run_words_tool(h: Hub, r: Run, m: Saved, c: Asked, t: ExtraTool, args: std.json.Value) -> Ended needs { Io } {
+    let id = ocb.text_at(args, "id")
+    let all = h.skills_at(r.place.root)
+    let .Some(i) = all.find_index({ d => d.id == id }) else { return Ended.failed("tool.execution", "Unable to load skill $id") }
+    let .Some(text) = skill_text(all[i]) else { return Ended.failed("tool.execution", "Unable to load skill $id") }
+    let dir = if all[i].path == OWN_SKILL.path { "skill://$id" } else { folder_of(all[i].path) }
+    Ended { outcome: Outcome { text, metadata: "{\"name\":${ocb.quote(all[i].name)},\"directory\":${ocb.quote(dir)}}" } }
+}
+
+/// The skills that a prompt names in `skills`, as files that go with it.
+fn Hub.read_skills(h: Hub, root: str, body: std.json.Value) -> Vec<Attached> needs { Io } fails { Refusal } {
+    let out: Vec<Attached> = []
+    let .Some(list) = body.get_view("skills") else { return out }
+    let all = h.skills_at(root)
+    for i in 0..(if list.is_array() { list.len() } else { 0 }) {
+        let .Some(x) = list.at_view(i) else { continue }
+        let id = ocb.text_at(x, "id")
+        if out.any({ a => a.name == id }) { continue }
+        let known = all.find_index({ d => d.id == id })
+        let text: Option<str> = if known is .Some(k) { skill_text(all[k]) } else { .None }
+        let .Some(said) = text else { fail Refusal { status: 400, tag: "InvalidRequestError", message: "Skill not found: $id", about: "\"field\":\"skills\"," } }
+        let hash = try { keep_blob(h.setup.place.data, said)? } catch { e => fail unsaved(e) }
+        let a = Attached { hash, mime: SKILL_SORT, name: id, size: said.len() }
+        if x.get_view("mention") is .Some(m) { a.mention = ocb.text_at(m, "text"); a.start = ocb.num_at(m, "start"); a.end = ocb.num_at(m, "end") }
+        out.push(a)
+    }
+    out
+}
+
+/// What the text of a skill is called among the files of a prompt.
+pub const SKILL_SORT: str = "text/x-opencode-skill"
+
+// --- The one that is always there ---
+
+/// A skill that comes with this program.
+priv struct BuiltIn { id: str, name: str, about: str, path: str, text: str }
+
+priv fn BuiltIn.def(b: BuiltIn) -> SkillDef { SkillDef { id: b.id.clone(), name: b.name.clone(), about: .Some(b.about.clone()), path: b.path.clone() } }
+
+/// OpenCode's own, for questions about it, without what this program does not have. Its other one, for reporting bugs to
+/// the makers of OpenCode, is not here: they are not the ones who can do something about bugs of this program.
+priv const OWN_SKILL: BuiltIn = BuiltIn {
+    id: "opencode", name: "OpenCode", path: "skill://opencode/SKILL.md",
+    about: "Use this skill for any question about OpenCode itself, including how OpenCode works, using or configuring it, migrating from V1 to V2, troubleshooting it, developing plugins or integrations, using the OpenCode SDK, clients, server, or API, and contributing to the OpenCode codebase. Also use it for OpenCode agents, commands, skills, tools, permissions, MCP servers, providers, models, themes, keybinds, formatters, the CLI, TUI, desktop app, and web app.",
+    text: r##"# OpenCode
+
+You are running in OpenCode in Blood (`ocb`), an unofficial rewrite of OpenCode's terminal app and server as one program. It reads the
+same settings files as OpenCode and follows OpenCode 2.6.6. It has no desktop or web app, no background service, no SDK
+and no HTTP server, so what the documentation says about those does not hold here.
+
+This is an index of core OpenCode concepts. Before answering a question or editing config, fetch the linked page at
+<https://opencode.ai/docs/> and use it as the source of truth. Follow links from that page for detail, or fetch
+<https://opencode.ai/docs/llms.txt> to find the right page.
+
+## Version policy
+
+Answer for OpenCode V2. Use <https://opencode.ai/docs/> for V2, and do not use web search when the V2 docs cover the question. Consult
+<https://opencode.ai/v1/docs/> (V1) only when the user asks about V1 or as migration input, and still produce V2 output
+unless they ask for V1. <https://opencode.ai/config.json> still accepts deprecated V1 fields; never recommend fields it marks deprecated. If V2 docs are missing or contradictory, say so instead of falling back to V1.
+
+## [CLI](https://opencode.ai/docs/cli)
+
+Terminal and TUI preferences (themes, input, sessions, tabs, diffs, alerts, keybindings) live in global
+`~/.config/opencode/cli.json` (or `$XDG_CONFIG_HOME/opencode/cli.json`). There is no project-local CLI config. `ocb` only reads
+that file: what the user changes in it is kept in `cli.json` in its own data folder (`~/.local/share/ocb`), and counts more.
+Most settings are also under `Ctrl+P` → **Open settings**.
+
+- [CLI settings](https://opencode.ai/docs/cli/config): terminal-only settings; do not put these in `opencode.json(c)`.
+- [Keybinds](https://opencode.ai/docs/cli/keybinds): configured under `keybinds` in `cli.json` (`keybinds.leader` for the leader key, `leader.timeout` for timing; disable with `"none"` or `false`). Never guess command IDs, defaults, or key syntax.
+
+## [OpenCode configuration](https://opencode.ai/docs/config)
+
+Uses JSON or JSONC with the published schema:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+}
+```
+
+Global config lives at `~/.config/opencode/opencode.json(c)`. Project config lives in any directory as `opencode.json(c)` or
+`.opencode/opencode.json(c)`. Discovery walks from the filesystem root down to the current directory, merging direct
+`opencode.json(c)` files first, then `.opencode/opencode.json(c)` files, so any `.opencode` config overrides any direct
+config, and both override global config.
+
+Common fields: `model`, `default_agent`, `permissions`, `agents`, `commands`, `plugins`, `providers`, `mcp`, `skills`, `instructions`, `references`, `formatter`.
+
+Config changes apply without a restart: files are looked at before each prompt and step. Use `/reload` to force a full reload.
+
+Preserve unrelated settings when editing, never guess field shapes, and keep `$schema` in examples without fetching it as a V2 reference.
+
+## [MCP servers](https://opencode.ai/docs/mcp-servers)
+
+Configured under `mcp.servers`. Remote servers use OAuth by default. If one needs auth, tell the user to run `/mcps`,
+select it, and sign in. Report the server as awaiting sign-in until status confirms connected.
+
+Do not ask for or store an API key when OAuth is supported. For header-based auth, use `{env:MCP_API_KEY}` instead of inline secrets.
+
+## [V1 to V2 migration](https://opencode.ai/docs/migrate-v1)
+
+V1 config files and `.opencode/` definitions remain compatible. Converting to native V2 config is optional. When asked to
+migrate, inspect the full config, and preserve behavior and unrelated settings.
+
+## [Plugins](https://opencode.ai/docs/build/plugins)
+
+Covers hooks, tools, plugin context, and package entrypoints. `ocb` runs plugins with Bun or Node.
+
+## [Troubleshooting](https://opencode.ai/docs/troubleshooting)
+
+- `/project` shows which settings files were read, what is wrong with them, and which settings are not used here.
+- Do not delete or edit saved sessions while diagnosing.
+- Redact API keys, auth headers, prompts, file contents, and other sensitive data before sharing diagnostics."##,
+}

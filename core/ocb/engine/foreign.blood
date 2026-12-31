@@ -1,0 +1,130 @@
+namespace engine
+
+// The sessions that the person has in OpenCode. Its database is read with `sqlite3`, and only ever read: opening
+// one of the sessions copies it here, and from then on it is ocb's.
+
+/// What is asked for at a time: a session that is larger is not read.
+priv const MOST_FOREIGN: u64 = 1_000_000_000
+priv const FOREIGN_NS: u64 = 60_000_000_000
+
+/// Where OpenCode keeps its things, when it has sessions here.
+fn Hub.foreign_dir(h: Hub) -> Option<str> needs { std.sys.Fs } {
+    let base = h.setup.env.get("XDG_DATA_HOME") ?? ""
+    let dir = if base.starts_with("/") { "$base/opencode" } else if h.setup.place.home.is_empty() { return .None } else { "${h.setup.place.home}/.local/share/opencode" }
+    if std.sys.Fs.exists("$dir/opencode.db") ?? false { .Some(dir) } else { .None }
+}
+
+/// Whether what the database is given by others is empty or missing. Then nobody has it open for writing.
+priv fn is_settled(db: str) -> bool needs { std.sys.Fs } { let st = std.sys.Fs.stat("$db-wal") ?? return true; st.len == 0 }
+
+priv fn sql_text(s: str) -> str { "'${s.replace("'", "''").replace("\0", "")}'" }
+
+/// The rows of a question to OpenCode's database, each a line of JSON, or why there are none.
+fn Hub.ask_foreign(h: Hub, dir: str, sql: str) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Process } { ask_database(database_program(h.setup.env), "$dir/opencode.db", sql) }
+
+/// The program that reads databases.
+pub fn database_program(env: std.sys.EnvMap) -> str needs { std.sys.Fs } { find_program("sqlite3", "/", env) ?? "/usr/bin/sqlite3" }
+
+/// The rows of a question to a database of another program, each a line of JSON, or why there are none.
+pub fn ask_database(program: str, db: str, sql: str) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists(program) ?? false) { return .Err("there is no `sqlite3` on this computer") }
+    let name = db.replace("%", "%25").replace("?", "%3F").replace("#", "%23")
+    let why = ""
+    // While nobody writes, the file is read as it is, which leaves no trace at all. If somebody has begun meanwhile,
+    // it is read again in the way that others notice.
+    for still in [true, false] {
+        if still && !is_settled(db) { continue }
+        let cmd = std.sys.command(program)
+        cmd.args = ["-batch", "-noheader", "-list", "-init", "/dev/null", "-readonly", "-cmd", ".timeout 2000", "file:$name?${if still { "immutable=1" } else { "mode=ro" }}", sql.clone()]
+        cmd.timeout_ns = FOREIGN_NS
+        let done: Result<std.sys.BytesOutput, std.sys.IoError> = try std.sys.run_bytes(cmd, MOST_FOREIGN)
+        match done {
+            .Ok(o) => {
+                if o.truncated { return .Err("the session is too large") }
+                let bad = !(o.status is .Code { code } && code == 0)
+                why = std.text.from_utf8_lossy(o.stderr.view_of()).trim().clone()
+                if still && !is_settled(db) { continue }
+                if bad { return .Err(if why.contains("no such") { "its database has a form that ocb does not know" } else { ocb.fit(ocb.tidy(why), 200) }) }
+                return .Ok([l.clone() for l in std.text.from_utf8_lossy(o.stdout.view_of()).split("\n") if !l.is_empty()])
+            },
+            .Err(e) => return .Err(io_text(e)),
+        }
+    }
+    .Err(if why.is_empty() { "its database is in use" } else { ocb.fit(ocb.tidy(why), 200) })
+}
+
+/// The columns of a session that are used here, as JSON that `info_from` reads.
+priv const FOREIGN_INFO: str = """
+json_object('id', s.id, 'parentID', s.parent_id, 'title', s.title, 'agent', s.agent, 'model', json(s.model), 'cost', s.cost,
+  'tokens', json_object('input', s.tokens_input, 'output', s.tokens_output, 'reasoning', s.tokens_reasoning, 'cache', json_object('read', s.tokens_cache_read, 'write', s.tokens_cache_write)),
+  'time', json_object('created', s.time_created, 'updated', s.time_updated, 'archived', s.time_archived), 'location', json_object('directory', s.directory),
+  'fork', json_object('sessionID', s.fork_session_id), 'revert', json(s.revert))
+"""
+
+/// OpenCode's sessions that fit a question, the last used first, but for those that were copied already. Whether they
+/// could be read is told once by the screen.
+pub fn Hub.foreign_sessions(h: Hub, q: Sought) -> Vec<SessionInfo> needs { Io, Parts } {
+    if h.foreign_dir() is .Some(dir) { h.list_foreign(dir, q) } else { [] }
+}
+
+@cold
+fn Hub.list_foreign(h: Hub, dir: str, q: Sought) -> Vec<SessionInfo> needs { Io, Parts } {
+    // Nobody but its own sessions has subagents there.
+    if !(q.parent is "" | "null") { let up = h.info(q.parent) ?? return []; if up.origin.is_empty() { return [] } }
+    let where: Vec<str> = ["s.workspace_id is null"]
+    if !q.directory.is_empty() { where.push("s.directory = ${sql_text(q.directory)}") }
+    if q.parent == "null" { where.push("s.parent_id is null") } else if !q.parent.is_empty() { where.push("s.parent_id = ${sql_text(q.parent)}") }
+    if q.archived is .Some(on) { where.push("s.time_archived is ${if on { "not " } else { "" }}null") }
+    if !q.search.is_empty() { where.push("instr(lower(s.title), ${sql_text(q.search)}) > 0") }
+    // Those that are here already are not counted by the database.
+    let here = stored_ids(h.setup.place.data)
+    match h.ask_foreign(dir, "select $FOREIGN_INFO from session_v2 s where ${std.text.join(where, " and ")} order by s.time_updated desc limit ${std.num.min(q.most + here.len(), 5_000)}") {
+        .Ok(rows) => {
+            let out: Vec<SessionInfo> = []
+            for l in rows {
+                let i = info_from(std.json.Value.parse(l) ?? continue)
+                if is_session_id(i.id) && !here.contains(i.id) { out.push(SessionInfo { origin: "opencode", ..i }) }
+            }
+            out
+        },
+        .Err(why) => { h.emit("session.foreign.failed", h.setup.place.root, "", "{\"message\":${ocb.quote("Your OpenCode sessions are not listed: $why")}}"); [] },
+    }
+}
+
+/// Whether a session that is asked for may be one of OpenCode's that is not here yet. That takes a while to find out.
+pub fn Hub.may_be_foreign(h: Hub, sid: str) -> bool needs { std.sys.Fs } {
+    if !is_session_id(sid) || h.state.with({ mut s => s.infos.any({ i => i.id == sid }) }) { return false }
+    if std.sys.Fs.exists("${sessions_dir(h.setup.place.data)}/$sid.jsonl") ?? true { return false }
+    h.foreign_dir().is_some()
+}
+
+/// Copies one of OpenCode's sessions, so that it can be gone on with here. `None` when it has no such session.
+pub fn Hub.adopt(h: Hub, sid: str) -> Option<SessionInfo> needs { Io } fails { Refusal } {
+    if h.may_be_foreign(sid) { h.copy_foreign(sid)? } else { .None }
+}
+
+@cold
+fn Hub.copy_foreign(h: Hub, sid: str) -> Option<SessionInfo> needs { Io } fails { Refusal } {
+    let dir = h.foreign_dir()?
+    let parts = "(select json_group_array(json(p.data)) from (select data from session_part where message_id = m.id order by ordinal) p)"
+    let sql = "select $FOREIGN_INFO from session_v2 s where s.id = ${sql_text(sid)}; select json_object('id', m.id, 'type', m.type, 'data', json(m.data), 'parts', json($parts)) from session_message m where m.session_id = ${sql_text(sid)} order by m.seq"
+    let rows = match h.ask_foreign(dir, sql) { .Ok(rows) => rows, .Err(why) => fail out_of_order("OpenCode's session could not be read: $why") }
+    if rows.is_empty() { return .None }
+    let about = std.json.Value.parse(rows[0]) ?? fail out_of_order("OpenCode's session could not be read")
+    let info = SessionInfo { origin: "opencode", ..info_from(about) }
+    if info.id != sid { return .None }
+    info.project = project_of(info.directory).id
+    let messages: Vec<Saved> = []
+    let l = Lender { blobs: "$dir/blobs" }
+    for i in 1..rows.len() {
+        let v = std.json.Value.parse(rows[i]) ?? continue
+        let whole = view_at(v, "data")
+        // Newer versions keep the parts of a reply on their own.
+        let parts = view_at(v, "parts")
+        let extra = "{\"id\":${ocb.quote(ocb.text_at(v, "id"))},\"type\":${ocb.quote(ocb.text_at(v, "type"))}${if parts.is_array() && parts.len() > 0 { ",\"content\":${parts.encode()}" } else { "" }}}"
+        if l.message(merged(whole, std.json.Value.parse(extra) ?? continue), h.setup.place.data) is .Some(m) { messages.push(m) }
+    }
+    try { keep_whole(h.setup.place.data, info, messages, spent_of(about))? } catch { e => fail unsaved(e) }
+    h.state.with { mut s => s.infos.push(info.clone()) }
+    .Some(info)
+}

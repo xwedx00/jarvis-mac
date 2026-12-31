@@ -1,0 +1,170 @@
+namespace ocb
+
+// The few helpers of ocb's other files that the engine uses, unchanged but for `fit`, `tidy` and `looked_at`, which leaned on
+// the terminal screen.
+
+pub const VERSION: str = "0.1.0"
+
+pub const DOLLAR: u64 = 1_000_000_000_000
+
+/// The amount under `key`, or 0.
+pub fn money_at(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(n) && n is .Number { value } { money_of(value.text) } else { 0 } }
+
+/// An amount as a JSON number of dollars.
+pub fn money_json(m: u64) -> str {
+    let rest = "${DOLLAR + m % DOLLAR}"
+    let cut = rest.len()
+    while cut > 1 && rest.byte(cut - 1) == '0' { cut -= 1 }
+    if cut == 1 { "${m / DOLLAR}" } else { "${m / DOLLAR}.${rest[1..cut]}" }
+}
+
+/// Reads a JSON number of dollars, such as `0.0123` or `1.5e-05`. Anything else, and less than nothing, is 0.
+pub fn money_of(text: str) -> u64 {
+    // Digits without the point, and how many of them stand behind it.
+    let (digits, behind, point): (u64, i64, bool) = (0, 0, false)
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '.' && !point { point = true }
+        else if b >= '0' && b <= '9' {
+            // 17 digits are more than such a number has, and those behind would not change the sum.
+            if digits < DOLLAR * 100_000 { digits = digits * 10 + (b - '0').to_u64(); if point { behind += 1 } } else if !point { behind -= 1 }
+        }
+        else if b == 'e' || b == 'E' {
+            let minus = text[i + 1..].starts_with("-")
+            if minus || text[i + 1..].starts_with("+") { i += 1 }
+            let power = std.num.min(std.num.parse_u64(text[i + 1..]) ?? 0, 40).to_i64()
+            behind -= if minus { 0 - power } else { power }
+            break
+        }
+        else { return 0 }
+        i += 1
+    }
+    let out = digits
+    while behind < 12 { if out > std.u64.MAX / 10 { return std.u64.MAX }; out *= 10; behind += 1 }
+    while behind > 13 { out /= 10; behind -= 1 }
+    if behind == 13 { (out + 5) / 10 } else { out }
+}
+
+/// Lowercases ASCII letters.
+pub fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for b in std.bytes.of_str(s) { out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    out.into_str_lossy()
+}
+
+/// Percent-encodes a query value.
+pub fn encoded(s: str) -> str {
+    let out = ""
+    let hex = "0123456789ABCDEF"
+    for b in std.bytes.of_str(s) {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '/'
+        if plain && b < 128 { out.push_byte(b) } else {
+            let hi = (b / 16).to_u64()
+            let lo = (b % 16).to_u64()
+            out.push("%")
+            out.push(hex[hi..hi + 1])
+            out.push(hex[lo..lo + 1])
+        }
+    }
+    out
+}
+
+priv const SLUG_FIRST: [str; 29] = ["brave", "calm", "clever", "cosmic", "crisp", "curious", "eager", "gentle", "glowing", "happy", "hidden", "jolly", "kind", "lucky", "mighty", "misty", "neon", "nimble", "playful", "proud", "quick", "quiet", "shiny", "silent", "stellar", "sunny", "swift", "tidy", "witty"]
+
+priv const SLUG_LAST: [str; 31] = ["cabin", "cactus", "canyon", "circuit", "comet", "eagle", "engine", "falcon", "forest", "garden", "harbor", "island", "knight", "lagoon", "meadow", "moon", "mountain", "nebula", "orchid", "otter", "panda", "pixel", "planet", "river", "rocket", "sailor", "squid", "star", "tiger", "wizard", "wolf"]
+
+/// A name such as `quiet-otter`, picked by a number that is another one each time.
+pub fn new_slug(seed: u64) -> str {
+    let n = seed / 1_000
+    "${SLUG_FIRST[n % 29]}-${SLUG_LAST[n / 29 % 31]}"
+}
+
+pub fn title_case(s: str) -> str {
+    if s.is_empty() { return "" }
+    let b = s.byte(0)
+    if b >= 'a' && b <= 'z' {
+        let out = std.text.from_scalar((b - 32).to_u32())
+        out.push(s[1..s.len()])
+        return out
+    }
+    s.clone()
+}
+
+pub fn basic_auth(user: str, password: str) -> str {
+    let raw = std.bytes.of_str("$user:$password")
+    let out: Vec<u8> = Vec.filled<u8>(std.enc.base64_encoded_len(raw.len(), .Standard), 0)
+    let n = std.enc.base64_encode_into(raw, .Standard, mut out)
+    "Basic ${std.text.from_utf8_lossy(out.view_of()[0..n])}"
+}
+
+/// The words for one of these events or messages, or nothing when it says that nothing changed.
+pub fn switch_words(kind: str, v: std.json.Value) -> str {
+    match kind {
+        "session.agent.selected" | "agent-switched" => {
+            let (now, was) = (text_at(v, "agent"), text_at(v, "previous"))
+            if now == was { "" } else if was.is_empty() { "Switched agent to ${title_case(now)}" } else { "Switched agent from ${title_case(was)} to ${title_case(now)}" }
+        },
+        "session.model.selected" | "model-switched" => {
+            let (now, was) = (v.get_view("model"), v.get_view("previous"))
+            let .Some(m) = now else { return "" }
+            let level = variant_at(m)
+            if was is .Some(w) && text_at(w, "id") == text_at(m, "id") && text_at(w, "providerID") == text_at(m, "providerID") { return if variant_at(w) == level { "" } else { "Switched variant to ${if level.is_empty() { "default" } else { level }}" } }
+            "Switched model to \0${text_at(m, "id")}\0${if level.is_empty() { "" } else { " ($level)" }}"
+        },
+        _ => { let to = if v.get_view("location") is .Some(l) { text_at(l, "directory") } else { "" }; if to.is_empty() { "" } else { "↳ Moved to $to" } },
+    }
+}
+
+/// The thinking level that goes with a model, or nothing for its usual one.
+pub fn variant_at(model: std.json.Value) -> str { let v = text_at(model, "variant"); if v == "default" { "" } else { v } }
+
+/// Stands where a request has its path when this program answers it itself.
+pub const LOOK: str = "local:paste"
+
+/// Cuts text to `most` characters, ending in an ellipsis when it was longer.
+pub fn fit(s: str, most: u64) -> str {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if !s.is_char_boundary(i) { continue }
+        n += 1
+        if n > most { return "${s[..i]}…" }
+    }
+    s.clone()
+}
+
+/// Text from elsewhere on one row, without control characters.
+pub fn tidy(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for b in std.bytes.of_str(s) { if b == '\n' || b == '\t' { out.push_byte(' ') } else if b >= 32 && b != 127 { out.push_byte(b) } }
+    out.into_str_lossy()
+}
+
+/// The terminal screen asked this for pasted paths. Nothing here does.
+pub fn looked_at(body: str) -> (u16, str) { (404, "{}") }
+
+/// JSON as `JSON.stringify(value, null, 2)` writes it.
+pub fn pretty(v: std.json.Value, deep: u64 = 0) -> str {
+    let (pad, end) = (std.text.repeat("  ", deep + 1), std.text.repeat("  ", deep))
+    if v.is_array() {
+        if v.len() == 0 { return "[]" }
+        return "[\n${std.text.join(["$pad${if v.at_view(i) is .Some(x) { pretty(x, deep + 1) } else { "null" }}" for i in 0..v.len()], ",\n")}\n$end]"
+    }
+    if !v.is_object() { return without_controls(v.encode()) }
+    if v.len() == 0 { return "{}" }
+    "{\n${std.text.join(["$pad${without_controls(quote(k))}: ${if v.get_view(k) is .Some(x) { pretty(x, deep + 1) } else { "null" }}" for k in engine.fields_of(v)], ",\n")}\n$end}"
+}
+
+/// JSON in which the control characters from 80 to 9F are written as numbers, which means the same. A terminal obeys them.
+pub fn without_controls(json: str) -> str {
+    let out = ""
+    let b: [u8] = json
+    let from: u64 = 0
+    for i in 1..std.num.max(b.len(), 1) {
+        if b[i - 1] != 0xC2 || b[i] >= 0xA0 { continue }
+        out.push(json[from..i - 1])
+        out.push("\\u${std.text.fmt_hex_u64(b[i].to_u64(), 4)}")
+        from = i + 1
+    }
+    if from == 0 { json.clone() } else { "$out${json[from..]}" }
+}

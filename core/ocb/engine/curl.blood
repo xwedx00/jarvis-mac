@@ -1,0 +1,343 @@
+namespace engine
+
+// HTTPS through the system's curl, so the binary needs no TLS of its own. Everything curl needs,
+// the key included, goes in on its standard input: arguments can be read by every process.
+
+/// A place in a request's body where the content of a file goes. It is read while the body is sent,
+/// so that a large picture is never in memory.
+@derive(Eq, Show)
+pub struct Hole {
+    /// How many bytes of the body come before it.
+    pub at: u64
+    pub path: str
+    /// Whether it goes in as a text, which must be inside quotes, instead of as base64.
+    pub as_text: bool = false
+}
+
+/// A request. With a `body` it is a POST of JSON, with a `form` a POST of fields, without one a GET.
+pub struct HttpAsk {
+    pub url: str
+    pub headers: Vec<str> = []
+    pub body: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The files that go into the body, in the order of their places.
+    pub holes: Vec<Hole> = []
+    pub form: Vec<(str, str)> = []
+    /// Another method than those, such as `DELETE`.
+    pub method: str = ""
+    /// Who is asked, for telling the person what is wrong with the address or the key.
+    pub who: str = "The provider"
+    /// Whether curl may ask for a compressed reply. Not for streams: it would hold pieces back.
+    pub squeeze: bool = false
+    /// How long the server may stay silent.
+    pub idle_ns: u64 = 300_000_000_000
+    /// The file whose lock says that this program lives, for a request that can take hours: curl then ends
+    /// with this program even when that is killed.
+    pub lock: str = ""
+    /// Whether an address on another computer may do without https. Only for what holds no key, and for a provider at an
+    /// address that the person's own settings name: see `Provider.is_open`.
+    pub open: bool = false
+}
+
+pub struct HttpHead {
+    pub status: u16 = 0
+    /// Names in lower case.
+    pub fields: Vec<(str, str)> = []
+}
+
+pub fn HttpHead.get(h: HttpHead, name: str) -> str {
+    for f in h.fields { if f.0 == name { return f.1.clone() } }
+    ""
+}
+
+/// How a request ended. `Enough` is when the reader wanted no more.
+@derive(Eq, Show)
+pub enum HttpEnd { Whole, Enough, Stopped, Broken { why: ModelError } }
+
+const HTTP_POLL_NS: u64 = 50_000_000
+const HTTP_CONNECT_S: u64 = 10
+/// How long after the idle limit curl gives up without being told to.
+const ORPHAN_S: u64 = 30
+const HTTP_PIECE: u64 = 262_144
+const HTTP_HEAD_MAX: u64 = 262_144
+
+/// The part of a URL that names the server.
+priv fn http_host(url: str) -> str {
+    let from = (try url.find("://")).ok() ?? return ""
+    let rest: view str = url[from + 3..]
+    let end: u64 = 0
+    while end < rest.len() && !(rest.byte(end) is '/' | '?' | '#') { end += 1 }
+    rest[0..end]
+}
+
+priv fn http_is_local(url: str) -> bool {
+    let host = http_host(url)
+    for name in ["localhost", "127.0.0.1", "[::1]"] {
+        if host == name || host.starts_with("$name:") { return true }
+    }
+    false
+}
+
+/// Whether text can stand inside quotes in curl's configuration without ending them.
+pub fn http_plain(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 0x20 || c > 0x7e || c == '"' || c == '\\' { return false }
+    }
+    true
+}
+
+/// Why a URL must not be asked, or nothing. Keys travel only over https, or stay on this machine.
+/// `http://localhost@evil.example` is not this machine, so names before an `@` are refused.
+priv fn http_refusal(ask: HttpAsk) -> str {
+    let host = http_host(ask.url)
+    if host.is_empty() || host.contains("@") || ask.url.contains(" ") || !http_plain(ask.url) { return "${ask.who}'s address is not a valid URL" }
+    let safe = ask.url.starts_with("https://") || (ask.url.starts_with("http://") && (ask.open || http_is_local(ask.url)))
+    if !safe { return "${ask.who}'s address must start with https://" }
+    for h in ask.headers { if !http_plain(h) { return "The API key holds characters a key cannot have" } }
+    for i in 0..ask.method.len() { if ask.method.byte(i) < 'A' || ask.method.byte(i) > 'Z' { return "This is no HTTP method" } }
+    ""
+}
+
+/// curl's configuration, without the body.
+priv fn http_config(ask: HttpAsk) -> str {
+    let plain = ask.url.starts_with("http://")
+    let out = "url = \"${ask.url}\"\nsilent\nno-buffer\ninclude\ngloboff\nsuppress-connect-headers\nconnect-timeout = $HTTP_CONNECT_S\n"
+    out.push("user-agent = \"ocb/${ocb.VERSION}\"\n")
+    // Only for when this program is killed: a curl left with a silent server then ends by itself.
+    out.push("speed-limit = 1\nspeed-time = ${ask.idle_ns / 1_000_000_000 + ORPHAN_S}\n")
+    out.push(if plain { "proto = \"=http\"\n" } else { "proto = \"=https\"\n" })
+    // A proxy would see what is said to a server on this machine.
+    if plain && http_is_local(ask.url) { out.push("noproxy = \"*\"\n") }
+    if ask.squeeze { out.push("compressed\n") }
+    for h in ask.headers { out.push("header = \"$h\"\n") }
+    // Without this curl waits a second for permission to send a large body.
+    if !ask.body.is_empty() { out.push("header = \"Expect:\"\n") }
+    if !ask.method.is_empty() { out.push("request = \"${ask.method}\"\n") }
+    if !ask.form.is_empty() { out.push("data-raw = \"${form_text(ask.form)}\"\n") }
+    out
+}
+
+/// Fields as a browser sends them. Nothing in it needs quoting any more.
+pub fn form_text(fields: Vec<(str, str)>) -> str { std.text.join(["${ocb.encoded(f.0)}=${ocb.encoded(f.1)}" for f in fields], "&") }
+
+/// Adds bytes to a quoted value. A line break would start a new option, so none may stay.
+priv fn http_quote(mut out: std.bytes.Bytes, s: [u8]) {
+    for c in s {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push_byte(if c < 0x20 { ' ' } else { c }),
+        }
+    }
+}
+
+/// The end of the piece of `body` that starts at `from`. curl takes no line over 10 MB but joins
+/// repeated `json` values. One that starts with `@` would name a file to send, so none may.
+priv fn http_cut(body: [u8], from: u64, size: u64) -> u64 {
+    let end = std.num.min(from + size, body.len())
+    while end < body.len() && body[end] == '@' { end += 1 }
+    end
+}
+
+priv fn http_send(mut c: std.sys.IoChild, ask: HttpAsk) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    c.write_all(std.bytes.of_str(http_config(ask)))?
+    let body = ask.body.view_of()
+    let at: u64 = 0
+    for h in ask.holes {
+        http_send_part(mut c, body[at..h.at])?
+        if h.as_text { http_send_text(mut c, h.path)? } else { http_send_base64(mut c, h.path)? }
+        at = h.at
+    }
+    http_send_part(mut c, body[at..])?
+    c.close_stdin()
+}
+
+/// Sends a part of the body.
+priv fn http_send_part(mut c: std.sys.IoChild, part: [u8]) fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < part.len() {
+        let end = http_cut(part, at, HTTP_PIECE)
+        line.clear()
+        line.push_str("json = \"")
+        http_quote(mut line, part[at..end])
+        line.push_str("\"\n")
+        c.write_all(line.view_of())?
+        at = end
+    }
+}
+
+/// Bytes of a file that go out at a time. Three of them make four characters of base64.
+const HOLE_PIECE: u64 = 196_608
+
+priv fn http_send_base64(mut c: std.sys.IoChild, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out: Vec<u8> = Vec.filled<u8>(std.enc.base64_encoded_len(HOLE_PIECE, .Standard), 0)
+    let at: u64 = 0
+    while true {
+        let raw = read_fully(fd, at, HOLE_PIECE)?
+        if raw.is_empty() { return }
+        let n = std.enc.base64_encode_into(raw.view_of(), .Standard, mut out)
+        http_send_part(mut c, out.view_of()[0..n])?
+        at += raw.len()
+    }
+}
+
+priv fn http_send_text(mut c: std.sys.IoChild, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let at: u64 = 0
+    while true {
+        let raw = read_fully(fd, at, HOLE_PIECE)?
+        if raw.is_empty() { return }
+        // The first bytes of a character that this piece ends in go with the next one.
+        let whole = std.bytes.utf8_rewind_incomplete(raw.view_of(), raw.len())
+        let end = if whole == 0 { raw.len() } else { whole }
+        let quoted = std.bytes.Bytes.new()
+        std.json.push_str(mut quoted, std.text.from_utf8_lossy(raw.view_of()[..end]))
+        // curl would take what follows an `@` at the start of a value for the name of a file.
+        let safe = std.text.from_utf8_lossy(quoted.view_of()[1..quoted.len() - 1]).replace("@", "\\u0040")
+        http_send_part(mut c, safe)?
+        at += end
+    }
+}
+
+/// Reads `size` bytes from `at` on, or up to the end of the file.
+priv fn read_fully(fd: std.os.Fd, at: u64, size: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    while out.len() < size { if std.sys.Fs.read_at(fd, at + out.len(), size - out.len(), mut out)? == 0 { break } }
+    out
+}
+
+/// Reads a status line and headers off the front of `raw`. False when they are not all there yet.
+priv fn http_take_head(mut raw: std.bytes.Bytes, mut head: HttpHead) -> bool {
+    let end = std.bytes.find(raw.view_of(), 0, raw.len(), b"\r\n\r\n")
+    if end == raw.len() { return false }
+    let text = std.text.from_utf8_lossy(raw.view_of()[0..end])
+    raw.consume(end + 4)
+    head = HttpHead {}
+    for line in text.split("\r\n") {
+        if head.status == 0 {
+            let words = line.split(" ")
+            head.status = (std.num.parse_u64(if words.len() > 1 { words[1].clone() } else { "" }) ?? 0).to_u16()
+            continue
+        }
+        let colon = line.find(":") ?? continue
+        head.fields.push((std.text.ascii_lower_str(line[0..colon].clone()), line[colon + 1..].trim().clone()))
+    }
+    // "100 Continue" and its like come before the real reply.
+    if head.status >= 100 && head.status < 200 { return http_take_head(mut raw, mut head) }
+    true
+}
+
+/// What curl's exit code means for the person. Its own words are not shown: they could quote the request.
+priv fn http_failure(code: u8, host: str) -> ModelError {
+    match code {
+        // No name was found for it: `core_listen.blood` goes on trying for longer then.
+        5 | 6 => ModelError { message: "Can't reach $host. Check the network connection.", again: true },
+        7 => ModelError { message: "Can't connect to $host.", again: true },
+        28 => ModelError { message: "Can't reach $host: no answer within $HTTP_CONNECT_S seconds.", again: true },
+        51 | 58 | 60 | 77 | 82 | 83 | 90 | 91 => ModelError { message: "The certificate of $host is not trusted." },
+        2 | 3 | 26 | 27 | 43 => ModelError { message: "curl could not make the request (code $code)." },
+        _ => ModelError { message: "The connection to $host was lost.", again: true },
+    }
+}
+
+priv fn http_broken(message: str, again: bool) -> HttpEnd { .Broken { why: ModelError { message: message.clone(), again } } }
+
+priv fn holes_are_there(holes: Vec<Hole>) -> bool needs { std.sys.Fs } {
+    for h in holes { if !(std.sys.Fs.exists(h.path) ?? false) { return false } }
+    true
+}
+
+/// Runs a request. `on` gets the status and headers with every piece of the body, and once with an
+/// empty piece as soon as they are known. It answers false when it wants no more.
+pub fn http_run(move ask: HttpAsk, stop: std.sync.Atomic<bool>, on: (HttpHead, [u8]) -> bool) -> HttpEnd needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    http_follow(move ask, { => stop.load(.Acquire) }, { => HTTP_POLL_NS }, on)
+}
+
+/// The same for a stream on which little happens. `rest` may sleep, and says how long to look for more after that.
+pub fn http_follow(move ask: HttpAsk, stopped: () -> bool, rest: () -> u64, on: (HttpHead, [u8]) -> bool) -> HttpEnd needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let refusal = http_refusal(ask)
+    if !refusal.is_empty() { return http_broken(refusal, false) }
+    // -q comes first, or curl would read the person's own .curlrc.
+    let cmd = under_guard(ask.lock, "/usr/bin/curl", ["-q", "--config", "-"])
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    // Ctrl-C reaches the whole foreground group. curl would die of it before the engine knows why.
+    options.own_group = true
+    let child = std.sys.spawn_io(cmd, options) ?? return http_broken("Could not start /usr/bin/curl", false)
+    defer std.sys.IoChild.abort(move child)
+    let host = http_host(ask.url)
+    // When curl gives up while it still reads, its exit code says more than the closed pipe.
+    let sent = (try http_send(mut child, ask)).is_ok()
+    // Half a body would be refused in words that say nothing about a file that could not be read.
+    if !sent && !ask.holes.is_empty() && !holes_are_there(ask.holes) { return http_broken("An attached file could not be read.", false) }
+    // A long conversation is megabytes, and a reply can take minutes.
+    ask.body = std.bytes.Bytes.new()
+    let head = HttpHead {}
+    let raw = std.bytes.Bytes.new()
+    let heard = std.sys.Clock.now()
+    while true {
+        if stopped() { return .Stopped }
+        let got = try child.read_stdout_within(mut raw, rest())
+        if got is .Err(e) {
+            if !(e.kind is .TimedOut) { return http_broken("The connection to $host was lost.", true) }
+            if std.sys.Clock.now() - heard > ask.idle_ns { return http_broken("$host stopped answering.", true) }
+            continue
+        }
+        if got is .Ok(n) && n == 0 { break }
+        heard = std.sys.Clock.now()
+        if head.status == 0 {
+            if !http_take_head(mut raw, mut head) {
+                if raw.len() > HTTP_HEAD_MAX { return http_broken("$host sent a reply that is not HTTP.", false) }
+                continue
+            }
+            if !on(head, b"") { return .Enough }
+        }
+        if !raw.is_empty() && !on(head, raw.view_of()) { return .Enough }
+        raw.clear()
+    }
+    let exit = child.wait_within(1_000_000_000) ?? .None
+    match exit {
+        .Some(.Code(0)) => .Whole,
+        .Some(.Code(code)) => .Broken { why: http_failure(code, host) },
+        _ => .Broken { why: http_failure(56, host) },
+    }
+}
+
+/// How long an answer that must not be lost is still waited for once everything is to stop.
+priv const HTTP_LAST_NS: u64 = 5_000_000_000
+
+/// The same as `http_fetch` for a request that changes something for good, such as one that uses up a token:
+/// with `stop` it is not cut short, but only waited for a little longer.
+pub fn http_settle(move ask: HttpAsk, max: u64, stop: std.sync.Atomic<bool>) -> (u16, std.bytes.Bytes) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let body = std.bytes.Bytes.new()
+    let status: u16 = 0
+    let until: u64 = 0
+    let end = http_follow(move ask, { =>
+        if until == 0 && stop.load(.Acquire) { until = std.sys.Clock.now() + HTTP_LAST_NS }
+        until > 0 && std.sys.Clock.now() > until
+    }, { => HTTP_POLL_NS }) { head, bytes =>
+        status = head.status
+        body.push_bytes(bytes)
+        body.len() <= max
+    }
+    (if end is .Whole { status } else { 0 }, body)
+}
+
+/// A whole reply of at most `max` bytes, with its status. The status is 0 when none came whole.
+pub fn http_fetch(move ask: HttpAsk, max: u64, stop: std.sync.Atomic<bool>) -> (u16, std.bytes.Bytes) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let body = std.bytes.Bytes.new()
+    let status: u16 = 0
+    let end = http_run(move ask, stop) { head, bytes =>
+        status = head.status
+        body.push_bytes(bytes)
+        body.len() <= max
+    }
+    (if end is .Whole { status } else { 0 }, body)
+}

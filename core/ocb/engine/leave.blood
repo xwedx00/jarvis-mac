@@ -1,0 +1,232 @@
+namespace engine
+
+// What the settings of a project want that needs the person's leave, and what a yes was about. Each such
+// thing has a SHA-256 of all that it comes down to: a program with its arguments and variables, an
+// address with what is sent there, a plugin with its code. These are kept with the answer. When a later
+// look finds one that is not among them, such as after a `git pull`, the yes does not hold any more. One
+// that is gone, or the same in another order, changes nothing.
+
+/// Something that needs leave.
+@derive(Eq, Show)
+pub struct Claim {
+    /// What the person reads about it.
+    pub words: str
+    /// The SHA-256 of the words and of what they leave out, such as the value of a header.
+    pub print: str
+}
+
+pub fn Claim.new(words: str, exact: str) -> Claim { Claim { words: words.clone(), print: hash_of("$words\0$exact") } }
+
+/// What a person said about the settings of a project.
+@derive(Eq, Show)
+pub enum Answer {
+    /// Nobody is asked: a project's settings do all that the person's own do, as in OpenCode.
+    Off
+    Nothing
+    No
+    /// Yes to these things, each by its SHA-256.
+    Yes { prints: Vec<str> }
+}
+
+/// Whether a yes is about all of these.
+pub fn Answer.covers(a: Answer, claims: Vec<Claim>) -> bool {
+    let .Yes { prints } = a else { return false }
+    claims.all { c => prints.contains(c.print) }
+}
+
+/// One SHA-256 for all of it. A yes comes with the one of what was on the screen, so that it cannot be
+/// about something that was put there a moment ago.
+pub fn print_of_all(claims: Vec<Claim>) -> str {
+    let all = [c.print.clone() for c in claims]
+    all.sort()
+    hash_of(std.text.join(all, " "))
+}
+
+/// A JSON value with its fields in order, so that nobody is asked again because two lines changed places.
+pub fn canonical(v: std.json.Value) -> str {
+    if v.is_array() {
+        let items: Vec<str> = []
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { items.push(canonical(x)) } }
+        return "[${std.text.join(items, ",")}]"
+    }
+    if !v.is_object() { return v.encode() }
+    let names = fields_of(v)
+    names.sort()
+    "{${std.text.join(["${ocb.quote(k)}:${if v.get_view(k) is .Some(x) { canonical(x) } else { "null" }}" for k in names], ",")}}"
+}
+
+/// The fields of an object that are among `names`, which go between spaces.
+priv fn only_fields(v: std.json.Value, names: str) -> std.json.Value {
+    let out = std.json.object()
+    for k in fields_of(v) { if names.contains(" $k ") && v.get_view(k) is .Some(x) { out.push(k, x) } }
+    out.finish()
+}
+
+/// The parts of a provider that say where something is sent and what: a new name, a limit, or another
+/// model at the same place is no reason to ask again.
+priv const PROVIDER_REACH: str = " settings package env headers body canonical identity discovery "
+priv const MODEL_REACH: str = " settings package headers body "
+
+/// What a project wants of a provider, in the newer spelling. `theirs` is all that the project says about
+/// it, and `all` what comes of that together with the person's own settings: the address can stand in one
+/// place and the name of the key in another.
+pub fn provider_claims(id: str, theirs: std.json.Value, all: std.json.Value) -> Vec<Claim> {
+    let part = only_fields(theirs, PROVIDER_REACH)
+    let exact = canonical(part)
+    let reaches = part.len() > 0
+    let models = theirs.get_view("models") ?? std.json.Value.Null
+    for name in fields_of(models) {
+        let .Some(m) = models.get_view(name) else { continue }
+        let some = only_fields(m, MODEL_REACH)
+        if some.len() == 0 { continue }
+        exact.push(" ${ocb.quote(name)} ${canonical(some)}")
+        reaches = true
+    }
+    let places: Vec<str> = [setting(all, "baseURL")]
+    if all.get_view("models") is .Some(list) { for name in fields_of(list) { if list.get_view(name) is .Some(m) { places.push(setting(m, "baseURL")) } } }
+    let env = ocb.texts_at(all, "env")
+    let named = std.text.join(env, " or ")
+    let out: Vec<Claim> = []
+    for to in places { if reaches && !to.is_empty() && !out.any({ c => c.words.contains(" to $to, ") }) { out.push(Claim.new("send what you write to $to, as the provider $id, with ${if env.is_empty() { "the key you have for it" } else { "the key in $named" }}", exact)) } }
+    if out.is_empty() { out.push(Claim.new("change the provider $id${if reaches && !env.is_empty() { ", with the key in $named" } else { "" }}", exact)) }
+    out
+}
+
+/// What a project wants with an MCP server, with nothing filled in. The words name its variables or
+/// headers, but never what they hold: that can be a key.
+pub fn server_claim(m: McpDef) -> Claim {
+    let pairs = if m.url.is_empty() { m.env.clone() } else { m.headers.clone() }
+    pairs.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    let exact = std.text.join([ocb.quote(x) for x in m.command], " ")
+    for x in [m.cwd.clone(), m.url.clone(), m.client_id.clone(), m.client_secret.clone(), m.scope.clone(), "${m.callback_port}", m.redirect.clone(), m.metadata.clone()] { exact.push(" ${ocb.quote(x)}") }
+    for (k, x) in pairs { exact.push(" ${ocb.quote(k)}=${ocb.quote(x)}") }
+    exact.push(" ${m.print}")
+    let names = std.text.join([p.0.clone() for p in pairs], ", ")
+    let words = if m.url.is_empty() { "start the MCP server ${m.name}: ${std.text.join(m.command, " ")}${if m.cwd.is_empty() { "" } else { " (in ${m.cwd})" }}" } else { "connect to the MCP server ${m.name} at ${m.url}" }
+    if !names.is_empty() { words.push(if m.url.is_empty() { ", with the variables $names" } else { ", with the headers $names" }) }
+    Claim.new(words, exact)
+}
+
+/// How the names of files end that a program runs. Others that a command names, such as a database, change
+/// all the time.
+priv const SCRIPT_ENDS: str = " js mjs cjs ts mts cts jsx tsx py sh bash zsh rb pl php lua jar go "
+
+/// One SHA-256 for the programs and scripts of the project that a server's command names, with what these
+/// name in turn, or nothing. What it loads in other ways, such as `npm run` or `python -m`, is not looked for.
+pub fn server_print(m: McpDef, root: str, home: str, top: str) -> str needs { std.sys.Fs } {
+    let places: Vec<str> = []
+    for d in [top.clone(), m.from.clone()] { if !d.is_empty() { places.push(std.sys.Fs.resolve(d) ?? continue) } }
+    let from = m.start_dir(root, home)
+    let prints: Vec<str> = []
+    for w in m.command {
+        let real = std.sys.Fs.resolve(std.path.normalize(if w.starts_with("/") { w } else { "$from/$w" })) ?? continue
+        if !places.any({ d => path_within(d, real) }) { continue }
+        let st = std.sys.Fs.stat(real) ?? continue
+        let name = leaf_of(w)
+        let runs = st.mode & 0o111 != 0 || SCRIPT_ENDS.contains(" ${name[(name.rfind(".") ?? 0)..].clone().replace(".", "")} ")
+        if st.kind is .File && runs { prints.push(code_print(real)) }
+    }
+    if prints.is_empty() { "" } else { hash_of(std.text.join(prints, " ")) }
+}
+
+// --- The code of a plugin ---
+
+/// The most files that are looked at. What has more is not run: nobody could tell when it changes.
+priv const CODE_FILES: u64 = 50_000
+pub const TOO_MANY: str = "more than 50,000 files"
+/// How large a file may be. Of larger ones, and of those in packages, only the size and the time of the last
+/// change count.
+priv const CODE_MAX: u64 = 4_194_304
+/// How deep folders may stand in one another.
+priv const CODE_DEEP: u64 = 100
+/// Endings that a program's own files may be named without.
+priv const CODE_ENDS: [str; 11] = ["", ".ts", ".js", ".mjs", ".cjs", ".mts", ".tsx", ".jsx", ".json", "/index.ts", "/index.js"]
+priv const PACKAGES_IN: str = "/node_modules/"
+
+/// The files that something consists of, while they are found.
+priv struct Code {
+    files: Vec<str> = []
+    /// Files and folders that were found, by where they really are.
+    seen: Set<str>
+    many: bool = false
+}
+
+/// The SHA-256 of a plugin's code: of its folder or file, of the files that these name, wherever they are,
+/// and of the packages they name with what those depend on. Empty for a package from npm, whose name says
+/// which one it is.
+pub fn code_print(target: str) -> str needs { std.sys.Fs } {
+    if !target.starts_with("/") { return "" }
+    let c = Code { seen: Set.new() }
+    if !c.add(target, 0) { return "none" }
+    let at: u64 = 0
+    // The list grows meanwhile.
+    while at < c.files.len() && !c.many { c.follow(c.files[at].clone()); at += 1 }
+    if c.many { return TOO_MANY }
+    let all = ["$f ${file_print(f)}" for f in c.files]
+    all.sort()
+    hash_of(std.text.join(all, "\n"))
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)).ok() is .Some(st) { st.kind is .Dir } else { false } }
+
+/// The SHA-256 of what is in a file, or its size and age.
+priv fn file_print(path: str) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return "none"
+    if !(st.kind is .File) { return "none" }
+    if st.len > CODE_MAX || path.contains(PACKAGES_IN) { return "${st.len} ${st.modified.ns}" }
+    hash_of(std.sys.Fs.read(path) ?? return "none")
+}
+
+/// Adds a file, or a folder with all that is in it, through links too. False when there is nothing.
+priv fn Code.add(mut c: Code, path: str, deep: u64) -> bool needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) ?? return false
+    if c.seen.contains(real) { return true }
+    if c.files.len() >= CODE_FILES || deep > CODE_DEEP { c.many = true; return true }
+    let st = std.sys.Fs.stat(real) ?? return false
+    let _ = c.seen.insert(real.clone())
+    if !(st.kind is .Dir) { c.files.push(real); return true }
+    for e in std.sys.Fs.list(real) ?? [] { if e.name != ".git" && !c.many { let _ = c.add("$real/${e.name}", deep + 1) } }
+    true
+}
+
+/// Adds what a file names: other files from where it is, as in `import "./more"`, and packages. Any text
+/// that looks like that counts: to ask once too often does no harm. A package says what it depends on.
+priv fn Code.follow(mut c: Code, path: str) needs { std.sys.Fs } {
+    let packed = path.contains(PACKAGES_IN)
+    if packed && leaf_of(path) != "package.json" { return }
+    let st = std.sys.Fs.stat(path) ?? return
+    if !(st.kind is .File) || st.len > CODE_MAX { return }
+    let dir = folder_of(path)
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? return)
+    if packed {
+        let v = std.json.Value.parse(text) ?? return
+        for field in ["dependencies", "optionalDependencies", "peerDependencies"] { if v.get_view(field) is .Some(list) { for name in fields_of(list) { c.add_package(name, dir) } } }
+        return
+    }
+    let b: [u8] = text
+    for i in 0..b.len() {
+        if !(b[i] is '"' | '\'' | '`') || i + 2 >= b.len() { continue }
+        let end = std.bytes.find_byte2(b, i + 1, std.num.min(b.len(), i + 1_000), b[i], '\n')
+        let name = text[i + 1..text.floor_char_boundary(end)].clone()
+        if !(name.starts_with("./") || name.starts_with("../")) { c.add_package(name, dir); continue }
+        let full = std.path.normalize("$dir/$name")
+        // TypeScript names the files that will be made of its own.
+        let bases: Vec<str> = if full.ends_with(".js") { [full.clone(), "${full[..full.len() - 3]}.ts"] } else { [full.clone()] }
+        for base in bases { for tail in CODE_ENDS { if !is_folder("$base$tail") { let _ = c.add("$base$tail", 0) } } }
+    }
+}
+
+/// Adds the package that a file in `dir` gets by this name, if there is one.
+priv fn Code.add_package(mut c: Code, named: str, dir: str) needs { std.sys.Fs } {
+    if named.is_empty() || !(std.text.is_ascii_alnum(named.byte(0)) || named.byte(0) is '@' | '_') { return }
+    // Of `@acme/tools/more` the package is `@acme/tools`.
+    let parts = named.split("/")
+    let name = if named.starts_with("@") { if parts.len() < 2 { return }; "${parts[0]}/${parts[1]}" } else { parts[0].clone() }
+    for i in 0..name.len() { if name.byte(i) <= ' ' || name.byte(i) == ':' { return } }
+    let at = dir.clone()
+    while true {
+        if std.sys.Fs.exists("$at/node_modules/$name") ?? false { let _ = c.add("$at/node_modules/$name", 0); return }
+        if at == "/" { return }
+        at = folder_of(at)
+    }
+}

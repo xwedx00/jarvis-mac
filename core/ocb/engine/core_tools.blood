@@ -1,0 +1,302 @@
+namespace engine
+
+// The calls of a reply, which run at the same time: what each may do, and what came of it.
+
+/// Calls that run at once. OpenCode has no limit, and no model comes near this one.
+priv const AT_ONCE: u64 = 32
+
+/// A call as the model wrote it. `at` is its place among the message's pieces.
+pub struct Asked {
+    pub id: str
+    pub name: str
+    pub args: str
+    pub at: u64
+}
+
+/// How a call ended. `stop` ends the turn too.
+pub struct Ended {
+    pub outcome: Outcome
+    pub kind: str = "tool.execution"
+    pub stop: bool = false
+    /// When it began and when it was over.
+    pub ran: u64 = 0
+    pub ended: u64 = 0
+}
+
+pub fn Ended.failed(kind: str, why: str) -> Ended { Ended { outcome: Outcome { text: why.clone(), failed: true }, kind: kind.clone() } }
+pub fn Ended.stopped(why: str) -> Ended { Ended { outcome: Outcome { text: why.clone(), failed: true }, kind: "aborted", stop: true } }
+
+priv fn read_only(name: str) -> bool {
+    match name { "read" | "glob" | "grep" | "list" | "webfetch" | "websearch" => true, _ => false }
+}
+
+/// Whether calls of this tool may run beside each other.
+fn Hub.only_looks(h: Hub, name: str) -> bool { if h.extra_tool(name) is .Some(t) { t.reads } else { read_only(name) } }
+
+priv fn changes_files(name: str) -> bool { match name { "write" | "edit" | "patch" => true, _ => false } }
+
+/// Runs a step's calls at the same time. Those that change files go one after the other among themselves: two
+/// edits of one reply are often in the same file. So do those that start subagents, which is over at once, and leaves
+/// these in the order in which they were asked for.
+fn Hub.run_calls(h: Hub, mut r: Run, mut m: Saved, p: Provider, calls: Vec<Asked>, last: bool) needs { Io, Parts } fails { Halt } {
+    let (writers, starters) = ([i for i in 0..calls.len() if changes_files(calls[i].name)], [i for i in 0..calls.len() if calls[i].name == SUBAGENT])
+    let lanes: Vec<Vec<u64>> = [[i] for i in 0..calls.len() if !writers.contains(i) && !starters.contains(i)]
+    for lane in [writers, starters] { if !lane.is_empty() { lanes.push(lane.clone()) } }
+    if calls.any({ c => !h.only_looks(c.name) }) { h.before_changes(mut r, mut m) }
+    let board = std.sync.Mutex.new(Board { m: m.clone(), left: calls.len() })
+    let done = std.tasks.for_n_bounded(lanes.len(), AT_ONCE, { k => [h.run_one(r, m, calls[i], last, board) for i in lanes[k]] })
+    m = std.sync.Mutex.into_inner(move board).m
+    let stop = h.slots[r.slot].stopped()
+    for list in done { for e in list { if e.stop { stop = true } } }
+    if stop {
+        h.give_up(mut r, mut m, p, calls, "aborted", STEP_INTERRUPTED)?
+        fail Halt.Stopped
+    }
+}
+
+/// What the calls of a step share: its message as far as it is, how many still run, and whether one that can change files
+/// has begun, or will once a tree is taken. `begun` counts those that have, and `busy` those of them that still run.
+priv struct Board { m: Saved, left: u64, began: Began = .No, begun: u64 = 0, busy: u64 = 0 }
+@derive(Copy, Eq)
+priv enum Began { No, Soon, Yes }
+
+/// Called before a call that can change files. What somebody else changed while the first of them waited for an answer
+/// was there before the step.
+fn Hub.begin_change(h: Hub, r: Run, waited: bool, board: view std.sync.Mutex<Board>) needs { Io, Parts } {
+    let before = board.with { mut b => std.mem.replace(mut b.began, if b.began == .No && !(waited && !b.m.tree_before.is_empty()) { .Yes } else if b.began == .No { .Soon } else { b.began }) }
+    if before == .Yes || (before == .No && board.with({ mut b => b.began == .Yes })) { return }
+    // Nobody else begins before it is taken.
+    if before == .Soon { while board.with({ mut b => b.began == .Soon }) { h.nap(r.slot, 5) }; return }
+    let tree = if h.trees(r.place.root) is .Ok(s) { s.begin() ?? "" } else { "" }
+    let m = board.with { mut b =>
+        if !tree.is_empty() { b.m.tree_before = tree.clone() }
+        b.began = .Yes
+        b.m.clone()
+    }
+    h.save(r, m) ?? ()
+}
+
+/// The files as they were when a call began to wait for an answer, after so many others had changed some.
+priv struct Rest { begun: u64, tree: str }
+
+/// Called before a call that can change files waits, when others of its step have changed some and none does now.
+@cold
+fn Hub.rest(h: Hub, r: Run, board: view std.sync.Mutex<Board>) -> Option<Rest> needs { Io } {
+    let begun = board.with { mut b => if b.began == .Yes && b.busy == 0 && !b.m.tree_before.is_empty() { b.begun } else { 0 } }
+    if begun == 0 { return .None }
+    let .Ok(s) = h.trees(r.place.root) else { return .None }
+    .Some(Rest { begun, tree: s.take() ?? return .None })
+}
+
+/// Called once it has its answer. What changed meanwhile was somebody else, so it belongs to what was there before the
+/// step. Where the step had changed the same file before, that cannot be told apart, and an undo has to know.
+@cold
+fn Hub.end_rest(h: Hub, r: Run, x: Rest, board: view std.sync.Mutex<Board>) needs { Io, Parts } {
+    let .Ok(s) = h.trees(r.place.root) else { return }
+    let held = s.hold() ?? return
+    defer std.sys.Fs.close_quiet(move held)
+    let now = s.capture() ?? return
+    let theirs = s.changes(x.tree, now) ?? return
+    let before = board.with { mut b => if b.begun == x.begun && b.busy == 0 { b.m.tree_before.clone() } else { "" } }
+    if before.is_empty() || theirs.is_empty() { return }
+    let done = s.changes(before, x.tree) ?? return
+    let ours = [c.path.clone() for c in done]
+    let tree = s.tree_with(before, [(c.path.clone(), c.now.clone()) for c in theirs if !ours.contains(c.path)]) ?? return
+    let m = board.with { mut b => b.m.tree_before = tree.clone(); b.m.clone() }
+    h.save(r, m) ?? ()
+    let both = [c.path.clone() for c in theirs if ours.contains(c.path)]
+    if !both.is_empty() { s.note_touched(Touched { from: m.created, to: now_ms(), root: BY_HAND.clone(), exact: true, paths: both }) }
+}
+
+/// Stands for the session where a person changed something while a step waited for them.
+priv const BY_HAND: str = "hand"
+
+/// Runs one call and notes how it ended. While others still run, what one of them did is saved, so that a crash does not
+/// hide it.
+fn Hub.run_one(h: Hub, r: Run, m: Saved, c: Asked, last: bool, board: view std.sync.Mutex<Board>) -> Ended needs { Io, Parts } {
+    let e = h.run_call(r, m, c, last, board)
+    // The turn is over, so the others need not go on.
+    if e.stop { h.slots[r.slot].set(true); h.slots[r.slot].ring() }
+    let keep = !h.only_looks(c.name)
+    let so_far: Option<Saved> = board.with { mut b =>
+        b.m.pieces[c.at] = piece_of(c, e)
+        b.left -= 1
+        if keep && b.left > 0 { .Some(b.m.clone()) } else { .None }
+    }
+    // When this fails, so does saving the whole step, and that is told.
+    if so_far is .Some(x) { Parts.save_message(h.setup.place.data, r.sid, x) ?? () }
+    e
+}
+
+priv fn piece_of(c: Asked, e: Ended) -> Piece {
+    let args = object_or_empty(c.args)
+    let state: CallState = if e.outcome.failed { .Failed } else { .Done }
+    .Tool {
+        id: c.id.clone(), name: c.name.clone(), args, state, metadata: e.outcome.metadata.clone(),
+        text: if e.outcome.failed { "" } else { e.outcome.text.clone() },
+        error: if e.outcome.failed { e.outcome.text.clone() } else { "" }, files: e.outcome.files.clone(), ran: e.ran, ended: e.ended,
+        fault: if e.outcome.failed && e.kind != "tool.execution" { e.kind.clone() } else { "" },
+    }
+}
+
+/// Records how a call ended and tells the screen.
+fn Hub.call_ended(h: Hub, r: Run, mut m: Saved, c: Asked, e: Ended) needs { Io, Parts } {
+    m.pieces[c.at] = piece_of(c, e)
+    h.tell_ended(r, m.id, c, e)
+}
+
+fn Hub.tell_ended(h: Hub, r: Run, message: str, c: Asked, e: Ended) needs { Io, Parts } {
+    let id = ocb.quote(c.id)
+    let o = e.outcome
+    let metadata = object_or_empty(o.metadata)
+    if o.failed {
+        h.emit("session.tool.failed", r.place.root, r.sid, step_json(r.sid, message, "\"id\":$id,\"error\":${error_json(e.kind, o.text)},\"metadata\":$metadata,\"executed\":false"))
+    } else {
+        h.emit("session.tool.success", r.place.root, r.sid, step_json(r.sid, message, "\"id\":$id,\"content\":[{\"type\":\"text\",\"text\":${ocb.quote(o.text)}}${content_files(o.files)}],${if o.note.is_empty() || !o.text.ends_with(o.note) { "" } else { "\"note\":${ocb.quote(o.note)}," }}\"metadata\":$metadata,\"executed\":false"))
+    }
+}
+
+/// Files after the text a tool came back with.
+priv fn content_files(files: Vec<Attached>) -> str {
+    let out = ""
+    for f in files { out.push(",{\"type\":\"file\",\"uri\":\"media:${f.hash}\",\"mime\":${ocb.quote(f.mime)}${if f.name.is_empty() { "" } else { ",\"name\":${ocb.quote(f.name)}" }}}") }
+    out
+}
+
+fn Hub.run_call(h: Hub, r: Run, m: Saved, c: Asked, last: bool, board: view std.sync.Mutex<Board>) -> Ended needs { Io, Parts } {
+    let ran = now_ms()
+    let e = h.carry_out(r, m, c, last, board)
+    e.ran = ran
+    e.ended = now_ms()
+    // A tool that finished before it noticed the stop did its work, and the model should know.
+    if e.outcome.failed && !e.stop && h.slots[r.slot].stopped() { e = Ended.stopped(INTERRUPTED) }
+    h.tell_ended(r, m.id, c, e)
+    e
+}
+
+fn Hub.carry_out(h: Hub, r: Run, m: Saved, c: Asked, last: bool, board: view std.sync.Mutex<Board>) -> Ended needs { Io, Parts } {
+    h.stand_still(r)
+    if h.slots[r.slot].stopped() { return Ended.stopped(INTERRUPTED) }
+    if last { return Ended.failed("tool.execution", LAST_STEP) }
+    if !r.offered.is_empty() && !r.offered.contains(c.name) {
+        let meant = usual_name(c.name) ?? return Ended.failed("tool.execution", no_such_tool(c.name))
+        if !r.offered.contains(meant) { return Ended.failed("tool.execution", no_such_tool(c.name)) }
+        let e = h.carry_out(r, m, Asked { id: c.id.clone(), name: meant.clone(), args: c.args.clone(), at: c.at }, last, board)
+        // First, so that it is there when a long result is cut.
+        if !e.stop { e.outcome.text = "${repair_note(c.name, meant)}${e.outcome.text}" }
+        return e
+    }
+    let parsed = try std.json.Value.parse(if c.args.trim().is_empty() { "{}" } else { c.args.clone() })
+    let .Ok(args) = parsed else { return Ended.failed("tool.input-json", broken_arguments(c.args)) }
+    let its = h.extra_tool(c.name)
+    let own = if its is .Some(t) { t.maker is .Agents | .Turn | .Words } else { true }
+    let schema = std.json.Value.parse(h.schema_for(c.name, its)) ?? std.json.Value.Null
+    if c.name == SHELL { args = with_workdir(args) }
+    args = mended(args, schema)
+    let wrong = if own { wrong_arguments(c.name, args, schema) } else { "" }
+    if !wrong.is_empty() { return Ended.failed("tool.execution", wrong) }
+    if !args.is_object() { return Ended.failed("tool.execution", wrong_arguments(c.name, args, std.json.Value.parse("{\"type\":\"object\"}") ?? std.json.Value.Null)) }
+    let rules = h.rules_for(r.place.root, m.agent)
+    if c.name == "question" {
+        if word_on(rules, Want.on_anything("question")) == .Some(.Deny) { return Ended.failed("permission.rejected", "The user cannot be asked here. Go on without an answer.") }
+        return h.question(r, m.id, c.id, args)
+    }
+    if h.before_call(r, m, c, mut args) is .Some(why) { return Ended.failed("tool.execution", why) }
+    let extra = its
+    let (judged, own) = h.judge_call(r, rules, extra, c, args)
+    // What the tool is given: what the person was shown, or else what it would have asked.
+    let given = own.clone()
+    let (waited, rest): (bool, Option<Rest>) = (false, .None)
+    while true {
+        let gate = match judged {
+            .Free => break,
+            // OpenCode's planner refuses these itself.
+            .Refused { why } => return Ended.failed(if why.starts_with("Cannot use ") { "tool.execution" } else { "permission.rejected" }, why),
+            .Asks { gate } => gate.clone(),
+        }
+        given = if gate.action.is_empty() { own.clone() } else { gate.clone() }
+        if !waited && !h.setup.auto && !h.only_looks(c.name) { rest = h.rest(r, board) }
+        match h.permit(r, m.id, c.id, gate) {
+            .Free => break,
+            .Given => {
+                waited = true
+                // So may the rules.
+                let todo: Vec<Job> = []
+                h.look_again(r.place.root, mut todo)
+                for j in todo { let _ = h.later(j.clone()) }
+                rules = h.rules_for(r.place.root, m.agent)
+                // Worked out again after every wait: a file may have changed since the person looked.
+                let (now, its) = h.judge_call(r, rules, extra, c, args)
+                if now == judged { break }
+                judged = now
+                own = its
+            },
+            .Refused { why } => return Ended.failed("permission.rejected", why),
+            .Stopped { why } => return Ended.stopped(why),
+        }
+    }
+    let looks = h.only_looks(c.name)
+    if !looks {
+        if waited && rest is .Some(x) { h.end_rest(r, x, board) }
+        h.begin_change(r, waited, board)
+        board.with { mut b => b.begun += 1; b.busy += 1 }
+    }
+    let keys = h.keys()
+    let e = if extra is .Some(t) { h.run_extra(r, m, c, t, args, given) } else { h.run_built_in(r, m, c, args, given, keys) }
+    if !looks { board.with { mut b => b.busy -= 1 } }
+    if e.outcome.failed && e.kind == "tool.execution" { e.kind = kind_of_fault(e.outcome.text).clone() }
+    h.after_call(r, m, c, args, mut e)
+    // A token can have been renewed while it ran.
+    keys = h.keys()
+    e.outcome.text = hide_keys(e.outcome.text, keys)
+    e.outcome.metadata = hide_keys(e.outcome.metadata, keys)
+    e
+}
+
+/// The schema of a tool, as JSON.
+fn Hub.schema_for(h: Hub, name: str, extra: Option<ExtraTool>) -> str needs { Parts } {
+    if extra is .Some(t) { return t.schema.clone() }
+    if name == "question" { return QUESTION_SCHEMA.clone() }
+    for t in Parts.specs() { if t.name == name { return t.schema.clone() } }
+    "{}"
+}
+
+fn Hub.run_built_in(h: Hub, r: Run, m: Saved, c: Asked, args: std.json.Value, given: Gate, keys: Vec<str>) -> Ended needs { Io, Parts } {
+    if c.name == SHELL && Parts.runs_commands() { return h.run_shell(r, m, c, args, given) }
+    let told: u64 = 0
+    let outcome = Parts.run(c.name, args, r.place, given, h.slots[r.slot].stop, { text =>
+        let now = std.sys.Clock.now()
+        if told == 0 || now - told >= PROGRESS_GAP_NS {
+            told = now
+            h.progress(r, m.id, c.id, "{\"output\":${ocb.quote(tail_of(hide_keys(text, keys)))}}")
+        }
+    })
+    if changes_files(c.name) && !outcome.failed { h.file_changed(r.place, ocb.text_at(args, "path"), .Some(r.slot)) }
+    Ended { outcome }
+}
+
+/// The keys of the connected providers, and what the settings hold that must stay secret.
+fn Hub.keys(h: Hub) -> Vec<str> {
+    h.state.with { mut s =>
+        let out = [p.key.clone() for p in s.providers if !p.key.is_empty()]
+        out.append_cloned(s.settings.secrets)
+        out.append_cloned(s.logins.secrets)
+        out
+    }
+}
+
+/// What a tool found, without keys: it is sent to the provider and saved with the session.
+priv fn hide_keys(text: str, keys: Vec<str>) -> str {
+    let out = text.clone()
+    for k in keys { out = hide_key(out, k) }
+    out
+}
+
+/// How often, and how much of, a running command's output is sent.
+priv const PROGRESS_GAP_NS: u64 = 250_000_000
+priv const PROGRESS_BYTES: u64 = 4_000
+
+priv fn tail_of(text: str) -> str {
+    if text.len() <= PROGRESS_BYTES { return text.clone() }
+    text[text.floor_char_boundary(text.len() - PROGRESS_BYTES)..text.len()].clone()
+}

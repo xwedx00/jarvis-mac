@@ -1,0 +1,437 @@
+namespace engine
+
+// Setting files back to what they were before some steps, and forward again.
+//
+// This writes to the person's files, so it touches only what the steps changed, and only while each of those files
+// is still as the last of the steps left it. Otherwise it does nothing at all and says why. What is there before is
+// in a tree, which the session names before the first file is touched: a kill in the middle loses nothing, and the
+// next undo or redo goes on from there.
+
+/// A path to set: to what, and what is there now or has to be.
+@derive(Eq, Show)
+pub struct Wish { pub path: str, pub to: Blob, pub from: Blob }
+
+/// What undoing some steps takes.
+pub struct UndoPlan {
+    pub wishes: Vec<Wish> = []
+    /// The last tree of a step that changed a path, for each wish.
+    pub last: Vec<str> = []
+    /// What stays as it is, in words for the person.
+    pub left: Vec<str> = []
+    /// Files that somebody else changed between two of the steps, or at the same time.
+    pub between: Vec<str> = []
+    pub shared: Vec<str> = []
+}
+
+/// What a session keeps of prompts that are taken back for now. `snapshot` has the files as they were before that,
+/// `restored` as they are since.
+@derive(Eq, Show)
+pub struct Undone {
+    pub message: str
+    pub snapshot: str = ""
+    pub restored: str = ""
+    /// Whether setting the files did not come to its end. Then a file can still be as `was` has it.
+    pub pending: bool = false
+    pub was: str = ""
+}
+
+pub fn read_undone(revert: str) -> Option<Undone> {
+    if revert.is_empty() { return .None }
+    let v = std.json.Value.parse(revert) ?? return .None
+    let message = ocb.text_at(v, "messageID")
+    if message.is_empty() { return .None }
+    .Some(Undone { message, snapshot: ocb.text_at(v, "snapshot"), restored: ocb.text_at(v, "restored"), pending: v.get_view("pending").is_some(), was: ocb.text_at(v, "was") })
+}
+
+/// Why files were not set: the files, and what is wrong with them. Without files something else went wrong.
+@derive(Eq, Show)
+pub struct UndoFault {
+    pub text: str
+    pub files: Vec<str> = []
+    /// Whether some files were set and some were not, so that somebody has to go on.
+    pub halfway: bool = false
+}
+
+priv fn cannot(f: GitFault) -> UndoFault { UndoFault { text: "The files could not be changed back: ${f.text}" } }
+
+/// `a.txt, b.txt and 3 more`
+pub fn some_names(names: Vec<str>) -> str {
+    let shown = std.num.min(names.len(), 3)
+    let out = std.text.join([ocb.fit(ocb.tidy(n), 60) for n in names.slice(0, shown)], ", ")
+    if names.len() > shown { "$out and ${names.len() - shown} more" } else { out }
+}
+
+// --- What to do ---
+
+/// Whether a step can have changed only the files that its calls name.
+fn Saved.is_exact(m: Saved) -> bool { !m.pieces.any({ p => if p is .Tool { name, .. } { may_change(name) && !(name is "write" | "edit" | "patch" | "subagent") } else { false } }) }
+
+/// Works out what undoing the steps among `messages` takes. `root` is the session that a person started.
+fn Trees.plan_undo(s: Trees, messages: Vec<Saved>, root: str) -> UndoPlan needs { Io } {
+    let out = UndoPlan {}
+    let steps = [m.clone() for m in messages if m.kind == .Assistant && m.may_change()]
+    if steps.is_empty() { return out }
+    let known = s.touched_since(steps[0].created)
+    let others = [t.clone() for t in known if t.root != root]
+    let places: Map<str, u64> = Map.new()
+    let (blind, cut, lost) = (0u64, 0u64, 0u64)
+    let (spared, older): (Vec<str>, Vec<str>) = ([], [])
+    for m in steps {
+        if m.tree_before.is_empty() { if m.has_done_change() { blind += 1 }; continue }
+        if m.tree_after.is_empty() { cut += 1; continue }
+        if m.changed.is_empty() { continue }
+        let found = try s.changes(m.tree_before, m.tree_after)
+        let .Ok(all) = found else { lost += 1; continue }
+        let mine: Set<str> = Set.new()
+        for p in m.changed { let _ = mine.insert(p.clone()) }
+        // Those that worked at the same time. A copy of the session has the same steps.
+        let beside = [t.clone() for t in others if t.step != m.id && t.from <= m.completed && t.to >= m.created]
+        // Commands of its subagents, which can have caught what somebody else did.
+        let kids = [t.clone() for t in known if t.root == root && t.step != m.id && !t.exact && t.from <= m.completed && t.to >= m.created]
+        let named = m.is_exact()
+        // With other rules of what to ignore, files only come up. Nobody touched those.
+        let quiet = named || all.any({ c => leaf_of(c.path) == ".gitignore" })
+        for c in all {
+            if !mine.contains(c.path) {
+                if !quiet && c.was.is_none() && s.is_in_scope(c.path) && s.has_file(c.path) && !older.contains(c.path) { older.push(c.path.clone()) }
+                continue
+            }
+            let by = [t.exact for t in beside if t.paths.contains(c.path)]
+            if !by.is_empty() {
+                let exact = named && !kids.any({ t => t.paths.contains(c.path) })
+                // It was the other one's, and only came to be in this step's trees.
+                if !exact && by.all({ e => e }) { if !spared.contains(c.path) { spared.push(c.path.clone()) }; continue }
+                if !exact || by.any({ e => e }) { if !out.shared.contains(c.path) { out.shared.push(c.path.clone()) }; continue }
+            }
+            if places.lookup(c.path) is .Some(i) {
+                if out.wishes[i].from != c.was && !out.between.contains(c.path) { out.between.push(c.path.clone()) }
+                out.wishes[i].from = c.now.clone()
+                out.last[i] = m.tree_after.clone()
+            } else {
+                places.insert(c.path.clone(), out.wishes.len())
+                out.wishes.push(Wish { path: c.path.clone(), to: c.was.clone(), from: c.now.clone() })
+                out.last.push(m.tree_after.clone())
+            }
+        }
+    }
+    if blind > 0 { out.left.push("there are no snapshots from before ${count_of(blind, "step")}") }
+    if cut > 0 { out.left.push("ocb ended during ${count_of(cut, "step")}, so what that changed is not known") }
+    if lost > 0 { out.left.push("the snapshots of ${count_of(lost, "step")} are not there") }
+    if !spared.is_empty() { out.left.push("${some_names(spared)} ${if spared.len() == 1 { "was" } else { "were" }} changed by somebody else at the same time") }
+    if !older.is_empty() { out.left.push("${some_names(older)} ${if older.len() == 1 { "was" } else { "were" }} there before") }
+    let outside = s.not_kept(steps)
+    if !outside.is_empty() { out.left.push("${some_names(outside)} ${if outside.len() == 1 { "is" } else { "are" }} ignored by git, too large or not in this repository") }
+    let kids = s.changed_by_kids(steps, root, places)
+    if !kids.is_empty() { out.left.push("${some_names(kids)} ${if kids.len() == 1 { "was" } else { "were" }} changed by a subagent in the background") }
+    out
+}
+
+priv fn count_of(n: u64, what: str) -> str { if n == 1 { "a $what" } else { "$n ${what}s" } }
+
+fn Saved.has_done_change(m: Saved) -> bool { m.pieces.any({ p => if p is .Tool { name, state, .. } { may_change(name) && state == .Done } else { false } }) }
+
+/// Files that a tool wrote and that no tree has, as the call named them.
+fn Trees.not_kept(s: Trees, steps: Vec<Saved>) -> Vec<str> needs { Io } {
+    let out: Vec<str> = []
+    let place = Place { root: if s.scope.is_empty() { s.top.clone() } else { "${s.top}/${s.scope}" }, home: "", data: "" }
+    for m in steps {
+        if m.tree_after.is_empty() || !m.is_exact() { continue }
+        for p in m.pieces {
+            let .Tool { name, args, state, .. } = p else { continue }
+            if state != .Done || !(name is "write" | "edit" | "patch") { continue }
+            let v = std.json.Value.parse(args) ?? std.json.Value.Null
+            let asked: Vec<str> = if name == "patch" { patch_files(ocb.text_at(v, "patchText")) } else { [ocb.text_at(v, "path")] }
+            for a in asked {
+                let names = [one_name(n) for n in s.names_of(a, place)]
+                // The session can have been in a folder below then.
+                let below = "/${one_name(std.path.normalize(a))}"
+                if a.is_empty() || out.contains(a) || m.changed.any({ c => names.contains(one_name(c)) || "/${one_name(c)}".ends_with(below) }) { continue }
+                // A file that a tree has was written with what it had.
+                let at: Result<ToolPath, std.sys.IoError> = try locate_path(a, place)
+                if at is .Ok(t) && part_below(t.real, s.top) is .Some(name) && !name.is_empty() && s.has_one(m.tree_after, name) { continue }
+                out.push(a.clone())
+            }
+        }
+    }
+    out
+}
+
+fn Trees.has_one(s: Trees, tree: str, path: str) -> bool needs { Io } {
+    // Of a name with an accent git finds only one way to write it, so all are looked through.
+    if has_accents(path) { let want = one_name(path); return nuls(s.run(["ls-tree", "-r", "-z", "--name-only", "--full-tree", tree.clone()]) ?? return false).any({ p => has_accents(p) && one_name(p) == want }) }
+    let said = s.run(["ls-tree", "-z", "--full-tree", tree.clone(), "--", path.clone()]) ?? return false
+    !said.is_empty()
+}
+
+/// Files that subagents changed after the call that started them had its answer.
+fn Trees.changed_by_kids(s: Trees, steps: Vec<Saved>, root: str, known: Map<str, u64>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let own = [m.id.clone() for m in steps]
+    for t in s.touched_since(steps[0].created) {
+        if t.root != root || t.session == root || own.contains(t.step) || t.from < steps[0].created { continue }
+        for p in t.paths { if known.lookup(p).is_none() && !out.contains(p) { out.push(p.clone()) } }
+    }
+    out
+}
+
+// --- Doing it ---
+
+/// What an undo came to: the trees of before and after, and the files it set.
+@derive(Eq, Show)
+pub struct Swapped { pub snapshot: str, pub restored: str, pub count: u64 = 0, pub paths: Vec<str> = [], pub was: str = "" }
+
+fn Trees.is_in_scope(s: Trees, path: str) -> bool { s.scope.is_empty() || path_within(s.scope, path) || (has_accents(s.scope) && path_within(one_name(s.scope), one_name(path))) }
+
+/// The same trees, looking also at files in other folders: a session can have moved since it changed them.
+priv fn Trees.reaching(s: Trees, wishes: Vec<Wish>) -> Trees { if wishes.all({ w => s.is_in_scope(w.path) }) { s.clone() } else { Trees { scope: "", ..s.clone() } } }
+
+/// Sets the files of a plan, after `before` was undone already. `keep` is called once it is sure that it can be done
+/// and nothing was touched yet, with the trees. Only while the store is held.
+fn Trees.undo(s: Trees, plan: UndoPlan, before: Option<Undone>, keep: (Swapped) -> bool) -> Swapped needs { Io } fails { UndoFault } {
+    let faults: Vec<str> = []
+    if !plan.shared.is_empty() { fail UndoFault { text: "Nothing was undone: ${some_names(plan.shared)} was also changed by somebody else at the same time", files: plan.shared.clone() } }
+    if !plan.between.is_empty() { fail UndoFault { text: "Nothing was undone: ${some_names(plan.between)} was also changed by somebody else in between", files: plan.between.clone() } }
+    // What the last undo did, for each path: as it was before that, and since.
+    let prior: Map<str, (Blob, Blob)> = Map.new()
+    if before is .Some(b) && !b.restored.is_empty() {
+        for c in s.changes(b.snapshot, b.restored) catch { e => fail cannot(e) } { prior.insert(c.path.clone(), (c.was.clone(), c.now.clone())) }
+    }
+    // One that was cut short can have left a file as it was before it, which is neither of the two.
+    let early: Map<str, Blob> = Map.new()
+    if before is .Some(b) && b.pending && !b.was.is_empty() {
+        for c in s.changes(b.was, b.restored) catch { e => fail cannot(e) } {
+            early.insert(c.path.clone(), c.was.clone())
+            if prior.lookup(c.path).is_none() { prior.insert(c.path.clone(), (c.now.clone(), c.now.clone())) }
+        }
+    }
+    let wishes = plan.wishes.clone()
+    let last = plan.last.clone()
+    let names: Set<str> = Set.new()
+    for w in wishes { let _ = names.insert(w.path.clone()) }
+    // Undone last time, and not to be undone now.
+    for (path, both) in prior.entries() { if !names.contains(path) { wishes.push(Wish { path: path.clone(), to: both.0.clone(), from: both.1.clone() }); last.push("") } }
+    if wishes.is_empty() { return Swapped { snapshot: "", restored: "" } }
+    // Looked at before the tree is taken, so that a change after this shows.
+    let stats = [s.seen(w.path) for w in wishes]
+    let now = s.reaching(wishes).capture(s.worth_a_look(wishes, stats, prior)) catch { e => fail cannot(e) }
+    let since: Map<str, Map<str, Blob>> = Map.new()
+    let trees = [t.clone() for t in last if !t.is_empty()]
+    if before is .Some(b) && !b.restored.is_empty() { trees.push(b.restored.clone()) }
+    for t in trees {
+        if since.get_view(t).is_some() { continue }
+        let found: Map<str, Blob> = Map.new()
+        for c in s.changes(t, now) catch { e => fail cannot(e) } { found.insert(c.path.clone(), c.now.clone()) }
+        since.insert(t.clone(), found)
+    }
+    let ops: Vec<Wish> = []
+    let looks: Vec<Option<std.sys.Stat>> = []
+    let first: Vec<(str, Blob)> = []
+    let goal: Vec<(str, Blob)> = []
+    for i in 0..wishes.len() {
+        let w = wishes[i]
+        let (is, fine) = if prior.lookup(w.path) is .Some(both) {
+            let is = if since.get_view(restored_tree(before)) is .Some(m) { m.lookup(w.path) ?? both.1.clone() } else { both.1.clone() }
+            first.push((w.path.clone(), both.0.clone()))
+            (is.clone(), is == both.0 || is == both.1 || early.lookup(w.path) == .Some(is))
+        } else {
+            let is = if since.get_view(last[i]) is .Some(m) { m.lookup(w.path) ?? w.from.clone() } else { w.from.clone() }
+            (is.clone(), is == w.from)
+        }
+        goal.push((w.path.clone(), w.to.clone()))
+        // What is as it should be already is nobody's loss. A file that no tree can have, such as one that nobody may read,
+        // is not gone.
+        if is == w.to && !(is.is_none() && stats[i] is .Some(st) && !(st.kind is .Dir)) { continue }
+        if !fine || is == w.to { faults.push(w.path.clone()); continue }
+        ops.push(Wish { path: w.path.clone(), to: w.to.clone(), from: is.clone() })
+        looks.push(stats[i])
+    }
+    if !faults.is_empty() { fail UndoFault { text: "Nothing was undone: ${some_names(faults)} ${if faults.len() == 1 { "was" } else { "were" }} changed since", files: faults } }
+    s.check_ways(ops, looks)?
+    let done = Swapped { snapshot: "", restored: "", count: ops.len(), paths: [o.path.clone() for o in ops], was: now.clone() }
+    done.snapshot = s.tree_with(now, first) catch { e => fail cannot(e) }
+    done.restored = s.tree_with(done.snapshot, goal) catch { e => fail cannot(e) }
+    if !keep(done) { fail UndoFault { text: "Nothing was undone: the session could not be saved" } }
+    s.set_files(ops, looks)?
+    s.learn([o.path.clone() for o in ops if !o.to.is_none()])
+    done
+}
+
+/// The files that the tree of an undo has to have even when they are ignored or large, because an earlier tree has them.
+/// What is large and of another size than it was then is somebody else's, and not taken in.
+fn Trees.worth_a_look(s: Trees, wishes: Vec<Wish>, stats: Vec<Option<std.sys.Stat>>, prior: Map<str, (Blob, Blob)>) -> Vec<str> needs { Io } {
+    let out: Vec<str> = []
+    for i in 0..wishes.len() {
+        let .Some(st) = stats[i] else { continue }
+        if st.kind is .File && st.len > MAX_UNTRACKED {
+            let had: Vec<str> = [wishes[i].from.id.clone(), wishes[i].to.id.clone()]
+            if prior.lookup(wishes[i].path) is .Some(both) { had.push(both.0.id.clone()); had.push(both.1.id.clone()) }
+            if !had.any({ id => !id.is_empty() && (s.run(["cat-file", "-s", id.clone()]) ?? std.bytes.Bytes.new()).into_str_lossy().trim() == "${st.len}" }) { continue }
+        }
+        out.push(wishes[i].path.clone())
+    }
+    out
+}
+
+priv fn restored_tree(b: Option<Undone>) -> str { if b is .Some(x) { x.restored.clone() } else { "" } }
+
+/// Whether each path is still what the tree says, and nothing else is where something has to go.
+fn Trees.check_ways(s: Trees, ops: Vec<Wish>, looks: Vec<Option<std.sys.Stat>>) needs { std.sys.Fs } fails { UndoFault } {
+    let going: Set<str> = Set.new()
+    let names: Map<str, u64> = Map.new()
+    let (blocked, same) = (Vec.new<str>(), Vec.new<str>())
+    for i in 0..ops.len() {
+        let o = ops[i]
+        if o.to.is_none() { let _ = going.insert(o.path.clone()) }
+        let name = one_name(o.path)
+        if names.lookup(name) is .Some(k) { if !is_twin(ops[k], o) { same.push(o.path.clone()) } } else { names.insert(name, i) }
+    }
+    if !same.is_empty() { fail UndoFault { text: "Nothing was undone: there are names that differ only in capital letters, such as ${some_names(same)}", files: same } }
+    for i in 0..ops.len() {
+        let o = ops[i]
+        let is_there = if looks[i] is .Some(st) { if o.from.is_none() { !s.is_clearable(o.path, st, going) } else { !(st.kind is .File && o.from.mode != "120000") && !(st.kind is .Symlink && o.from.mode == "120000") } } else { !o.from.is_none() || !s.is_reachable(o.path, going) }
+        if is_there { blocked.push(o.path.clone()) }
+    }
+    if !blocked.is_empty() { fail UndoFault { text: "Nothing was undone: something else is in the way at ${some_names(blocked)}", files: blocked } }
+}
+
+/// Whether two are one file under two names, as trees of older builds can have it: see `Trees.renamed`.
+priv fn is_twin(a: Wish, b: Wish) -> bool { a.to == b.to && a.from == b.from && has_accents(a.path) && has_accents(b.path) && one_name(a.path) == one_name(b.path) }
+
+/// Whether what is at a path can make room for a file: a folder with nothing in it but files that go.
+fn Trees.is_clearable(s: Trees, path: str, st: std.sys.Stat, going: Set<str>) -> bool needs { std.sys.Fs } {
+    if !(st.kind is .Dir) { return false }
+    for e in std.sys.Fs.list("${s.top}/$path") ?? return false {
+        let at = "$path/${e.name}"
+        let inner = std.sys.Fs.lstat("${s.top}/$at") ?? return false
+        if inner.kind is .Dir { if !s.is_clearable(at, inner, going) { return false } } else if !going.contains(at) { return false }
+    }
+    true
+}
+
+/// Whether the folders on the way to a path are there, or can be made once others have gone.
+fn Trees.is_reachable(s: Trees, path: str, going: Set<str>) -> bool needs { std.sys.Fs } {
+    let folder = folder_below(path)
+    let from: u64 = 0
+    while from < folder.len() {
+        let end = folder.find_from("/", from) ?? folder.len()
+        let part = folder[..end].clone()
+        let at: Option<std.sys.Stat> = (try std.sys.Fs.lstat("${s.top}/$part")).ok()
+        let .Some(st) = at else { return true }
+        if !(st.kind is .Dir) { return going.contains(part) }
+        from = end + 1
+    }
+    true
+}
+
+/// Sets files, all or none. Each is replaced in one go by one that was made beside the trees.
+fn Trees.set_files(s: Trees, ops: Vec<Wish>, looks: Vec<Option<std.sys.Stat>>) needs { Io } fails { UndoFault } {
+    let made = s.make_files(ops, looks) catch { e => fail cannot(e) }
+    defer std.sys.Fs.remove_tree(made) ?? ()
+    for i in 0..ops.len() { if s.seen(ops[i].path) != looks[i] { fail UndoFault { text: "Nothing was undone: ${some_names([ops[i].path.clone()])} was changed just now", files: [ops[i].path.clone()] } } }
+    let done: Vec<u64> = []
+    // How each file is once it was set.
+    let after: Vec<Option<std.sys.Stat>> = []
+    let why = ""
+    // What goes makes room for what comes.
+    for goes in [true, false] {
+        for i in 0..ops.len() {
+            if ops[i].to.is_none() != goes || !why.is_empty() { continue }
+            // Another file of these can have shared its place on the disk, so not everything has to be as it was.
+            if goes || !ops[i].from.is_none() { if !is_same(s.seen(ops[i].path), looks[i]) { if done.any({ k => is_twin(ops[k], ops[i]) }) { continue }; why = "${some_names([ops[i].path.clone()])} was changed just now"; continue } }
+            let set: Result<(), std.sys.IoError> = try s.set_file(ops[i].path, if goes { "" } else { "$made/$i" })
+            if set is .Err(e) { why = "${some_names([ops[i].path.clone()])}: ${io_text(e)}" } else { done.push(i); after.push(s.seen(ops[i].path)) }
+        }
+    }
+    if why.is_empty() { return }
+    // Back to how it was.
+    let back: Vec<Wish> = []
+    done.reverse()
+    after.reverse()
+    for i in done { back.push(Wish { path: ops[i].path.clone(), to: ops[i].from.clone(), from: ops[i].to.clone() }) }
+    let (stays, theirs): (Vec<str>, Vec<str>) = ([], [])
+    let again = s.make_files(back, [Option<std.sys.Stat>.None for _ in back]) catch { e => fail UndoFault { text: "The undo stopped halfway: $why. Undo or redo to go on", halfway: true } }
+    for goes in [true, false] {
+        for i in 0..back.len() {
+            if back[i].to.is_none() != goes { continue }
+            // Somebody may have gone on with it in this moment, and that is nowhere else.
+            if !is_same(s.seen(back[i].path), after[i]) { theirs.push(back[i].path.clone()); continue }
+            let set: Result<(), std.sys.IoError> = try s.set_file(back[i].path, if goes { "" } else { "$again/$i" })
+            if set.is_err() { stays.push(back[i].path.clone()) }
+        }
+    }
+    std.sys.Fs.remove_tree(again) ?? ()
+    fail UndoFault { text: if stays.is_empty() { "Nothing was undone: $why${if theirs.is_empty() { "" } else { ". ${some_names(theirs)} ${if theirs.len() == 1 { "was" } else { "were" }} changed too and not set back" }}" } else { "The undo stopped halfway: $why. ${some_names(stays)} could not be set back" }, files: stays, halfway: !stays.is_empty() }
+}
+
+/// Whether a file has not been written to or replaced.
+priv fn is_same(a: Option<std.sys.Stat>, b: Option<std.sys.Stat>) -> bool {
+    if a is .Some(x) && b is .Some(y) { x.kind == y.kind && x.len == y.len && x.modified == y.modified && x.file_id() == y.file_id() } else { a.is_none() && b.is_none() }
+}
+
+/// Writes the files that are to come into a new folder beside the trees, each named by its number.
+fn Trees.make_files(s: Trees, ops: Vec<Wish>, looks: Vec<Option<std.sys.Stat>>) -> str needs { Io } fails { GitFault } {
+    let index = "${s.dir}/index.out"
+    let (pid, seed) = std.sys.Fs.temp_seed("out")
+    // Nobody else works here, so what others left can go.
+    for e in std.sys.Fs.list(s.dir) ?? [] { if e.name.starts_with("out-") && !e.name.starts_with("out-$pid-") { std.sys.Fs.remove_tree("${s.dir}/${e.name}") ?? () } }
+    let out = "${s.dir}/out-$pid-$seed"
+    std.sys.Fs.create_dir_mode(out, 0o700) catch { e => fail no_store(e) }
+    errdefer { std.sys.Fs.remove_tree(out) ?? () }
+    let wants = [("$i", ops[i].to.clone()) for i in 0..ops.len() if !ops[i].to.is_none()]
+    if wants.is_empty() { return out }
+    remove_quiet(index)
+    remove_quiet("$index.lock")
+    defer remove_quiet(index)
+    let _ = s.run(["update-index", "-z", "--add", "--index-info"], index_lines(wants, "").view_of(), index)?
+    let _ = s.run(["checkout-index", "-a", "-q", "--prefix=$out/"], [], index)?
+    // A tree only knows whether a file can be run. Whoever may read it stays as it is.
+    let modes: Map<u64, Vec<str>> = Map.new()
+    for i in 0..ops.len() {
+        if ops[i].to.is_none() { continue }
+        let st = std.sys.Fs.lstat("$out/$i") catch { e => fail GitFault { text: "git left out ${ops[i].path}: ${io_text(e)}" } }
+        let .Some(old) = looks[i] else { continue }
+        if !(old.kind is .File && st.kind is .File) { continue }
+        let had = old.mode.to_u64() & 0o777
+        let runs = if ops[i].to.mode == "100755" { (had & 0o444) >> 2 } else { 0 }
+        let want = (had & 0o666) | (if ops[i].to.mode == ops[i].from.mode { had & 0o111 } else { runs })
+        if want != st.mode.to_u64() & 0o777 { modes.push_entry(want, "$out/$i") }
+    }
+    for (mode, files) in modes.entries() {
+        let from: u64 = 0
+        while from < files.len() {
+            let to = std.num.min(from + 500, files.len())
+            let cmd = std.sys.command("/bin/chmod")
+            cmd.args.push("${mode >> 6 & 7}${mode >> 3 & 7}${mode & 7}")
+            cmd.args.append_cloned(files.slice(from, to))
+            let ran: Result<std.sys.BytesOutput, std.sys.IoError> = try std.sys.run_bytes(cmd, 10_000)
+            if !(ran is .Ok(o) && o.stderr.is_empty()) { fail GitFault { text: "who may read the files could not be set" } }
+            from = to
+        }
+    }
+    out
+}
+
+/// Puts the file `made` at a path, or nothing when that is empty.
+fn Trees.set_file(s: Trees, path: str, made: str) needs { Io } fails { std.sys.IoError } {
+    let full = "${s.top}/$path"
+    if made.is_empty() { std.sys.Fs.remove(full)?; return }
+    let folder = folder_below(path)
+    if !folder.is_empty() { std.sys.Fs.make_dir_all("${s.top}/$folder")? }
+    if s.seen(path) is .Some(st) && st.kind is .Dir { clear_folder(full)? }
+    let moved: Result<(), std.sys.IoError> = try std.sys.Fs.rename(made, full)
+    let .Err(e) = moved else { return }
+    // EXDEV: the project is on another disk than the trees.
+    if !(e.kind is .Other { code } && code == 18) { fail e.clone() }
+    let near = "${folder_of(full)}/.ocb-undo-${hash_of(path)[..12]}"
+    std.sys.Fs.remove_tree(near) ?? ()
+    errdefer remove_quiet(near)
+    if std.sys.Fs.lstat(made)?.kind is .Symlink { std.sys.Fs.symlink(std.sys.Fs.read_link(made)?, near)? } else { let _ = std.sys.Fs.copy_file(made, near)? }
+    std.sys.Fs.rename(near, full)?
+}
+
+/// Removes a folder in which there are only folders.
+priv fn clear_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(path)? { clear_folder("$path/${e.name}")? }
+    // Fails when something has come into it.
+    std.sys.Fs.remove(path)?
+}

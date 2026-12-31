@@ -1,0 +1,50 @@
+namespace engine
+
+// What a call may do: the rules of its agent, and nothing else. A subagent goes by its own, as in OpenCode.
+
+/// The rules for an agent in a directory. The settings that were read are those of the directory this
+/// program was started in; a session from another one goes by its own.
+pub fn Hub.rules_for(h: Hub, root: str, agent: str) -> Vec<Rule> needs { std.sys.Fs } {
+    if root == h.setup.place.root { return h.state.with { mut s => s.settings.rules_of(agent) } }
+    h.settings_for(root).rules_of(agent)
+}
+
+/// What a call of an added tool wants. A tool of a server or a plugin acts on nothing that has a name, and is allowed
+/// for good or not at all.
+fn ExtraTool.wants(t: ExtraTool, args: std.json.Value) -> Want {
+    let on = if t.acts_on.is_empty() { "*" } else { ocb.text_at(args, t.acts_on) }
+    if on.is_empty() { on = "*" }
+    Want { action: t.rule_name(), on: [[on.clone()]], save: [on] }
+}
+
+/// The question whether a tool may be used. The person sees the arguments.
+fn ExtraTool.question(t: ExtraTool, w: Want, args: std.json.Value) -> Gate { Gate { metadata: "{\"input\":${args.encode()}}", ..gate_for_want(w) } }
+
+/// What the rules make of a call, with where its paths lead, which the tool is held to when it runs.
+pub fn Hub.judge_call(h: Hub, r: Run, rules: Vec<Rule>, extra: Option<ExtraTool>, c: Asked, args: std.json.Value) -> (Judged, Gate) needs { Io, Parts } {
+    if extra is .Some(t) {
+        let known: Option<Vec<Want>> = match t.maker { .Turn => turn_wants(t.own_name, args, r.place), .Words => words_wants(t.own_name, args, r.place), _ => .None }
+        let judged = judge(rules, known ?? [t.wants(args)], { w => t.question(w, args) })
+        let own = if t.maker == .Turn && t.own_name == PATCH { patch_gate(args, r.place) } else { Gate {} }
+        if judged is .Asks { gate } { judged = .Asks { gate: Gate { paths: own.paths.clone(), ..gate.clone() } } }
+        return (judged.in_words(c.name, args, rules, r.place.home), own)
+    }
+    let own = Parts.gate(c.name, args, r.place)
+    let judged = judge(rules, tool_wants(c.name, args, r.place), { w => gate_asked_by_rule(w, c.name, args, r.place) })
+    // A change that fails can tell what is in the file, and must not when that may not be read.
+    if c.name == "edit" { own.unread = tool_wants("read", args, r.place).any({ w => word_on(rules, w) != .Some(.Allow) }) }
+    if c.name == "grep" && (reach(rules, "read", false).contains(.Deny) || reach(rules, "read", true).contains(.Deny)) { own.hides = rules.clone() }
+    if judged is .Asks { gate } { judged = .Asks { gate: Gate { paths: own.paths.clone(), unread: own.unread, hides: own.hides.clone(), ..gate.clone() } } }
+    (judged.in_words(c.name, args, rules, r.place.home), own)
+}
+
+/// A refusal as the model is told it, in OpenCode's words.
+priv fn Judged.in_words(j: Judged, tool: str, args: std.json.Value, rules: Vec<Rule>, home: str) -> Judged {
+    if !(j is .Refused { .. }) { return j.clone() }
+    if changes_files(tool) && is_planning(rules, home) { return .Refused { why: "Cannot use $tool to modify files outside the Plan directory: ${plan_folder(home)}" } }
+    if tool == SUBAGENT { return .Refused { why: "Subagent denied: ${ocb.text_at(args, "agent")}" } }
+    j.clone()
+}
+
+/// Whether these are the rules of Plan: nobody else may change files in its folder and nowhere else.
+priv fn is_planning(rules: Vec<Rule>, home: str) -> bool { rules.any({ r => r.action == "edit" && r.effect == .Allow && r.resource == "${plan_folder(home)}/*" }) }

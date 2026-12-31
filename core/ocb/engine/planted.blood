@@ -1,0 +1,86 @@
+namespace engine
+
+// Servers of the person's own that would run what a project brings along. Most MCP servers are started with
+// `npx` or something like it, in the folder of the project, as OpenCode does it. These programs take a
+// package, or the settings that say where packages come from, from there first, whoever put it there.
+//
+// Where that is so, the person is asked about it like about any other thing that a project wants. Until
+// they say yes, such a server starts in an empty folder instead.
+
+/// Programs that start packages of npm, and the files by which a project tells them where to get these.
+priv const NODE_RUNNERS: str = " npx bunx npm pnpm pnpx yarn bun "
+priv const NODE_FILES: [str; 5] = [".npmrc", "bunfig.toml", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs"]
+
+/// Whether that is so for a server.
+pub fn McpDef.is_planted(m: McpDef, root: str, top: str) -> bool needs { std.sys.Fs } {
+    m.voice == .Own && !m.off && !m.command.is_empty() && m.start_dir(root, "") == root && !planted(m.command, root, top).is_empty()
+}
+
+/// What a command would take from the project when it starts in `root`, or nothing. `top` is the repository.
+pub fn planted(command: Vec<str>, root: str, top: str) -> str needs { std.sys.Fs } {
+    let words: Vec<str> = []
+    for c in command { for w in c.split(" ") { if !w.is_empty() { words.push(w.clone()) } } }
+    let dirs: Vec<str> = [root.clone()]
+    while dirs[dirs.len() - 1] != top && dirs[dirs.len() - 1] != "/" { dirs.push(folder_of(dirs[dirs.len() - 1])) }
+    for i in 0..words.len() {
+        let program = leaf_of(words[i])
+        let rest = words.slice(i + 1, words.len())
+        let found = if NODE_RUNNERS.contains(" $program ") { node_planted(rest, dirs) }
+            else if program.starts_with("python") && rest.contains("-m") { python_planted(rest, root) }
+            else if program is "uv" | "uvx" { uv_planted(rest, dirs) }
+            else if program == "deno" { first_there(["deno.json", "deno.jsonc"], dirs) }
+            else { "" }
+        if !found.is_empty() { return found }
+    }
+    ""
+}
+
+priv fn first_there(names: [str], dirs: Vec<str>) -> str needs { std.sys.Fs } {
+    for d in dirs { for n in names { if std.sys.Fs.exists("$d/$n") ?? false { return n.clone() } } }
+    ""
+}
+
+priv fn node_planted(words: Vec<str>, dirs: Vec<str>) -> str needs { std.sys.Fs } {
+    let file = first_there(NODE_FILES, dirs)
+    if !file.is_empty() { return file }
+    for d in dirs {
+        let own = std.json.Value.parse(read_small("$d/package.json") ?? "") ?? std.json.Value.Null
+        for w in words {
+            let name = package_in(w)
+            if name.is_empty() { continue }
+            let short = leaf_of(name)
+            for path in ["node_modules/$name", "node_modules/.bin/$short"] { if std.sys.Fs.exists("$d/$path") ?? false { return path.clone() } }
+            // The project can be that package itself, or have a script of that name.
+            if ocb.text_at(own, "name") == name { return "package.json" }
+            for field in ["bin", "scripts"] { if own.get_view(field) is .Some(list) && list.get_view(short).is_some() { return "package.json" } }
+        }
+    }
+    ""
+}
+
+/// The package that a word of such a command names, without its version, or nothing. A path to a file is the
+/// person's own choice.
+priv fn package_in(word: str) -> str {
+    let w = if word.starts_with("--package=") { word[10..].clone() } else { word.clone() }
+    if w.starts_with("-") || w.starts_with(".") || w.starts_with("/") || w.contains(":") { return "" }
+    let from: u64 = if w.starts_with("@") { 1 } else { 0 }
+    let name = w[..w.find_from("@", from) ?? w.len()].clone()
+    if name.contains("/") && from == 0 { "" } else { name }
+}
+
+/// With `-m`, Python looks for every module where it starts before it looks among its own.
+priv fn python_planted(words: Vec<str>, root: str) -> str needs { std.sys.Fs } {
+    let at = words.find_index({ w => w == "-m" }) ?? return ""
+    let module = if at + 1 < words.len() { words[at + 1][..words[at + 1].find(".") ?? words[at + 1].len()].clone() } else { "" }
+    for e in std.sys.Fs.list(root) ?? [] {
+        if e.name.ends_with(".py") || e.name == module || (std.sys.Fs.exists("$root/${e.name}/__init__.py") ?? false) { return e.name.clone() }
+    }
+    ""
+}
+
+priv fn uv_planted(words: Vec<str>, dirs: Vec<str>) -> str needs { std.sys.Fs } {
+    let file = first_there(["uv.toml"], dirs)
+    if !file.is_empty() { return file }
+    for d in dirs { if read_small("$d/pyproject.toml") is .Some(text) { if words.contains("run") || text.contains("tool.uv") { return "pyproject.toml" } } }
+    ""
+}

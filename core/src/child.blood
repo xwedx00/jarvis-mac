@@ -1,0 +1,103 @@
+namespace jarvis
+
+@derive(Copy)
+pub struct Child {
+    pub pid: i32
+    /// Where its output arrives, or -1 when it goes to a file.
+    pub out: i32
+    /// Where its input goes, or -1.
+    pub into: i32 = -1
+}
+
+pub struct Start {
+    pub argv: Vec<str>
+    pub env: Vec<str> = []
+    pub cwd: str = ""
+    /// A file for the output instead of a pipe.
+    pub log: str = ""
+    pub append: bool = false
+    /// Whether it gets a pipe as its input, and its errors go to the file then.
+    pub talks: bool = false
+}
+
+priv fn signal_set(numbers: [i32]) -> std.sys.SigSet {
+    let set = std.sys.SigSet { words: [0; 16] }
+    for n in numbers { set.words[0] |= 1u64 << (n - 1).to_u64() }
+    set
+}
+
+priv fn pipe() -> std.sys.PipePair needs { std.sys.ProcSys, std.os.Libc } fails { std.os.Errno } {
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe(mut ends)?
+    std.sys.close_on_exec(ends.read) ?? ()
+    std.sys.close_on_exec(ends.write) ?? ()
+    ends
+}
+
+/// Starts a program in a process group of its own. The standard library's child is a value that must be used up, which
+/// can't stand in a list, and its pipe can't join this program's queue of events.
+pub fn start(s: Start) -> Child needs { std.sys.ProcSys, std.os.Libc } fails { std.os.Errno } {
+    let none = std.sys.PipePair { read: -1, write: -1 }
+    let out = if s.log.is_empty() || s.talks { pipe()? } else { none }
+    let into = if s.talks { pipe()? } else { none }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    let _ = std.sys.ProcSys.attrs_init(mut attrs)
+    if into.read >= 0 { let _ = std.sys.ProcSys.actions_dup(mut actions, into.read, 0) }
+    else { let _ = std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", std.os.O_RDONLY, 0) }
+    let how = std.os.O_WRONLY | std.os.O_CREAT | (if s.append { std.os.O_APPEND } else { std.os.O_TRUNC })
+    if out.write >= 0 { let _ = std.sys.ProcSys.actions_dup(mut actions, out.write, 1) }
+    else { let _ = std.sys.ProcSys.actions_open(mut actions, 1, s.log, how, 0o600) }
+    if s.talks && !s.log.is_empty() { let _ = std.sys.ProcSys.actions_open(mut actions, 2, s.log, how, 0o600) }
+    else { let _ = std.sys.ProcSys.actions_dup(mut actions, 1, 2) }
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETPGROUP | std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK)
+    let _ = std.sys.ProcSys.attrs_pgroup(mut attrs, 0)
+    let nothing = signal_set([])
+    let usual = signal_set([1, 2, 3, 13, 15])
+    let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut nothing)
+    let _ = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut usual)
+    let pid = std.sys.SpawnPid { value: 0 }
+    let fault: i32 = if s.cwd.is_empty() { 0 } else { std.sys.actions_dir(mut actions, s.cwd) }
+    if fault == 0 {
+        let env = merged_env(std.sys.inherited_env(), s.env)
+        fault = std.sys.ProcSys.spawn_attrs(mut pid, s.argv[0], .Some(actions), .Some(attrs), s.argv, env) catch { std.os.Errno { code } => code }
+    }
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    for fd in [out.write, into.read] { if fd >= 0 { std.sys.close_raw(fd) } }
+    if fault != 0 {
+        for fd in [out.read, into.write] { if fd >= 0 { std.sys.close_raw(fd) } }
+        fail std.os.Errno { code: fault }
+    }
+    for fd in [out.read, into.write] { if fd >= 0 { std.os.fcntl_nonblocking(fd, true) ?? () } }
+    Child { pid: pid.value, out: out.read, into: into.write }
+}
+
+/// `more` over `base`: of two values for one name only the new one stays.
+priv fn merged_env(base: Vec<str>, more: Vec<str>) -> Vec<str> {
+    let names = ["${e[..e.find("=") ?? e.len()]}=" for e in more]
+    let out = [e.clone() for e in base if !names.any({ n => e.starts_with(n) })]
+    for e in more { out.push(e.clone()) }
+    out
+}
+
+/// How a child ended, once it has.
+pub fn reap(pid: i32) -> Option<std.sys.Exit> needs { std.sys.ProcSys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    let got = std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG) ?? -1
+    if got == 0 { return .None }
+    .Some(if got < 0 { .Unknown } else { std.sys.wait_exit(status.value) })
+}
+
+pub enum Got { Some, Nothing, Ended }
+
+/// Reads once from a pipe.
+pub fn read_pipe(fd: i32, mut into: std.bytes.Bytes) -> Got needs { std.os.Libc } {
+    let f = std.os.from_raw(fd)
+    let got: Got = try { if into.read_from_fd_upto(f, 65_536)? == 0 { .Ended } else { .Some } } catch {
+        std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { .Nothing } else { .Ended },
+    }
+    let _ = std.os.into_raw(move f)
+    got
+}

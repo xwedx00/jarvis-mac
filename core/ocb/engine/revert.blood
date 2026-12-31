@@ -1,0 +1,325 @@
+namespace engine
+
+// Undoing prompts with what they did to files, copies of sessions, their names, and moving them elsewhere.
+
+/// What follows `/api/session/ID/`, before the paths of `session_api.blood`. `parts` is empty for the session
+/// itself. `None` leaves the call to the others.
+pub fn Hub.past_path(h: Hub, method: str, info: SessionInfo, parts: Vec<str>, r: Route, body: std.json.Value, mut todo: Vec<Job>) -> Option<(u16, str)> needs { Io, Parts } fails { Refusal } {
+    if parts.is_empty() { return if method == "patch" { .Some(h.update_session(info, body)?) } else { .None } }
+    let below = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let call = if parts.len() > 2 { "" } else { "$method ${parts[0]}${if below.is_empty() { "" } else { "/$below" }}" }
+    .Some(match call {
+        "post revert/stage" => h.stage_undo(info, body)?,
+        "delete revert" => h.clear_undo(info, mut todo)?,
+        "post revert/commit" => { let _ = h.settle_undo(info)?; NOTHING },
+        "get diff" => h.turn_diff(info, r)?,
+        "post fork" => h.fork_session(info, ocb.text_at(body, "before"))?,
+        "post move" => h.move_session(info, ocb.text_at(body, "directory"))?,
+        "get export" => h.export_session(info, r.get("sanitize") == "true")?,
+        _ => return .None,
+    })
+}
+
+// --- Undo ---
+
+/// Whether prompts of a session are taken back for now.
+pub fn Hub.is_undone(h: Hub, sid: str) -> bool needs { Parts } { if h.info(sid) is .Some(i) { !i.revert.is_empty() } else { false } }
+
+/// Refuses what cannot be done to a session while it works.
+fn Hub.must_rest(h: Hub, sid: str) needs { std.sys.Fs } fails { Refusal } {
+    if h.state.with({ mut s => s.lives.any({ l => l.sid == sid }) }) { fail Refusal { status: 409, tag: "SessionBusyError", message: "Session is busy: $sid", about: "\"sessionID\":${ocb.quote(sid)}," } }
+    h.only_here(sid)?
+}
+
+/// Keeps other copies of this program from working on a session, until it is closed.
+fn Hub.hold_session(h: Hub, sid: str) -> std.os.Fd needs { std.sys.Fs } fails { Refusal } {
+    make_log_dirs("${h.setup.place.data}/$LOCKS") ?? ()
+    lock_file(session_lock(h.setup.place.data, sid)) ?? fail Refusal { status: 409, tag: "ConflictError", message: "Another window of ocb is working on this session. Go on there, or wait until it is done" }
+}
+
+/// Ends that, and leaves no file behind.
+priv fn let_go(data: str, sid: str, move lock: std.os.Fd) needs { std.sys.Fs } {
+    remove_quiet(session_lock(data, sid))
+    std.sys.Fs.close_quiet(move lock)
+}
+
+priv fn Undone.json(u: Undone, files: Vec<FileChange>, left: str) -> str {
+    let trees = if u.snapshot.is_empty() { "" } else { ",\"snapshot\":\"${u.snapshot}\",\"restored\":\"${u.restored}\"" }
+    "{\"messageID\":${ocb.quote(u.message)}$trees,\"files\":${changes_json(files)}${if u.pending { ",\"pending\":true${if u.was.is_empty() { "" } else { ",\"was\":\"${u.was}\"" }}" } else { "" }}${if left.is_empty() { "" } else { ",\"left\":${ocb.quote(left)}" }}}"
+}
+
+/// How much of the patches a session keeps while prompts are undone.
+priv const KEPT_PATCHES: u64 = 200_000
+
+/// `POST …/revert/stage {messageID, files?}`: takes back a prompt and all after it, for now. Sets the files to what
+/// they were before it, unless `files` is false. Then those that were set before that are put back.
+fn Hub.stage_undo(h: Hub, info: SessionInfo, body: std.json.Value) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    h.must_rest(info.id)?
+    let lock = h.hold_session(info.id)?
+    defer let_go(h.setup.place.data, info.id, move lock)
+    let with_files = if body.get_view("files") is .Some(f) { f.as_bool() ?? true } else { true }
+    let seen = ocb.text_at(body, "seen")
+    if !seen.is_empty() && Parts.load(h.setup.place.data, info.id) is .Some(s) {
+        // Whoever asks shows the session as it was before another window went on with it.
+        let at = s.messages.find_index({ m => m.id == seen }) ?? s.messages.len()
+        for i in at + 1..std.num.max(s.messages.len(), at + 1) { if s.messages[i].kind == .User { fail Refusal { status: 409, tag: "SessionWentOnError", message: "Nothing was undone: this session went on in another window, and its newest messages are shown now" } } }
+    }
+    let json = h.take_back(info.id, ocb.text_at(body, "messageID"), with_files)?
+    wrapped(json)
+}
+
+/// Does it, and gives what the session keeps of it. Only while the session is held.
+@cold
+fn Hub.take_back(h: Hub, sid: str, message: str, with_files: bool) -> str needs { Io, Parts } fails { Refusal } {
+    let .Some(s) = Parts.load(h.setup.place.data, sid) else { fail missing("Session", "sessionID", sid) }
+    let info = s.info
+    let at = s.messages.find_index({ m => m.id == message }) ?? fail Refusal { status: 404, tag: "MessageNotFoundError", message: "Message not found: $message", about: "\"sessionID\":${ocb.quote(sid)},\"messageID\":${ocb.quote(message)}," }
+    let before = read_undone(info.revert)
+    let had = if before is .Some(b) { !b.snapshot.is_empty() } else { false }
+    let steps = if with_files { s.messages.slice(at, s.messages.len()) } else { [] }
+    let now = Undone { message: message.clone() }
+    let files: Vec<FileChange> = []
+    let left = ""
+    if had || steps.any({ m => m.kind == .Assistant && m.may_change() }) {
+        match h.trees(info.directory) {
+            .Ok(t) => {
+                let (done, plan) = h.set_back(t, info, steps, before, message)?
+                left = std.text.join(plan.left, "; ")
+                if with_files && !done.snapshot.is_empty() {
+                    now.snapshot = done.snapshot.clone()
+                    now.restored = done.restored.clone()
+                    files = t.diffs(done.snapshot, done.restored, [], 3, KEPT_PATCHES) ?? []
+                }
+            },
+            .Err(why) => {
+                if had { fail conflict("The files cannot be changed back: $why", []) }
+                if steps.any({ m => m.has_done_change() }) { left = why }
+            },
+        }
+    }
+    h.keep_revert(info, now.json(files, ""))?
+    h.emit("session.revert.staged", info.directory, sid, "{\"sessionID\":${ocb.quote(sid)},\"revert\":${now.json(files, "")}}")
+    now.json(files, left)
+}
+
+priv fn conflict(message: str, files: Vec<str>) -> Refusal { Refusal { status: 409, tag: "ConflictError", message: message.clone(), about: if files.is_empty() { "" } else { "\"files\":${list_json(files)}," } } }
+
+fn Hub.keep_revert(h: Hub, info: SessionInfo, revert: str) needs { Io, Parts } fails { Refusal } {
+    let kept = try { h.edit_info(info.id, Edit { revert: .Some(revert.clone()) })? } catch { e => fail unsaved(e) }
+    if !kept { fail missing("Session", "sessionID", info.id) }
+}
+
+/// Sets files to what they were before these steps, after `before` was undone already. The session knows of it
+/// before the first file is touched.
+fn Hub.set_back(h: Hub, t: Trees, info: SessionInfo, steps: Vec<Saved>, before: Option<Undone>, message: str) -> (Swapped, UndoPlan) needs { Io, Parts } fails { Refusal } {
+    let held = t.hold() catch { GitFault { text } => fail conflict("The files cannot be changed back: $text", []) }
+    defer std.sys.Fs.close_quiet(move held)
+    let began = now_ms()
+    let plan = t.plan_undo(steps, h.root_of(info.id))
+    let result = try t.undo(plan, before, { w => (try h.keep_revert(info, Undone { message: message.clone(), snapshot: w.snapshot.clone(), restored: w.restored.clone(), pending: true, was: w.was.clone() }.json([], ""))).is_ok() })
+    match result {
+        .Ok(done) => {
+            if done.count > 0 { t.note_touched(Touched { from: began, to: now_ms(), root: "undo", session: info.id.clone(), exact: true, paths: done.paths.clone() }) }
+            (done.clone(), plan)
+        },
+        .Err(e) => {
+            // Nothing was touched, or everything is back.
+            if !e.halfway { h.keep_revert(info, info.revert)? }
+            // A redo and an undo of the messages alone only bring files back.
+            fail conflict(if steps.is_empty() { e.text.replace("Nothing was undone", "Nothing was brought back") } else { e.text }, e.files)
+        },
+    }
+}
+
+/// `DELETE …/revert`: brings back what was taken back, files and all.
+@cold
+fn Hub.clear_undo(h: Hub, known: SessionInfo, mut todo: Vec<Job>) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    h.must_rest(known.id)?
+    let lock = h.hold_session(known.id)?
+    defer let_go(h.setup.place.data, known.id, move lock)
+    let .Some(info) = Parts.info(h.setup.place.data, known.id) else { fail missing("Session", "sessionID", known.id) }
+    let .Some(before) = read_undone(info.revert) else { return NOTHING }
+    if !before.snapshot.is_empty() {
+        match h.trees(info.directory) {
+            .Ok(t) => { let _ = h.set_back(t, info, [], .Some(before.clone()), before.message)? },
+            .Err(why) => fail conflict("The files cannot be brought back: $why", []),
+        }
+    }
+    h.keep_revert(info, "")?
+    h.emit("session.revert.cleared", info.directory, info.id, "{\"sessionID\":${ocb.quote(info.id)}}")
+    // What its subagents had to say meanwhile.
+    for q in Parts.queued(h.setup.place.data, info.id) { if q.prompt.kind == .Report && is_orphan(q) { let _ = h.take_in(SessionInfo { revert: "", ..info.clone() }, q.prompt, false, mut todo)? } }
+    NOTHING
+}
+
+/// Takes undone messages out of a session for good, which the next prompt does. The session as it is then.
+pub fn Hub.settle_undo(h: Hub, known: SessionInfo) -> SessionInfo needs { Io, Parts } fails { Refusal } {
+    // Another window can have undone something since this one read the session.
+    let revert = if Parts.info(h.setup.place.data, known.id) is .Some(i) { i.revert } else { known.revert.clone() }
+    if revert.is_empty() { known.clone() } else { h.settle(known)? }
+}
+
+@cold
+fn Hub.settle(h: Hub, known: SessionInfo) -> SessionInfo needs { Io, Parts } fails { Refusal } {
+    h.must_rest(known.id)?
+    let lock = h.hold_session(known.id)?
+    defer let_go(h.setup.place.data, known.id, move lock)
+    let .Some(info) = Parts.info(h.setup.place.data, known.id) else { fail missing("Session", "sessionID", known.id) }
+    let .Some(u) = read_undone(info.revert) else { return info.clone() }
+    // It was cut short, and what comes next should find the files as the person was told they are.
+    if u.pending { let _ = h.take_back(info.id, u.message, true)? }
+    try { Parts.cut(h.setup.place.data, info.id, u.message)? } catch { e => fail unsaved(e) }
+    h.keep_revert(info, "")?
+    h.emit("session.revert.committed", info.directory, info.id, "{\"sessionID\":${ocb.quote(info.id)},\"to\":${ocb.quote(u.message)}}")
+    h.check_aim(info.id)
+    SessionInfo { revert: "", ..h.info(info.id) ?? info.clone() }
+}
+
+// --- What a turn changed ---
+
+/// `GET …/diff?from=&to=&context=`: what the turn with a prompt did to files. Without `from` it is the last one.
+@cold
+fn Hub.turn_diff(h: Hub, info: SessionInfo, r: Route) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    let .Some(s) = Parts.load(h.setup.place.data, info.id) else { fail missing("Session", "sessionID", info.id) }
+    let all = s.messages
+    let last_prompt: Option<u64> = .None
+    for i in 0..all.len() { if all[i].kind == .User { last_prompt = .Some(i) } }
+    let from = prompt_at(all, r.get("from"))? ?? last_prompt ?? return wrapped("[]")
+    let to = prompt_at(all, r.get("to"))? ?? from
+    if to < from { fail invalid("Message ${all[to].id} precedes ${all[from].id}") }
+    // Prompts that came while it worked belong to the same turn.
+    let first = from
+    while first > 0 && !ends_turn(all[first - 1]) { first -= 1 }
+    let end = to + 1
+    while end < all.len() && !(all[end].kind == .User && ends_turn(all[end - 1])) { end += 1 }
+    let steps = [m.clone() for m in all.slice(first, end) if m.kind == .Assistant && !m.tree_before.is_empty()]
+    if steps.is_empty() { return wrapped("[]") }
+    let .Ok(t) = h.trees(info.directory) else { return wrapped("[]") }
+    let start = steps[0].tree_before.clone()
+    let works = h.state.with({ mut s => s.lives.any({ l => l.sid == info.id }) }) && steps[steps.len() - 1].completed == 0
+    let stop = ""
+    for m in steps { if !m.tree_after.is_empty() { stop = m.tree_after.clone() } }
+    if works { stop = t.take() catch { GitFault { text } => fail out_of_order(text) } }
+    if stop.is_empty() { return wrapped("[]") }
+    let context = std.text.parse_u64(r.get("context")) ?? WHOLE_FILE
+    let found = t.diffs(start, stop, [], context, MAX_PATCHES) catch { GitFault { text } => fail out_of_order(text) }
+    // Between its steps somebody else may have changed something.
+    if !works { found.retain { f => steps.any({ m => m.changed.contains(f.file) }) } }
+    wrapped(changes_json(found))
+}
+
+pub fn out_of_order(why: str) -> Refusal { Refusal { status: 503, tag: "ServiceUnavailableError", message: why.clone() } }
+
+/// The place of a prompt that a call names, or nothing when it names none.
+priv fn prompt_at(all: Vec<Saved>, id: str) -> Option<u64> fails { Refusal } {
+    if id.is_empty() { return .None }
+    let i = all.find_index({ m => m.id == id }) ?? fail Refusal { status: 404, tag: "MessageNotFoundError", message: "Message not found: $id" }
+    if all[i].kind != .User { fail invalid("Message $id is not a user message") }
+    .Some(i)
+}
+
+/// Whether a message calls tools, after which its turn goes on.
+priv fn has_calls(m: Saved) -> bool {
+    for p in m.pieces { if p is .Tool { .. } { return true } }
+    false
+}
+
+/// Whether a turn was over after this message.
+priv fn ends_turn(m: Saved) -> bool { (m.kind == .Idle && !m.is_only_cost()) || (m.kind == .Assistant && (!m.error.is_empty() || !has_calls(m))) }
+
+// --- Copies ---
+
+/// `POST …/fork {before?}`: a copy of a session, up to a prompt or whole. What is undone in it is not copied.
+@cold
+fn Hub.fork_session(h: Hub, info: SessionInfo, before: str) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    let .Some(s) = Parts.load(h.setup.place.data, info.id) else { fail missing("Session", "sessionID", info.id) }
+    if !before.is_empty() && !s.messages.any({ m => m.id == before }) { fail Refusal { status: 404, tag: "MessageNotFoundError", message: "Message not found: $before", about: "\"sessionID\":${ocb.quote(info.id)},\"messageID\":${ocb.quote(before)}," } }
+    let end = if before.is_empty() { if read_undone(s.info.revert) is .Some(u) { u.message } else { "" } } else { before }
+    let boundary = if end.is_empty() { if s.messages.is_empty() { "" } else { s.messages[s.messages.len() - 1].id.clone() } } else { end }
+    if boundary.is_empty() { fail Refusal { status: 400, tag: "InvalidRequestError", message: "Session has no messages to fork: ${info.id}", about: "\"kind\":\"empty_session\"," } }
+    let now = now_ms()
+    let copy = SessionInfo { id: Parts.new_id("ses"), title: fork_title(info.title), created: now, updated: now, parent: "", fork: info.id.clone(), origin: "", revert: "", goal: "", archived: 0, ..s.info.clone() }
+    let n = try { copy_session(h.setup.place.data, info.id, copy, end)? } catch { e => fail unsaved(e) }
+    // Before the first prompt there is nothing to copy, and the copy is a new session.
+    if n == 0 { try { Parts.save_info(h.setup.place.data, copy)? } catch { e => fail unsaved(e) } }
+    // Said to the model with the next prompt.
+    Parts.save_message(h.setup.place.data, copy.id, Saved { id: Parts.new_id("msg"), kind: .Report, text: FORK_NOTICE, about: "Fork notice", created: now }) ?? ()
+    h.state.with { mut s => s.infos.push(copy.clone()) }
+    h.emit("session.forked", copy.directory, copy.id, "{\"sessionID\":${ocb.quote(copy.id)},\"parentID\":${ocb.quote(info.id)},\"boundary\":{\"type\":\"${if end.is_empty() { "through" } else { "before" }}\",\"messageID\":${ocb.quote(boundary)}}}")
+    wrapped(h.session_json(copy, Used {}))
+}
+
+/// `Title (fork #1)`, and of that `Title (fork #2)`.
+pub fn fork_title(title: str) -> str {
+    if title.is_empty() { return "" }
+    let mark = " (fork #"
+    let at = std.text.rfind(title, mark) ?? 0
+    if at > 0 && title.ends_with(")") {
+        let n = std.text.parse_u64(title[at + mark.len()..title.len() - 1]) ?? return "$title${mark}1)"
+        return "${title[..at]}$mark${n + 1})"
+    }
+    "$title${mark}1)"
+}
+
+// --- Names, archive ---
+
+/// `PATCH /api/session/ID {title?, archived?}`. An empty title has a model write a new one.
+@cold
+fn Hub.update_session(h: Hub, info: SessionInfo, body: std.json.Value) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    let id = ocb.quote(info.id)
+    if body.get_view("title") is .Some(t) {
+        let title = (t.as_str() ?? "").trim().clone()
+        if title.is_empty() { title = h.new_title(info)? }
+        try { let _ = h.edit_info(info.id, Edit { title: title.clone() })? } catch { e => fail unsaved(e) }
+        h.emit("session.renamed", info.directory, info.id, "{\"sessionID\":$id,\"title\":${ocb.quote(title)}}")
+    }
+    if body.get_view("archived") is .Some(a) {
+        let on = a.as_bool() ?? false
+        if on != (info.archived > 0) {
+            try { let _ = h.edit_info(info.id, Edit { archived: .Some(if on { now_ms() } else { 0 }) })? } catch { e => fail unsaved(e) }
+            h.emit(if on { "session.archived" } else { "session.unarchived" }, info.directory, info.id, "{\"sessionID\":$id}")
+        }
+    }
+    NOTHING
+}
+
+/// Has a model name a session after what the person asked for in it.
+fn Hub.new_title(h: Hub, info: SessionInfo) -> str needs { Io, Parts } fails { Refusal } {
+    let .Some(s) = Parts.load(h.setup.place.data, info.id) else { fail missing("Session", "sessionID", info.id) }
+    let said = first_said(s)
+    if said.is_empty() { fail invalid("There is nothing in the session to name it after") }
+    let title = h.ask_title(info.id, title_input(said))
+    if title.is_empty() { fail Refusal { status: 503, tag: "ServiceUnavailableError", message: "The model gave no title" } }
+    title
+}
+
+// --- Elsewhere ---
+
+/// `POST …/move {directory}`: the session goes on in another folder, with its subagents. One that works is waited
+/// for.
+@cold
+fn Hub.move_session(h: Hub, info: SessionInfo, directory: str) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    let asked = directory.trim()
+    if asked.is_empty() { fail invalid("No directory was given") }
+    let home = h.setup.place.home.clone()
+    let full = if asked == "~" || asked.starts_with("~/") { "$home${asked[1..]}" } else if asked.starts_with("/") { asked.clone() } else { "${info.directory}/$asked" }
+    let real = std.sys.Fs.resolve(std.path.normalize(full)) ?? fail invalid("Directory does not exist: $full")
+    if !(std.sys.Fs.exists(real) ?? false) { fail invalid("Directory does not exist: $full") }
+    if !is_folder(real) { fail invalid("Not a directory: $full") }
+    h.only_here(info.id)?
+    if !h.wait_idle(info.id) { fail conflict("ocb is closing", []) }
+    let .Some(now) = Parts.info(h.setup.place.data, info.id) else { fail missing("Session", "sessionID", info.id) }
+    // Their files are in the folder that it leaves.
+    if !now.revert.is_empty() { fail conflict("Messages of this session are undone. Redo them or send a prompt first, then move it", []) }
+    h.take_along(now, real, project_of(real))?
+    NOTHING
+}
+
+fn Hub.take_along(h: Hub, info: SessionInfo, to: str, p: Project) needs { Io, Parts } fails { Refusal } {
+    let from = info.directory.clone()
+    try { let _ = h.edit_info(info.id, Edit { directory: to.clone(), project: .Some(p.id.clone()) })? } catch { e => fail unsaved(e) }
+    let sub = if path_within(p.top, to) { rest_after(to, p.top.len()) } else { "" }
+    h.note_switch(SessionInfo { directory: to.clone(), ..info.clone() }, "session.moved", "\"location\":{\"directory\":${ocb.quote(to)}},\"projectID\":${ocb.quote(p.id)},\"subpath\":${ocb.quote(sub)}", if from == to { "" } else { "The working directory has been changed to $to." })
+    if from == to { return }
+    for i in Parts.list(h.setup.place.data, from, 0) { if i.parent == info.id { h.take_along(i, to, p)? } }
+}

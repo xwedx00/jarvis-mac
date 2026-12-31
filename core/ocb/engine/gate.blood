@@ -1,0 +1,163 @@
+namespace engine
+
+// What a tool call may touch, decided before it runs. Paths are judged by where they really lead:
+// symlinks are followed and `..` is folded first, also for files that do not exist yet.
+
+/// A path argument, followed to the file it really names.
+@derive(Eq, Show)
+pub struct ToolPath {
+    /// As the model wrote it.
+    pub asked: str
+    /// Absolute, with every symlink followed.
+    pub real: str
+    /// The same path before links were followed.
+    pub full: str = ""
+    /// From the project when inside it, otherwise the real path.
+    pub shown: str
+    pub inside: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum PathUse { Read, Edit }
+
+/// Why a call did not do its work, in words for the model.
+@derive(Eq, Show)
+pub struct ToolFault { pub text: str, pub metadata: str = "{}" }
+
+/// Where long outputs are kept, under the engine's data directory.
+pub const KEPT_OUTPUTS: str = "tool-output"
+
+pub fn path_within(dir: str, path: str) -> bool {
+    path == dir || (path.starts_with(dir) && path.byte(dir.len()) == '/')
+}
+
+pub fn leaf_of(path: str) -> str {
+    let at = std.text.rfind(path, "/") ?? return path.clone()
+    path[at + 1..].clone()
+}
+
+priv fn folder_of(path: str) -> str {
+    let at = std.text.rfind(path, "/") ?? return "/"
+    if at == 0 { "/" } else { path[..at].clone() }
+}
+
+priv fn file_id_at(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return .None
+    st.file_id()
+}
+
+/// What follows `dir` in `path`, `""` when they are the same, or `.None` when `path` is not in it.
+/// Folders are told apart by identity: macOS opens `/Users/me` also as `/USERS/me` and as
+/// `/System/Volumes/Data/Users/me`, and as text those have nothing in common.
+priv fn part_below(path: str, dir: str) -> Option<str> needs { std.sys.Fs } {
+    if dir.is_empty() { return .None }
+    let real = std.sys.Fs.resolve(dir) ?? dir.clone()
+    if path_within(real, path) { return .Some(rest_after(path, real.len())) }
+    let want = file_id_at(real)?
+    let at = path.clone()
+    while at != "/" && !at.is_empty() {
+        if file_id_at(at) is .Some(id) && id == want { return .Some(rest_after(path, at.len())) }
+        at = folder_of(at)
+    }
+    .None
+}
+
+priv fn rest_after(path: str, len: u64) -> str { if path.len() == len { "" } else { path[len + 1..].clone() } }
+
+/// Whether `path` is `dir` or in it.
+priv fn below_folder(path: str, dir: str) -> bool needs { std.sys.Fs } { part_below(path, dir).is_some() }
+
+/// Follows a path argument. Fails when it cannot be followed, such as through a symlink loop.
+pub fn locate_path(asked: str, place: Place) -> ToolPath needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from_home = !place.home.is_empty() && (asked == "~" || asked.starts_with("~/"))
+    let full = if asked.starts_with("/") { asked.clone() } else if from_home { "${place.home}${asked[1..]}" } else { "${place.root}/$asked" }
+    let real = try { std.sys.Fs.resolve(full)? } catch {
+        // A folder that is missing before a `..` cannot be a symlink, so folding the text is exact.
+        std.sys.IoError { kind: .NotFound, .. } => std.sys.Fs.resolve(std.path.normalize(full))?,
+        e => fail e,
+    }
+    // `/.vol` and `/dev/fd` name a file by a number, and nobody could tell which one they are asked
+    // about. The other hidden names in `/` stand for all of `/` again.
+    if real.starts_with("/.") || folded_name(real).starts_with("/dev/fd/") { fail std.sys.IoError { kind: .Denied, path: asked.clone() } }
+    // A project at `/` would make everything "inside", so nothing is. Without a project nothing is either.
+    let part = if place.root == "/" { Option<str>.None } else { part_below(real, place.root) }
+    if part.is_none() && in_whole_project(real, place) { return ToolPath { asked: asked.clone(), shown: std.path.relative(std.sys.Fs.resolve(place.root) ?? place.root.clone(), real), real, full: std.path.normalize(full), inside: true } }
+    let shown = match part { .None => real.clone(), .Some(p) => if p.is_empty() { "." } else { p.clone() } }
+    ToolPath { asked: asked.clone(), real, shown, full: std.path.normalize(full), inside: part.is_some() }
+}
+
+/// Whether a path is in the repository that the project's folder is a part of: as in OpenCode, all of that is
+/// the project. Not when that is the home folder, or has it in it: then it would be nearly everything.
+priv fn in_whole_project(real: str, place: Place) -> bool needs { std.sys.Fs } {
+    if place.root.is_empty() || place.root == "/" { return false }
+    let top = repository_of(place.root)
+    top != place.root && top != "/" && (place.home.is_empty() || !below_folder(std.sys.Fs.resolve(place.home) ?? place.home.clone(), top)) && below_folder(real, top)
+}
+
+/// A name as macOS may read it: its file systems ignore case, and HFS+ also ignores some invisible
+/// characters, so `.GIT` and `.g<zero-width>it` can both open `.git`.
+priv fn folded_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 128 { out.push_byte(std.text.ascii_lower(c)) }
+    }
+    out.into_str_lossy()
+}
+
+/// Files that usually hold secrets. The example file is meant to be read.
+pub fn is_env_file(name: str) -> bool {
+    let n = folded_name(name)
+    (n.ends_with(".env") || n.contains(".env.")) && !n.ends_with(".env.example")
+}
+
+/// The engine's own files: sessions, settings and keys.
+pub fn in_engine_data(real: str, place: Place) -> bool needs { std.sys.Fs } {
+    !place.data.is_empty() && below_folder(real, place.data)
+}
+
+/// Whether a path leads out of the project, to files with keys or to the engine's own. Nobody is asked about that by
+/// itself: the rules say what is. It is for texts that are read without a tool, such as instructions.
+pub fn path_gate(p: ToolPath, how: PathUse, place: Place) -> Gate needs { std.sys.Fs } {
+    if in_engine_data(p.real, place) && !below_folder(p.real, "${place.data}/$KEPT_OUTPUTS") { return Gate { action: "read", resources: [p.shown.clone()] } }
+    if !p.inside { return Gate { action: "external_directory", resources: [p.real.clone()] } }
+    if how == .Read && (is_env_file(leaf_of(p.real)) || is_env_file(leaf_of(p.asked))) { return Gate { action: "read", resources: [p.shown.clone()] } }
+    Gate {}
+}
+
+/// Whether a path still leads where it led when the call was judged.
+pub fn Gate.is_about(g: Gate, p: ToolPath) -> bool { g.paths.contains(p.real) }
+
+/// Follows a path when the tool runs, and checks that it leads where it did when the rules were asked: somebody may
+/// have put a link in its place. Without `given`, the caller has decided for itself.
+pub fn enter_path(asked: str, how: PathUse, place: Place, given: Option<Gate>) -> ToolPath needs { std.sys.Fs } fails { ToolFault } {
+    let p = locate_path(asked, place) catch {
+        std.sys.IoError { kind, .. } => fail ToolFault { text: "Unable to follow $asked: ${kind.message()}" },
+    }
+    if given is .Some(g) && !g.is_about(p) { fail ToolFault { text: "$asked now leads to ${p.real}, which was not allowed. Try again to ask for it." } }
+    p
+}
+
+priv fn shell_quote(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+/// Where a call leads that was judged, for the tool to be held to. It asks for nothing by itself: the rules do that.
+pub fn tool_gate(name: str, args: std.json.Value, place: Place) -> Gate needs { Io } {
+    let asked = match name {
+        "read" | "write" | "edit" => arg_text(args, "path") ?? return Gate {},
+        "glob" | "grep" => arg_text(args, "path") ?? ".",
+        "shell" => arg_text(args, "workdir") ?? ".",
+        _ => return Gate {},
+    }
+    let p = locate_path(asked, place) ?? return Gate {}
+    Gate { paths: [p.real.clone()] }
+}
+
+// --- Saved permissions ---
+
+/// Whether saved (action, pattern) pairs settle everything that a gate asks for. They are never looked at for what is
+/// forbidden.
+pub fn allowed(gate: Gate, saved: Vec<(str, str)>) -> bool {
+    if gate.action.is_empty() { return true }
+    let open: Vec<Vec<str>> = if gate.open.is_empty() { [[r.clone()] for r in gate.resources] } else { gate.open.clone() }
+    !open.is_empty() && open.all({ names => saved.any({ s => fits(gate.action, s.0, false) && names.any({ n => fits(n, s.1, is_about_paths(gate.action)) }) }) })
+}

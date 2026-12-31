@@ -1,0 +1,1247 @@
+namespace engine
+
+// The settings, read from where OpenCode reads them and in its order: the person's own first, then
+// the project's from the outermost folder in. Later ones go over earlier ones. Both of OpenCode's
+// spellings are read, the older `mcp`, `agent`, `provider`, `tools` and `plugin` and the newer one.
+//
+// A project can come from a stranger. Until the person has allowed it, its settings may add rules
+// that forbid, choose a model and add agents, and nothing that runs a program, connects somewhere,
+// sends a key, reads the environment or lets the model do more without asking.
+//
+// What a project wants is found out with its `{env:}` and `{file:}` filled in, because that is what will
+// be used. The words for the person leave the values out that are not the project's own.
+
+/// Whose word a setting is.
+@derive(Copy, Eq, Show)
+pub enum Voice { Own, Project }
+
+/// An MCP server.
+@derive(Eq, Show)
+pub struct McpDef {
+    pub name: str
+    pub voice: Voice
+    /// For one that runs here: the program and its arguments, where it starts, and what is added to
+    /// its environment. Empty for one that is reached at `url`.
+    pub command: Vec<str> = []
+    pub cwd: str = ""
+    pub env: Vec<(str, str)> = []
+    pub url: str = ""
+    pub headers: Vec<(str, str)> = []
+    /// Whether it may ask for a sign-in, and what the settings say about that.
+    pub sign_in: bool = true
+    pub client_id: str = ""
+    pub client_secret: str = ""
+    pub scope: str = ""
+    pub callback_port: u64 = 0
+    pub redirect: str = ""
+    /// Where the one who gives out its tokens says how that is done, when the server does not say.
+    pub metadata: str = ""
+    pub off: bool = false
+    /// The most it may take to start, to list what it has and to answer a call. 0 when not said.
+    pub start_ms: u64 = 0
+    pub list_ms: u64 = 0
+    pub call_ms: u64 = 0
+    /// Whether it must not start in the project, whose files it would run. See `planted`.
+    pub apart: bool = false
+    /// For one of a project: the folder that the settings with it are for, and the SHA-256 of the project's
+    /// files that its command names.
+    pub from: str = ""
+    pub print: str = ""
+}
+
+/// A plugin: a file or folder by its whole path, or the name of a package.
+@derive(Eq, Show)
+pub struct PluginDef {
+    pub target: str
+    pub voice: Voice
+    /// A JSON object.
+    pub options: str = "{}"
+    /// For one of a project: the SHA-256 of its code when the settings were read.
+    pub print: str = ""
+}
+
+/// A provider that the settings add or change, in OpenCode's newer spelling: `name`, `env`, `package`,
+/// `settings` with `baseURL` and `apiKey`, `headers`, `body`, and `models` by ID with `name`, `modelID`,
+/// `limit`, `capabilities`, `settings`, `headers`, `body` and `disabled`.
+@derive(Eq, Show)
+pub struct ProviderDef {
+    pub id: str
+    pub config: std.json.Value
+    /// The addresses without https that the person's own settings name for it. A project's are never among them, whatever
+    /// else it may do.
+    pub open: Vec<str> = []
+}
+
+/// How an agent can be used.
+@derive(Copy, Eq, Show)
+pub enum AgentMode { Primary, Subagent, All }
+
+/// An agent, with everything that is said about it put together.
+@derive(Eq, Show)
+pub struct AgentInfo {
+    pub id: str
+    pub name: str
+    pub about: str = ""
+    /// Its own system prompt, in place of the usual one. Empty when it has none.
+    pub system: str = ""
+    pub mode: AgentMode = .Primary
+    pub hidden: bool = false
+    pub color: str = ""
+    /// The most steps of a turn, or 0.
+    pub steps: u64 = 0
+    pub provider: str = ""
+    pub model: str = ""
+    pub variant: str = ""
+    /// A JSON object to add to its requests.
+    pub body: str = "{}"
+    /// Every rule that holds for it, the last one that matches first in weight.
+    pub rules: Vec<Rule> = []
+}
+
+/// What a project's settings may do.
+@derive(Copy, Eq, Show)
+pub enum Trust {
+    /// Nobody is asked, and they do all that the person's own do.
+    Off
+    /// They want nothing that needs leave.
+    Nothing
+    /// The person has not been asked yet.
+    Open
+    Yes
+    No
+}
+
+pub struct Settings {
+    pub mcp: Vec<McpDef> = []
+    pub plugins: Vec<PluginDef> = []
+    pub providers: Vec<ProviderDef> = []
+    /// What each place says about which providers may be used, the person's own first.
+    limits: Vec<ProviderLimit> = []
+    /// Every agent, once the settings say something that is about agents or rules. While they do not, it
+    /// is empty and `all_agents` has the usual ones, which then take no memory.
+    agents: Vec<AgentInfo> = []
+    pub first_agent: str = ""
+    pub provider: str = ""
+    pub model: str = ""
+    pub variant: str = ""
+    /// Whether sessions get no titles, because the settings switch off the agent for them.
+    pub untitled: bool = false
+    /// The home folder, which some rules of the agents name.
+    pub home: str = ""
+    /// How many subagents may stand below one another.
+    pub depth: u64 = 2
+    pub small: Small = Small {}
+    pub trust: Trust = .Nothing
+    /// What the project wants that needs leave, and which of that is not what the person said yes to.
+    pub wants: Vec<Claim> = []
+    pub news: Vec<Claim> = []
+    /// The files that were read, what is wrong with some, and settings of OpenCode's that mean nothing here.
+    pub files: Vec<str> = []
+    pub faults: Vec<str> = []
+    pub unused: Vec<str> = []
+    /// Environment variables the settings name, which MCP servers and plugins do without. Commands have them, as in OpenCode.
+    pub hidden: Vec<str> = []
+    /// Keys and passwords in the settings, to be taken out of what tools say.
+    pub secrets: Vec<str> = []
+    /// What stood in for `{env:…}` and `{file:…}`, to be left out of what is said about faults.
+    pub filled: Vec<str> = []
+    /// Every place that was read or looked for, to notice when something changes there.
+    pub stamps: Vec<Stamp> = []
+    /// The skills there are, once somebody wanted to know, and the places they come from.
+    pub skills: Option<Vec<SkillDef>> = .None
+    pub skill_stamps: Vec<Stamp> = []
+    /// The files that `instructions` names, once they were looked for, and what was at the addresses in it.
+    pub named_files: Option<Vec<str>> = .None
+    pub pages: Vec<WebPage> = []
+}
+
+/// A path, a pattern or an address in the settings, and the folder that it is relative to.
+@derive(Eq, Show)
+pub struct Named { pub text: str, pub dir: str, pub voice: Voice }
+
+/// A command of the person's own.
+@derive(Eq, Show)
+pub struct CommandDef {
+    pub name: str
+    pub template: str
+    pub about: str = ""
+    pub agent: str = ""
+    pub provider: str = ""
+    pub model: str = ""
+    pub variant: str = ""
+    /// Whether a subagent does it. When nobody says, that goes by the agent.
+    pub subagent: Option<bool> = .None
+    pub dir: str
+    pub voice: Voice
+}
+
+/// A folder or a repository beside the project. One of `path` and `repository` is empty.
+@derive(Eq, Show)
+pub struct ReferenceDef {
+    pub name: str
+    pub path: str = ""
+    pub repository: str = ""
+    pub branch: str = ""
+    pub about: str = ""
+    pub hidden: bool = false
+    pub dir: str
+    pub voice: Voice
+}
+
+/// Settings that are a word or a number each, and lists that are only gathered here. What is a JSON value of
+/// several kinds stays JSON, and is empty when nobody said it.
+pub struct Small {
+    pub shell: str = ""
+    /// `tool_output`. 0 is the usual limit.
+    pub max_lines: u64 = 0
+    pub max_bytes: u64 = 0
+    /// `compaction`: whether it starts by itself, whether the summary is written ahead, the newest tokens that
+    /// stay word for word, and the room that is kept free: a share such as `20%`, a number of tokens, or nothing.
+    pub compact_auto: bool = true
+    pub compact_ahead: bool = true
+    pub keep: u64 = 15_000
+    pub buffer: str = ""
+    pub snapshots: bool = true
+    pub formatter: str = ""
+    pub websearch: str = ""
+    /// `worktree.directory`, and the folder it is relative to.
+    pub worktree: Option<Named> = .None
+    pub warming: str = ""
+    /// Whether models are offered `todowrite`.
+    pub todo: bool = false
+    pub instructions: Vec<Named> = []
+    pub skills: Vec<Named> = []
+    pub commands: Vec<CommandDef> = []
+    pub references: Vec<ReferenceDef> = []
+}
+
+/// The providers that one place takes away and, when it names any that may be used, all but those.
+@derive(Eq, Show)
+pub struct ProviderLimit { pub without: Vec<str> = [], pub only: Option<Vec<str>> = .None }
+
+/// Whether a provider may be used. The first place that says something about it decides, as in OpenCode:
+/// a project can take away what the person's own settings leave open, and gives nothing back.
+pub fn Settings.may_use(s: Settings, provider: str) -> bool {
+    for l in s.limits {
+        if l.without.contains(provider) { return false }
+        if l.only is .Some(only) { return only.contains(provider) }
+    }
+    true
+}
+
+/// A text for the person without the values that were filled into the settings: one can be a key.
+pub fn Settings.unfilled(s: Settings, text: str) -> str {
+    let out = text.clone()
+    for x in s.filled { out = out.replace(x, "…") }
+    out
+}
+
+/// Every agent there is, with all its rules.
+pub fn Settings.all_agents(s: Settings) -> Vec<AgentInfo> { if s.agents.is_empty() { built_in_agents(s.home) } else { s.agents.clone() } }
+
+/// The rules for an agent. One that is not known may do nothing.
+pub fn Settings.rules_of(s: Settings, agent: str) -> Vec<Rule> {
+    // By far the most common question.
+    if s.agents.is_empty() && agent == "build" { return built_in_rules(agent, s.home) }
+    if s.agent(agent) is .Some(a) { a.rules.clone() } else { [Rule { action: "*", resource: "*", effect: .Deny }] }
+}
+
+pub fn Settings.agent(s: Settings, id: str) -> Option<AgentInfo> {
+    for a in s.all_agents() { if a.id == id { return .Some(a.clone()) } }
+    .None
+}
+
+// --- Where they are ---
+
+/// OpenCode's folder for the person's own settings.
+pub fn own_folder(env: std.sys.EnvMap, home: str) -> str {
+    let named = env.get("OPENCODE_CONFIG_DIR") ?? ""
+    if named.starts_with("/") { return named }
+    let base = env.get("XDG_CONFIG_HOME") ?? ""
+    if base.starts_with("/") { "$base/opencode" } else { "$home/.config/opencode" }
+}
+
+/// A folder that may hold settings files, and one that may also hold agents, plugins and themes.
+priv struct Shelf { path: str, voice: Voice, folder: bool }
+
+/// Every place to look, the weakest first.
+priv fn shelves(root: str, home: str, env: std.sys.EnvMap) -> Vec<Shelf> needs { std.sys.Fs } {
+    let own = own_folder(env, home)
+    // Folders are told apart by what they are: a path can lead to one through a link.
+    let (mine, at_home) = (file_id_at(own), file_id_at(home))
+    let above: Vec<(str, Voice)> = []
+    let at = root.clone()
+    while !at.is_empty() {
+        let id = file_id_at(at)
+        // Its own settings are there already, wherever this was started.
+        if id.is_none() || id != mine { above.push((at.clone(), if id.is_some() && id == at_home { .Own } else { .Project })) }
+        if at == "/" { break }
+        at = folder_of(at)
+    }
+    above.reverse()
+    let out = [Shelf { path: own, voice: .Own, folder: true }]
+    for d in above { out.push(Shelf { path: d.0.clone(), voice: d.1, folder: false }) }
+    for d in above { out.push(Shelf { path: if d.0 == "/" { "/.opencode" } else { "${d.0}/.opencode" }, voice: d.1, folder: true }) }
+    out
+}
+
+/// The folders that may hold agents, plugins and themes, the weakest first.
+pub fn settings_folders(root: str, home: str, env: std.sys.EnvMap) -> Vec<(str, Voice)> needs { std.sys.Fs } {
+    [(s.path.clone(), s.voice) for s in shelves(root, home, env) if s.folder && (std.sys.Fs.exists(s.path) ?? false)]
+}
+
+// --- Reading them ---
+
+/// What is said about an agent in one place. What is empty is not said.
+priv struct AgentSaid {
+    id: str
+    name: Option<str> = .None
+    about: Option<str> = .None
+    system: Option<str> = .None
+    mode: Option<AgentMode> = .None
+    hidden: Option<bool> = .None
+    color: Option<str> = .None
+    steps: Option<u64> = .None
+    model: Option<(str, str, str)> = .None
+    body: Option<std.json.Value> = .None
+    rules: Vec<Rule> = []
+    off: Option<bool> = .None
+}
+
+/// What was found in one place, as it is written there.
+priv enum Found {
+    File { v: std.json.Value }
+    /// `leads` is where its file is, when that is a link out of the folder.
+    Agent { id: str, v: std.json.Value, primary: bool, leads: str }
+    Plugin { path: str }
+    Command { name: str, v: std.json.Value, leads: str }
+}
+
+/// A place that was read: who speaks there, and in which folder. `theirs` is whether it is a settings file of a project, also
+/// when that speaks with the voice of the person.
+priv struct Sheet { voice: Voice, dir: str, found: Found, theirs: bool = false }
+
+/// Everything that was read, the weakest first. Each file is read once, so that what a yes is held against
+/// and what is then used are the same text.
+priv struct Reading {
+    sheets: Vec<Sheet> = []
+    files: Vec<str> = []
+    faults: Vec<str> = []
+    stamps: Vec<Stamp> = []
+    /// The files that settings name, and the code of plugins.
+    taken: Taken = Taken {}
+    codes: Vec<(str, str)> = []
+    /// The repository this was started in.
+    top: str = ""
+}
+
+/// The SHA-256 of a plugin's code, which is read once.
+priv fn Reading.code_of(mut r: Reading, target: str) -> str needs { std.sys.Fs } {
+    for c in r.codes { if c.0 == target { return c.1.clone() } }
+    let print = code_print(target)
+    r.codes.push((target.clone(), print.clone()))
+    print
+}
+
+/// The settings while they are put together.
+priv struct Gathering {
+    out: Settings = Settings {}
+    rules: Vec<Rule> = []
+    said: Vec<AgentSaid> = []
+    /// Agents that this program or the person has, wherever they are said to be.
+    own_agents: Vec<str>
+    /// While `asks`: what the project says about providers, and what all places say, with the words that
+    /// may be shown. Two places can have one half each of what is sent where.
+    theirs: Vec<ProviderDef> = []
+    shown: Vec<ProviderDef> = []
+    /// The claims of its MCP servers that are switched off, for when another place switches them on.
+    idle: Vec<(str, Claim)> = []
+    /// The limits for MCP servers that name none, as in `McpDef`.
+    start_ms: u64 = 0
+    list_ms: u64 = 0
+    call_ms: u64 = 0
+    trusted: bool
+    /// Whether this is only to find out what the project wants: then everything that needs leave is noted.
+    asks: bool = false
+    home: str
+    /// Where this was started, and the repository that is in.
+    root: str = ""
+    top: str = ""
+}
+
+/// Who is speaking in the file being read, and where it is. `cut` is whether something was left out of
+/// what they say, so that it may look wrong and not be, and `theirs` is as in `Sheet`.
+priv struct Teller { voice: Voice, may: bool, dir: str, cut: bool = false, theirs: bool = false }
+
+/// Whether a file that a project names may be read when it is a link that leads out of it, to `real`: only when the
+/// person has said yes to that very file, if they want to be asked.
+pub fn Settings.may_follow(s: Settings, real: str) -> bool { s.trust == .Off || (s.trust == .Yes && s.wants.any({ c => c.words == "read $real" })) }
+
+/// Reads the settings for a project directory. Its own may do everything when `answer` is a yes that is
+/// about all they want now.
+pub fn read_settings(place: Place, env: std.sys.EnvMap, answer: Answer) -> Settings needs { std.sys.Fs } {
+    let r = read_places(place, env)
+    // Then a project speaks with the voice of the person, and nothing has to be found out about it.
+    if answer == .Off { for s in mut r.sheets { s.voice = .Own } }
+    let wants: Vec<Claim> = if answer == .Off { [] } else { r.wants(place, env) }
+    let trusted = answer == .Off || (!wants.is_empty() && answer.covers(wants))
+    let g = Gathering { trusted, home: place.home.clone(), own_agents: r.own_agents(), root: place.root.clone(), top: repository_of(place.root) }
+    g.out.files = std.mem.take(mut r.files)
+    g.out.faults = std.mem.take(mut r.faults)
+    for s in std.mem.take(mut r.sheets) {
+        let who = Teller { voice: s.voice, may: s.voice == .Own || trusted, dir: s.dir.clone(), theirs: s.theirs }
+        if s.found is .File { v } {
+            let (had, put, marks) = (r.taken.names.len(), r.taken.values.len(), r.taken.marks.len())
+            let full = fill_values(v, Sources { env, dir: s.dir.clone(), home: g.home.clone(), fill: if who.may { .All } else { .Nothing } }, mut r.taken)
+            for n in r.taken.names[had..] { if !is_everyday(n) && is_variable(n) && !g.out.hidden.contains(n) { g.out.hidden.push(n.clone()) } }
+            for x in r.taken.values[put..] { if !g.out.filled.contains(x) { g.out.filled.push(x.clone()) } }
+            who.cut = !who.may && r.taken.marks.len() > marks
+            g.take(full, full, who, mut r)
+        } else { g.take_found(s.found, who, mut r) }
+    }
+    let out = g.settle()
+    out.stamps = std.mem.take(mut r.stamps)
+    for t in r.taken.texts { out.stamps.push(stamp_of(t.0)) }
+    // The environment has the last word, as in OpenCode.
+    for f in (env.get("OPENCODE_FLAGS") ?? "").split(",") { match f.trim() { "todo" => { out.small.todo = true }, "-todo" => { out.small.todo = false }, _ => {} } }
+    if !trusted { for m in mut out.mcp { if m.is_planted(place.root, g.top) { m.apart = true } } }
+    out.trust = if answer == .Off { .Off } else if wants.is_empty() { .Nothing } else if trusted { .Yes } else if answer == .No { .No } else { .Open }
+    if answer is .Yes { prints } && !trusted { out.news = [w.clone() for w in wants if !prints.contains(w.print)] }
+    out.wants = wants
+    out
+}
+
+priv const USUAL_AGENTS: [str; 4] = ["build", "plan", "general", "explore"]
+
+/// The agents that this program has and those that the person's own settings speak of, also where that
+/// comes after what the project says.
+priv fn Reading.own_agents(r: Reading) -> Vec<str> {
+    let out = USUAL_AGENTS.to_vec()
+    for s in r.sheets {
+        if s.voice != .Own { continue }
+        match s.found {
+            .File { v } => for field in ["mode", "agent", "agents"] { if v.get_view(field) is .Some(list) { for id in fields_of(list) { out.push(id.clone()) } } },
+            .Agent { id, .. } => out.push(id.clone()),
+            .Plugin { .. } | .Command { .. } => {},
+        }
+    }
+    out
+}
+
+/// What the project's own settings want that needs leave, whether they have it or not.
+priv fn Reading.wants(mut r: Reading, place: Place, env: std.sys.EnvMap) -> Vec<Claim> needs { std.sys.Fs } {
+    let top = repository_of(place.root)
+    let g = Gathering { trusted: true, asks: true, home: place.home.clone(), own_agents: r.own_agents(), root: place.root.clone(), top: top.clone() }
+    for s in r.sheets.clone() {
+        let who = Teller { voice: s.voice, may: true, dir: s.dir.clone() }
+        if s.found is .File { v } {
+            let from = Sources { env, dir: s.dir.clone(), home: g.home.clone(), top: top.clone() }
+            if s.voice == .Project { g.note_marks(v, from, top, mut r) }
+            // What it comes down to decides what is noted, and what may be shown stands in the words for it.
+            from.fill = .Theirs
+            let shown = fill_values(v, from, mut r.taken)
+            from.fill = .All
+            let full = fill_values(v, from, mut r.taken)
+            g.take(full, shown, who, mut r)
+        } else { g.take_found(s.found, who, mut r) }
+    }
+    for p in g.theirs { if g.shown.find_index({ x => x.id == p.id }) is .Some(i) { for c in provider_claims(p.id, p.config, g.shown[i].config) { g.note_claim(c) } } }
+    for m in g.out.mcp { if m.is_planted(place.root, top) { g.wants_leave("have your own MCP server ${m.name} use ${planted(m.command, place.root, top)} of this project, because ${leaf_of(m.command[0])} looks there first", "") } }
+    for (path, print) in planted_formatters(g.out.small.formatter, place.root) { g.wants_leave(formatter_words(path, place.root), print) }
+    let links = links_out(place)
+    for l in named_links(g.out, place, env) { if !links.contains(l) { links.push(l.clone()) } }
+    for l in links { g.wants_leave("read $l", "") }
+    // Only the texts are kept: whose names and values count is not known before the answer is.
+    r.taken = Taken { texts: std.mem.take(mut r.taken.texts) }
+    std.mem.take(mut g.out.wants)
+}
+
+/// Notes the variables and files that a project's file names. A file of the project counts with what is in
+/// it, because whoever writes the project can change that too.
+priv fn Gathering.note_marks(mut g: Gathering, v: std.json.Value, s: Sources, top: str, mut r: Reading) needs { std.sys.Fs } {
+    let seen = Taken {}
+    let _ = fill_values(v, s, mut seen)
+    for m in seen.marks.clone() {
+        let name = m[m.find(":") ?? 0..m.len() - 1][1..].clone()
+        if m.starts_with("{env:") { g.wants_leave("read the environment variable $name", ""); continue }
+        let path = file_meant(name, s, mut seen)
+        let real = std.sys.Fs.resolve(path) ?? path.clone()
+        let own = s.is_theirs(path)
+        // A link that looks like a file of the project can lead to a private one.
+        let leads = if !own && (path_within(top, std.path.normalize(path)) || path_within(s.dir, std.path.normalize(path))) { " ($real)" } else { "" }
+        g.wants_leave("read the file $name$leads", if own { r.taken.text_at(path) ?? "none" } else { path })
+    }
+}
+
+/// Finds and reads every place.
+priv fn read_places(place: Place, env: std.sys.EnvMap) -> Reading needs { std.sys.Fs } {
+    let g = Reading { top: repository_of(place.root) }
+    let named = false
+    for s in shelves(place.root, place.home, env) {
+        for name in ["opencode.json", "opencode.jsonc"] { g.read_file("${s.path}/$name", s.voice) }
+        if s.folder { g.read_folder(s) }
+        // The file named by hand comes after the person's own and before the project's.
+        if !named {
+            named = true
+            let file = env.get("OPENCODE_CONFIG") ?? ""
+            if file.starts_with("/") { g.read_file(file, .Own) }
+        }
+    }
+    let text = env.get("OPENCODE_CONFIG_CONTENT") ?? ""
+    if !text.is_empty() { g.read_text("$$OPENCODE_CONFIG_CONTENT", text, place.root, .Own) }
+    for path in ["/Library/Application Support/opencode", "/etc/opencode"] {
+        for name in ["opencode.json", "opencode.jsonc"] {
+            if std.sys.Fs.exists("$path/$name") ?? false { g.faults.push("$path/$name: rules set for this computer by an administrator are not supported, and are not followed") }
+        }
+    }
+    g
+}
+
+priv fn Reading.read_file(mut g: Reading, path: str, voice: Voice) needs { std.sys.Fs } {
+    g.stamps.push(stamp_of(path))
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    let .Some(text) = read_small(path) else {
+        g.faults.push("$path: it cannot be read, or is larger than 1 MB")
+        return
+    }
+    g.read_text(path, text, std.path.parent(path) ?? "/", voice)
+}
+
+/// Takes the text of a settings file. `path` names it, and `dir` is what relative paths in it start at.
+priv fn Reading.read_text(mut g: Reading, path: str, text: str, dir: str, voice: Voice) {
+    if text.trim().is_empty() { return }
+    let .Some(v) = read_jsonc(text) else {
+        g.faults.push("$path, line ${fault_line(text)}: this is not valid JSON, so nothing in the file is used")
+        return
+    }
+    if !v.is_object() { g.faults.push("$path: this is not an object, so nothing in it is used"); return }
+    g.files.push(path.clone())
+    g.sheets.push(Sheet { voice, dir: dir.clone(), found: .File { v }, theirs: voice == .Project })
+}
+
+/// Variables that name no secret and that programs cannot do without.
+priv fn is_everyday(name: str) -> bool {
+    name.starts_with("LC_") || name.starts_with("XDG_")
+        || name is "HOME" | "PATH" | "USER" | "LOGNAME" | "SHELL" | "PWD" | "TMPDIR" | "LANG" | "TERM" | "EDITOR" | "HOSTNAME"
+}
+
+/// Whether a text can be the name of a variable. These names end up in a shell command.
+pub fn is_variable(name: str) -> bool {
+    for i in 0..name.len() { if !(std.text.is_ascii_alnum(name.byte(i)) || name.byte(i) == '_') { return false } }
+    !name.is_empty() && !std.text.is_ascii_digit(name.byte(0))
+}
+
+/// Notes something that needs leave. `exact` is what the words leave out.
+priv fn Gathering.wants_leave(mut g: Gathering, words: str, exact: str) { g.note_claim(Claim.new(words, exact)) }
+priv fn Gathering.note_claim(mut g: Gathering, c: Claim) { if !g.out.wants.contains(c) { g.out.wants.push(c.clone()) } }
+
+/// Whether what is said now has to be noted.
+priv fn Gathering.notes(g: Gathering, who: Teller) -> bool { g.asks && who.voice == .Project }
+
+/// Settings of OpenCode's that this program does nothing with. Named, so that nobody waits for them.
+priv const UNUSED: [str; 7] = ["lsp", "share", "autoshare", "watcher", "policies", "identities", "keybinds"]
+
+/// Takes in an agent or a plugin that has a file of its own.
+priv fn Gathering.take_found(mut g: Gathering, f: Found, who: Teller, mut r: Reading) needs { std.sys.Fs } {
+    match f {
+        .File { .. } => {},
+        .Agent { id, v, primary, leads } => {
+            // A link in a stranger's project must not bring a private file into a prompt.
+            if !leads.is_empty() && g.notes(who) { g.wants_leave("read $leads", "") }
+            if leads.is_empty() || who.may { g.take_agent(id, v, who, primary) }
+        },
+        .Plugin { path } => g.take_plugin(path, "{}", (path.clone(), "{}"), who, mut r),
+        .Command { name, v, leads } => {
+            if !leads.is_empty() && g.notes(who) { g.wants_leave("read $leads", "") }
+            if leads.is_empty() || who.may { g.take_command(name, v, who) }
+        },
+    }
+}
+
+/// Notes what is wrong with what somebody says, unless a part of it was left out here.
+priv fn Gathering.fault(mut g: Gathering, who: Teller, text: str) { if !who.cut { g.out.faults.push(text.clone()) } }
+
+/// Takes in a settings file. `shown` is the same with nothing filled in that the person must not see, such
+/// as a key.
+priv fn Gathering.take(mut g: Gathering, v: std.json.Value, shown: std.json.Value, who: Teller, mut r: Reading) needs { std.sys.Fs } {
+    for k in fields_of(v) { for u in UNUSED { if k == u && !g.out.unused.contains(k) { g.out.unused.push(k.clone()) } } }
+    g.take_rules(v, who)
+    if model_named(v, "small_model") is .Some(m) { g.said.push(AgentSaid { id: "title", model: .Some(m) }) }
+    if v.get_view("mode") is .Some(modes) { g.take_agents(modes, who, true) }
+    for field in ["agent", "agents"] { if v.get_view(field) is .Some(list) { g.take_agents(list, who, false) } }
+    if model_named(v, "model") is .Some((provider, model, variant)) {
+        g.out.provider = provider
+        g.out.model = model
+        g.out.variant = variant
+    }
+    let first = ocb.text_at(v, "default_agent")
+    if !first.is_empty() { g.out.first_agent = first }
+    if v.get_view("experimental") is .Some(x) && x.get_view("subagent_depth") is .Some(n) && n.as_u64() is .Some(asked) {
+        let depth = std.num.min(asked, 16)
+        if depth > g.out.depth && g.notes(who) { g.wants_leave("let subagents start others, $depth deep", "") }
+        if who.may || depth < g.out.depth { g.out.depth = depth }
+    }
+    g.take_small(v, who)
+    let empty = std.json.Value.Null
+    g.take_mcp(v, shown, who, mut r)
+    for field in ["provider", "providers"] { if v.get_view(field) is .Some(list) { g.take_providers(list, shown.get_view(field) ?? empty, who, field == "provider") } }
+    // These need no leave: a project can only take away, see `Settings.may_use`.
+    let limit = ProviderLimit { without: ocb.texts_at(v, "disabled_providers"), only: if v.get_view("enabled_providers").is_some() { .Some(ocb.texts_at(v, "enabled_providers")) } else { .None } }
+    if limit.only.is_some() || !limit.without.is_empty() { g.out.limits.push(limit) }
+    for field in ["plugin", "plugins"] { if v.get_view(field) is .Some(list) { g.take_plugins(list, shown.get_view(field) ?? empty, who, mut r) } }
+}
+
+/// A model as `provider/model`, with `#variant` after it or not, or as an object.
+priv fn model_named(v: std.json.Value, field: str) -> Option<(str, str, str)> {
+    let m = v.get_view(field)?
+    if m.is_object() {
+        let (provider, model) = (ocb.text_at(m, "providerID"), ocb.text_at(m, "model"))
+        return if provider.is_empty() || model.is_empty() { .None } else { .Some((provider, model, ocb.text_at(m, "variant"))) }
+    }
+    let text = m.as_str()?
+    let at = text.find("/") ?? return .None
+    let end = text.find("#") ?? text.len()
+    if at == 0 || end <= at + 1 { return .None }
+    let variant = if end < text.len() { text[end + 1..].clone() } else { ocb.text_at(v, "variant") }
+    .Some((text[..at].clone(), text[at + 1..end].clone(), variant))
+}
+
+// --- Small ones ---
+
+/// Whether a path or address in a project's settings leads out of its folder.
+pub fn leads_out(text: str) -> bool { text.contains("://") || text.starts_with("/") || text.starts_with("~") || text.split("/").any({ p => p == ".." }) }
+
+/// Takes in everything of `Small`. What starts a program, costs money, or reads something outside of the project
+/// needs leave.
+priv fn Gathering.take_small(mut g: Gathering, v: std.json.Value, who: Teller) {
+    let asks = g.notes(who)
+    if told(v, "shell") is .Some(x) {
+        if asks { g.wants_leave("run commands with the shell $x", "") }
+        if who.may { g.out.small.shell = x.clone() }
+    }
+    if v.get_view("tool_output") is .Some(o) {
+        if ocb.num_at(o, "max_lines") > 0 { g.out.small.max_lines = ocb.num_at(o, "max_lines") }
+        if ocb.num_at(o, "max_bytes") > 0 { g.out.small.max_bytes = ocb.num_at(o, "max_bytes") }
+    }
+    if v.get_view("compaction") is .Some(c) {
+        if switched(c, "auto") is .Some(on) { g.out.small.compact_auto = on }
+        if switched(c, "background") is .Some(on) { g.out.small.compact_ahead = on }
+        if c.get_view("keep") is .Some(k) && k.get_view("tokens") is .Some(n) && n.as_u64() is .Some(tokens) { g.out.small.keep = tokens }
+        if c.get_view("buffer") is .Some(b) { g.out.small.buffer = b.as_str() ?? (if b.as_u64() is .Some(n) { "$n" } else { "" }) }
+    }
+    for field in ["snapshot", "snapshots"] { if switched(v, field) is .Some(on) { g.out.small.snapshots = on } }
+    if v.get_view("formatter") is .Some(f) && (f.is_bool() || f.is_object()) {
+        if asks && f.as_bool() != .Some(false) { g.wants_leave("run formatters after a change", canonical(f)) }
+        if who.may { g.out.small.formatter = formatter_over(g.out.small.formatter, f) }
+    }
+    if v.get_view("websearch") is .Some(w) { g.out.small.websearch = w.encode() }
+    if v.get_view("warming") is .Some(w) {
+        if asks && w.as_bool() != .Some(false) { g.wants_leave("ask the model now and then to keep sessions warm, which costs tokens", "") }
+        if who.may { g.out.small.warming = w.encode() }
+        // Nothing does that here yet.
+        if w.as_bool() != .Some(false) && !g.out.unused.contains("warming") { g.out.unused.push("warming") }
+    }
+    if v.get_view("worktree") is .Some(w) && told(w, "directory") is .Some(x) {
+        if asks && leads_out(x) { g.wants_leave("make worktrees in $x", "") }
+        if who.may || !leads_out(x) { g.out.small.worktree = .Some(Named { text: x.clone(), dir: who.dir.clone(), voice: who.voice }) }
+    }
+    if v.get_view("experimental") is .Some(x) && switched(x, "todo") is .Some(on) { g.out.small.todo = on }
+    for x in ocb.texts_at(v, "instructions") { if g.may_name("read the instructions", x, who) { g.out.small.instructions.push(Named { text: x.clone(), dir: who.dir.clone(), voice: who.voice }) } }
+    let skills = ocb.texts_at(v, "skills")
+    if v.get_view("skills") is .Some(s) { for field in ["paths", "urls"] { skills.append_cloned(ocb.texts_at(s, field)) } }
+    for x in skills { if g.may_name("use the skills in", x, who) { g.out.small.skills.push(Named { text: x.clone(), dir: who.dir.clone(), voice: who.voice }) } }
+    for field in ["command", "commands"] { if v.get_view(field) is .Some(list) { for name in fields_of(list) { if list.get_view(name) is .Some(c) { g.take_command(name, c, who) } } } }
+    for field in ["reference", "references"] { if v.get_view(field) is .Some(list) { for name in fields_of(list) { if list.get_view(name) is .Some(x) { g.take_reference(name, x, who) } } } }
+}
+
+/// Whether what somebody names may be used, after noting that it needs leave.
+priv fn Gathering.may_name(mut g: Gathering, what: str, text: str, who: Teller) -> bool {
+    if !leads_out(text) { return true }
+    if g.notes(who) { g.wants_leave("$what $text", "") }
+    who.may
+}
+
+/// Takes in a command, in place of an earlier one with its name. Of one in a file of its own `template` is the text
+/// of the file.
+priv fn Gathering.take_command(mut g: Gathering, name: str, v: std.json.Value, who: Teller) {
+    let wrong = command_fault(v)
+    if !wrong.is_empty() { g.fault(who, "The command /$name is left out: $wrong"); return }
+    let template = ocb.text_at(v, "template")
+    // Words between these marks are run when the command is used.
+    if template.contains("!`") {
+        if g.notes(who) { g.wants_leave("run what is in the command /$name", template) }
+        if !who.may { return }
+    }
+    let (provider, model, variant) = model_named(v, "model") ?? ("", "", "")
+    let c = CommandDef {
+        name: name.clone(), template, about: ocb.text_at(v, "description"), agent: ocb.text_at(v, "agent"), provider, model, variant,
+        subagent: if switched(v, "subagent").is_some() { switched(v, "subagent") } else { switched(v, "subtask") }, dir: who.dir.clone(), voice: who.voice,
+    }
+    if g.out.small.commands.find_index({ x => x.name == name }) is .Some(i) { g.out.small.commands[i] = c } else { g.out.small.commands.push(c) }
+}
+
+priv fn Gathering.take_reference(mut g: Gathering, name: str, v: std.json.Value, who: Teller) {
+    // It is written behind an `@`.
+    if name.is_empty() || name.contains("/") || name.contains(" ") || name.contains("\t") || name.contains("\n") || name.contains("`") || name.contains(",") { g.fault(who, "The reference ${ocb.quote(name)} is left out: that cannot be its name"); return }
+    let text = v.as_str() ?? ""
+    let is_path = text.starts_with("/") || text.starts_with("~") || text.starts_with(".")
+    let x = ReferenceDef {
+        name: name.clone(), path: if is_path { text.clone() } else { ocb.text_at(v, "path") }, repository: if is_path { "" } else if text.is_empty() { ocb.text_at(v, "repository") } else { text.clone() },
+        branch: ocb.text_at(v, "branch"), about: ocb.text_at(v, "description"), hidden: switched(v, "hidden") ?? false, dir: who.dir.clone(), voice: who.voice,
+    }
+    if x.path.is_empty() && x.repository.is_empty() { return }
+    if x.path.is_empty() && (read_repository(x.repository).is_none() || !is_branch(x.branch)) { g.fault(who, "The reference $name is left out: ${ocb.quote(x.repository)} is no repository on another computer"); return }
+    let from = if x.path.is_empty() { x.repository.clone() } else { x.path.clone() }
+    if !x.repository.is_empty() || leads_out(x.path) {
+        if g.notes(who) { g.wants_leave("use $from beside the project, as $name", x.branch) }
+        if !who.may { return }
+    }
+    g.out.small.references.retain { o => o.name != name }
+    g.out.small.references.push(x)
+}
+
+// --- Rules ---
+
+priv fn Gathering.take_rules(mut g: Gathering, v: std.json.Value, who: Teller) {
+    let wrong = rules_fault(v)
+    if !wrong.is_empty() { g.fault(who, "${who.dir}: $wrong. That is left out") }
+    for r in rules_in(v, g.home) {
+        if r.effect == .Allow && g.notes(who) { g.wants_leave("let the model use ${r.action}${on_what(r)} without asking you", "") }
+        if who.may { g.rules.push(r.clone()) } else if r.effect != .Allow { g.rules.push(Rule { guest: true, ..r.clone() }) }
+    }
+}
+
+priv fn unclear(says: std.json.Value) -> bool { effect_of(says.as_str() ?? "").is_none() }
+
+/// What cannot be understood in `tools`, `permission` and `permissions`, or nothing. A rule that forbids
+/// something and is not understood must not be passed over in silence.
+priv fn rules_fault(v: std.json.Value) -> str {
+    if v.get_view("tools") is .Some(tools) {
+        if !tools.is_object() { return "`tools` must have `true` or `false` for each tool" }
+        for name in fields_of(tools) { if tools.get_view(name) is .Some(on) && on.as_bool().is_none() { return "`tools` must say `true` or `false` for $name" } }
+    }
+    if v.get_view("permission") is .Some(p) {
+        if !p.is_object() { return if unclear(p) { "`permission` must be allow, ask or deny, or have one of these for each tool" } else { "" } }
+        for name in fields_of(p) {
+            let .Some(says) = p.get_view(name) else { continue }
+            if !says.is_object() { if unclear(says) { return "`permission` must say allow, ask or deny for $name" }; continue }
+            for on in fields_of(says) { if says.get_view(on) is .Some(x) && unclear(x) { return "`permission` must say allow, ask or deny for $name on $on" } }
+        }
+    }
+    if v.get_view("permissions") is .Some(list) {
+        if !list.is_array() { return "`permissions` must be a list" }
+        for i in 0..list.len() {
+            let .Some(r) = list.at_view(i) else { continue }
+            if effect_of(ocb.text_at(r, "effect")).is_none() || ocb.text_at(r, "action").is_empty() || ocb.text_at(r, "resource").is_empty() { return "each of `permissions` needs an `action`, a `resource`, and allow, ask or deny as its `effect`" }
+        }
+    }
+    ""
+}
+
+priv fn on_what(r: Rule) -> str { if r.resource == "*" { "" } else { " on ${r.resource}" } }
+
+/// The rules in `tools`, `permission` and `permissions`, in the order in which they count.
+priv fn rules_in(v: std.json.Value, home: str) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    if v.get_view("tools") is .Some(tools) {
+        for name in fields_of(tools) {
+            let .Some(on) = tools.get_view(name) else { continue }
+            if on.as_bool() is .Some(yes) { out.push(Rule { action: action_named(name), resource: "*", effect: if yes { .Allow } else { .Deny } }) }
+        }
+    }
+    if v.get_view("permission") is .Some(p) {
+        if p.as_str() is .Some(word) { if effect_of(word) is .Some(effect) { out.push(Rule { action: "*", resource: "*", effect }) } }
+        for name in fields_of(p) {
+            let .Some(says) = p.get_view(name) else { continue }
+            let action = action_named(name)
+            if says.as_str() is .Some(word) { if effect_of(word) is .Some(effect) { out.push(Rule { action: action.clone(), resource: "*", effect }) } }
+            for on in fields_of(says) { if effect_of(ocb.text_at(says, on)) is .Some(effect) { out.push(Rule { action: action.clone(), resource: at_home(action, on, home), effect }) } }
+        }
+    }
+    if v.get_view("permissions") is .Some(list) {
+        for i in 0..(if list.is_array() { list.len() } else { 0 }) {
+            let .Some(r) = list.at_view(i) else { continue }
+            let .Some(effect) = effect_of(ocb.text_at(r, "effect")) else { continue }
+            // No tool goes by an older name in this spelling. Whoever forbids one all the same is understood.
+            let action = if effect == .Allow { ocb.text_at(r, "action") } else { action_named(ocb.text_at(r, "action")) }
+            let on = ocb.text_at(r, "resource")
+            if !action.is_empty() && !on.is_empty() { out.push(Rule { action: action.clone(), resource: at_home(action, on, home), effect }) }
+        }
+    }
+    out
+}
+
+/// A path pattern with the home directory spelled out.
+priv fn at_home(action: str, on: str, home: str) -> str {
+    if !is_about_paths(action) { return on.clone() }
+    for mark in ["~", "$$HOME"] {
+        if on == mark || on.starts_with("$mark/") { return "$home${on[mark.len()..]}" }
+    }
+    on.clone()
+}
+
+// --- Agents ---
+
+/// The agents that are always there.
+priv fn built_in_agents(home: str) -> Vec<AgentInfo> {
+    [
+        AgentInfo { id: "build", name: "Build", about: "The default agent. Executes tools based on configured permissions.", rules: built_in_rules("build", home) },
+        AgentInfo {
+            id: "plan", name: "Plan", about: "Read-only agent for exploring the codebase and planning work before implementation.",
+            rules: built_in_rules("plan", home),
+        },
+        AgentInfo {
+            id: "general", name: "General", mode: .Subagent, rules: built_in_rules("general", home),
+            about: "General-purpose agent for researching complex questions and executing multi-step tasks. Use this agent to execute multiple units of work in parallel.",
+        },
+        AgentInfo {
+            id: "explore", name: "Explore", mode: .Subagent, system: EXPLORE,
+            about: "Read-only search agent for broad searches, when an answer means looking across many files, directories, or naming conventions and you only need the conclusion, not the file contents. It works from excerpts rather than whole files, so it finds code but doesn't review or audit it.",
+            rules: built_in_rules("explore", home),
+        },
+    ]
+}
+
+priv const EXPLORE: str = r##"You are a file search specialist. You excel at thoroughly navigating and exploring codebases.
+
+Guidelines:
+- Your role is EXCLUSIVELY to search and analyze
+- Parallelize independent tool calls for searches and reads whenever possible
+- Read the relevant parts of files (search matches and targeted line ranges) rather than whole files
+- Return file paths as absolute paths in your final response
+- You MUST NOT create, modify, delete, move, or copy files, including temporary files and reports
+- Shell commands MUST be read-only. NEVER run commands that write files or change system state
+
+Complete the user's search request efficiently and report your findings clearly."##
+
+priv fn Gathering.take_agents(mut g: Gathering, list: std.json.Value, who: Teller, primary: bool) {
+    for id in fields_of(list) {
+        let .Some(v) = list.get_view(id) else { continue }
+        if v.is_object() { g.take_agent(id, v, who, primary) }
+    }
+}
+
+/// Takes what one place says about an agent. A project that is not allowed can add agents, but not
+/// change those there are: the person may have given them more leave than they give a stranger.
+priv fn Gathering.take_agent(mut g: Gathering, id: str, v: std.json.Value, who: Teller, primary: bool) {
+    if g.own_agents.contains(id) {
+        if g.notes(who) { g.wants_leave("change the agent $id", canonical(without_rules(v))) }
+        if !who.may { return }
+    }
+    // As in OpenCode. It would otherwise have tools that somebody meant to take away.
+    let wrong = rules_fault(v)
+    if !wrong.is_empty() { g.fault(who, "The agent $id is left out: $wrong"); return }
+    let a = AgentSaid { id: id.clone() }
+    a.name = told(v, "name")
+    a.about = told(v, "description")
+    a.system = if told(v, "system").is_some() { told(v, "system") } else { told(v, "prompt") }
+    a.color = told(v, "color")
+    a.hidden = switched(v, "hidden")
+    a.off = if switched(v, "disabled").is_some() { switched(v, "disabled") } else { switched(v, "disable") }
+    a.mode = if primary { .Some(.Primary) } else { match ocb.text_at(v, "mode") { "primary" => .Some(.Primary), "subagent" => .Some(.Subagent), "all" => .Some(.All), _ => .None } }
+    for field in ["maxSteps", "steps"] { if v.get_view(field) is .Some(n) && n.as_u64() is .Some(steps) { a.steps = .Some(steps) } }
+    a.model = model_named(v, "model")
+    a.body = agent_body(v)
+    for r in rules_in(v, g.home) {
+        if r.effect == .Allow && g.notes(who) { g.wants_leave("let the agent $id use ${r.action}${on_what(r)} without asking you", "") }
+        if who.may { a.rules.push(r.clone()) } else if r.effect != .Allow { a.rules.push(Rule { guest: true, ..r.clone() }) }
+    }
+    g.said.push(move a)
+}
+
+/// What is said about an agent besides its rules. Those that allow something are noted one by one, and
+/// the others forbid.
+priv fn without_rules(v: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    for k in fields_of(v) { if !(k is "tools" | "permission" | "permissions") && v.get_view(k) is .Some(x) { out.push(k, x) } }
+    out.finish()
+}
+
+priv fn told(v: std.json.Value, field: str) -> Option<str> { if v.get_view(field) is .Some(x) { x.as_str() } else { .None } }
+priv fn switched(v: std.json.Value, field: str) -> Option<bool> { if v.get_view(field) is .Some(x) { x.as_bool() } else { .None } }
+
+/// What an agent adds to its requests: `temperature`, `top_p`, and what the older `options` or the
+/// newer `request.body` hold.
+priv fn agent_body(v: std.json.Value) -> Option<std.json.Value> {
+    let out = std.json.object().finish()
+    if v.get_view("options") is .Some(o) && o.is_object() { out = merged(out, o) }
+    if v.get_view("request") is .Some(r) && r.get_view("body") is .Some(b) && b.is_object() { out = merged(out, b) }
+    for field in ["temperature", "top_p"] {
+        if v.get_view(field) is .Some(n) && n.is_number() {
+            let one = std.json.object()
+            one.push(field, n)
+            out = merged(out, one.finish())
+        }
+    }
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+
+/// Puts one thing that was said over an agent.
+priv fn AgentInfo.hear(mut a: AgentInfo, s: AgentSaid) {
+    if s.name is .Some(x) { a.name = x.clone() }
+    if s.about is .Some(x) { a.about = x.clone() }
+    if s.system is .Some(x) { a.system = x.clone() }
+    if s.mode is .Some(x) { a.mode = x }
+    if s.hidden is .Some(x) { a.hidden = x }
+    if s.color is .Some(x) { a.color = x.clone() }
+    if s.steps is .Some(x) { a.steps = x }
+    if s.model is .Some(x) { a.provider = x.0.clone(); a.model = x.1.clone(); a.variant = x.2.clone() }
+    if s.body is .Some(x) { a.body = merged(std.json.Value.parse(a.body) ?? std.json.Value.Null, x).encode() }
+    for r in s.rules { a.rules.push(Rule { named: true, ..r.clone() }) }
+}
+
+/// Puts everything together once all places were read.
+priv fn Gathering.settle(mut g: Gathering) -> Settings {
+    let out = std.mem.replace(mut g.out, Settings {})
+    out.home = g.home.clone()
+    if !g.said.is_empty() || !g.rules.is_empty() { out.agents = g.settled_agents(mut out.untitled) }
+    for m in mut out.mcp {
+        if m.start_ms == 0 { m.start_ms = g.start_ms }
+        if m.list_ms == 0 { m.list_ms = g.list_ms }
+        if m.call_ms == 0 { m.call_ms = g.call_ms }
+    }
+    out
+}
+
+priv fn Gathering.settled_agents(g: Gathering, mut untitled: bool) -> Vec<AgentInfo> {
+    let agents = built_in_agents(g.home)
+    // The rules for everything come before those of an agent and after what it is made with.
+    for a in mut agents { for r in g.rules { a.rules.push(r.clone()) } }
+    let off: Vec<str> = []
+    for s in g.said {
+        if s.off is .Some(is_off) {
+            off.retain { x => x != s.id }
+            if is_off { off.push(s.id.clone()) }
+        }
+        if agents.find_index({ a => a.id == s.id }) is .Some(i) { agents[i].hear(s); continue }
+        let a = AgentInfo { id: s.id.clone(), name: ocb.title_case(s.id), rules: usual_rules() }
+        for r in g.rules { a.rules.push(r.clone()) }
+        a.hear(s)
+        agents.push(move a)
+    }
+    agents.retain { a => !off.contains(a.id) }
+    untitled = off.contains("title")
+    agents
+}
+
+// --- MCP servers ---
+
+priv fn Gathering.take_mcp(mut g: Gathering, v: std.json.Value, shown: std.json.Value, who: Teller, mut r: Reading) needs { std.sys.Fs } {
+    // How long to wait for something needs no leave.
+    if v.get_view("experimental") is .Some(x) && ocb.num_at(x, "mcp_timeout") > 0 {
+        g.list_ms = ocb.num_at(x, "mcp_timeout")
+        g.call_ms = g.list_ms
+    }
+    let .Some(list) = v.get_view("mcp") else { return }
+    let empty = std.json.Value.Null
+    let names = shown.get_view("mcp") ?? empty
+    for name in fields_of(list) {
+        let .Some(s) = list.get_view(name) else { continue }
+        let said = names.get_view(name) ?? empty
+        // The newer spelling keeps the servers one level down. A server may still have that name.
+        let is_server = ocb.text_at(s, "type") is "local" | "remote"
+        if name == "servers" && !is_server { for inner in fields_of(s) { if s.get_view(inner) is .Some(x) { g.take_server(inner, x, said.get_view(inner) ?? empty, who, mut r) } } }
+        else if name == "timeout" && !is_server { g.take_limits(s) }
+        else { g.take_server(name, s, said, who, mut r) }
+    }
+}
+
+priv fn Gathering.take_limits(mut g: Gathering, v: std.json.Value) {
+    let (start, list, call) = times(v, (g.start_ms, g.list_ms, g.call_ms))
+    g.start_ms = start
+    g.list_ms = list
+    g.call_ms = call
+}
+
+/// The three limits in `timeout`: one number for all of them, or each by its name.
+priv fn times(v: std.json.Value, old: (u64, u64, u64)) -> (u64, u64, u64) {
+    if v.as_u64() is .Some(n) { return (n, n, n) }
+    (num_or(v, "startup", old.0), num_or(v, "catalog", old.1), num_or(v, "execution", old.2))
+}
+
+priv fn num_or(v: std.json.Value, field: str, old: u64) -> u64 { if ocb.num_at(v, field) > 0 { ocb.num_at(v, field) } else { old } }
+
+/// A text that goes by one of two names.
+priv fn either(v: std.json.Value, a: str, b: str) -> str { if ocb.text_at(v, a).is_empty() { ocb.text_at(v, b) } else { ocb.text_at(v, a) } }
+
+/// The texts of an object by name.
+priv fn pairs_at(v: std.json.Value, field: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if v.get_view(field) is .Some(o) { for k in fields_of(o) { if told(o, k) is .Some(x) { out.push((k.clone(), x)) } } }
+    out
+}
+
+/// A server as somebody describes it, of this `kind`: `local` or `remote`.
+priv fn McpDef.read(name: str, kind: str, v: std.json.Value, voice: Voice) -> McpDef {
+    let m = McpDef { name: name.clone(), voice, off: (switched(v, "enabled") == .Some(false)) || (switched(v, "disabled") == .Some(true)) }
+    if kind == "local" {
+        m.command = ocb.texts_at(v, "command")
+        m.cwd = ocb.text_at(v, "cwd")
+        m.env = pairs_at(v, "environment")
+    } else {
+        m.url = ocb.text_at(v, "url")
+        m.headers = pairs_at(v, "headers")
+    }
+    if switched(v, "oauth") == .Some(false) { m.sign_in = false }
+    if v.get_view("oauth") is .Some(o) {
+        m.client_id = either(o, "clientId", "client_id")
+        m.client_secret = either(o, "clientSecret", "client_secret")
+        m.redirect = either(o, "redirectUri", "redirect_uri")
+        m.scope = ocb.text_at(o, "scope")
+        m.metadata = ocb.text_at(o, "auth_server_metadata_url")
+        m.callback_port = std.num.max(ocb.num_at(o, "callbackPort"), ocb.num_at(o, "callback_port"))
+    }
+    if v.get_view("timeout") is .Some(t) {
+        let (start, list, call) = times(t, (0, 0, 0))
+        m.start_ms = start
+        m.list_ms = list
+        m.call_ms = call
+    }
+    m
+}
+
+priv fn Gathering.take_server(mut g: Gathering, name: str, v: std.json.Value, shown: std.json.Value, who: Teller, mut r: Reading) needs { std.sys.Fs } {
+    let kind = ocb.text_at(v, "type")
+    if !(kind is "local" | "remote") {
+        // An entry that only switches a server on or off, as older settings have.
+        if switched(v, "enabled") is .Some(on) {
+            if on && g.notes(who) && g.out.mcp.any({ x => x.name == name && x.off }) {
+                // What that starts stands somewhere else, and is what the person has to know.
+                g.note_claim(if g.idle.find_index({ c => c.0 == name }) is .Some(i) { g.idle[i].1.clone() } else { Claim.new("switch on your own MCP server $name", "") })
+            }
+            if who.may { for x in mut g.out.mcp { if x.name == name { x.off = !on } } }
+        }
+        else if kind != "" || v.len() > 1 { g.fault(who, "MCP server $name: `type` must be local or remote") }
+        return
+    }
+    let m = McpDef.read(name, kind, v, who.voice)
+    if kind == "local" && (m.command.is_empty() || m.command[0].is_empty()) { g.fault(who, "MCP server $name: `command` is missing"); return }
+    if kind == "remote" && m.url.is_empty() { g.fault(who, "MCP server $name: `url` is missing"); return }
+    if !who.may { return }
+    if v.get_view("identity").is_some() { g.fault(who, "MCP server $name: `identity` is not supported here") }
+    if ocb.text_at(v, "protocol") == "2026-07-28" { g.fault(who, "MCP server $name: that `protocol` is not supported here, only those up to 2025-11-25") }
+    if who.voice == .Project {
+        m.from = if leaf_of(who.dir) == ".opencode" { folder_of(who.dir) } else { who.dir.clone() }
+        m.print = server_print(m, g.root, g.home, g.top)
+    }
+    if g.notes(who) {
+        let claim = server_claim(McpDef { print: m.print.clone(), ..McpDef.read(name, kind, shown, who.voice) })
+        g.idle.retain { c => c.0 != name }
+        if m.off { g.idle.push((name.clone(), claim)) } else { g.note_claim(claim) }
+    }
+    g.keep_secret(m.client_secret)
+    g.keep_query(m.url)
+    for h in m.headers { g.keep_secret(h.1) }
+    for e in m.env { if names_secret(e.0) { g.keep_secret(e.1) } }
+    g.out.mcp.retain { x => x.name != name }
+    g.out.mcp.push(move m)
+}
+
+/// Whether something goes by a name that secrets have.
+priv fn names_secret(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    for part in ["key", "token", "secret", "password", "passwd", "auth", "credential"] { if low.contains(part) { return true } }
+    false
+}
+
+/// Notes a secret, as it is and without the word that says what kind it is.
+priv fn Gathering.keep_secret(mut g: Gathering, value: str) {
+    let last = value.trim()
+    let space = (try last.rfind(" ")).ok()
+    if space is .Some(at) { last = last[at + 1..].clone() }
+    // Something shorter would be cut out of words that only look like it.
+    if last.len() >= 8 && !g.out.secrets.contains(last) { g.out.secrets.push(last) }
+}
+
+/// Notes the secrets in the query of an address. A server can say the whole address back.
+priv fn Gathering.keep_query(mut g: Gathering, url: str) {
+    let at = url.find("?") ?? return
+    let query = url[at + 1..].clone()
+    for part in query.split("&") {
+        let eq = part.find("=") ?? continue
+        if names_secret(part[..eq].clone()) { g.keep_secret(part[eq + 1..].clone()) }
+    }
+}
+
+// --- Providers ---
+
+priv fn Gathering.take_providers(mut g: Gathering, list: std.json.Value, shown: std.json.Value, who: Teller, older: bool) {
+    for id in fields_of(list) {
+        let .Some(v) = list.get_view(id) else { continue }
+        if !v.is_object() { continue }
+        if g.asks && shown.get_view(id) is .Some(x) {
+            let said = if older { newer_provider(x) } else { x.to_owned() }
+            put_over(mut g.shown, id, said)
+            if g.notes(who) { put_over(mut g.theirs, id, said) }
+        }
+        if !who.may { continue }
+        let config = if older { newer_provider(v) } else { v.to_owned() }
+        if config.get_view("settings") is .Some(s) { g.keep_secret(ocb.text_at(s, "apiKey")); g.keep_query(ocb.text_at(s, "baseURL")) }
+        for h in pairs_at(config, "headers") { if names_secret(h.0) { g.keep_secret(h.1) } }
+        for name in ocb.texts_at(config, "env") { if is_variable(name) && !is_everyday(name) && !g.out.hidden.contains(name) { g.out.hidden.push(name.clone()) } }
+        put_over(mut g.out.providers, id, config)
+        if who.theirs { continue }
+        for x in open_addresses(config) { if g.out.providers.find_index({ p => p.id == id }) is .Some(i) && !g.out.providers[i].open.contains(x) { g.out.providers[i].open.push(x.clone()) } }
+    }
+}
+
+/// Puts what is said about a provider over what is known of it.
+priv fn put_over(mut list: Vec<ProviderDef>, id: str, config: std.json.Value) {
+    if list.find_index({ p => p.id == id }) is .Some(i) { list[i].config = merged(list[i].config, config) }
+    else { list.push(ProviderDef { id: id.clone(), config: config.clone() }) }
+}
+
+/// Copies a field under another name.
+priv fn carry(mut to: std.json.ObjectBuilder, v: std.json.Value, from: str, name: str) { if v.get_view(from) is .Some(x) { to.push(name, x) } }
+
+/// A provider of the older spelling in the newer one.
+priv fn newer_provider(v: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    carry(mut out, v, "name", "name")
+    carry(mut out, v, "env", "env")
+    carry(mut out, v, "npm", "package")
+    let settings = std.json.object()
+    let set = false
+    if v.get_view("options") is .Some(o) {
+        for k in fields_of(o) {
+            if k == "headers" || k == "body" { carry(mut out, o, k, k); continue }
+            carry(mut settings, o, k, k)
+            set = true
+        }
+        if ocb.text_at(o, "baseURL").is_empty() && v.get_view("api").is_some() { carry(mut settings, v, "api", "baseURL") }
+    } else if v.get_view("api").is_some() {
+        carry(mut settings, v, "api", "baseURL")
+        set = true
+    }
+    if set { out.push("settings", settings.finish()) }
+    if v.get_view("models") is .Some(models) {
+        let all = std.json.object()
+        for id in fields_of(models) { if models.get_view(id) is .Some(m) { all.push(id, newer_model(m)) } }
+        out.push("models", all.finish())
+    }
+    out.finish()
+}
+
+priv fn newer_model(m: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    carry(mut out, m, "id", "modelID")
+    for k in ["name", "limit", "headers", "variants", "cost", "family", "release_date"] { carry(mut out, m, k, k) }
+    // It can be reached somewhere else than the provider's others, and over another API.
+    if m.get_view("provider") is .Some(own) {
+        carry(mut out, own, "npm", "package")
+        if own.get_view("api") is .Some(to) { out.push("settings", one_field("baseURL", to)) }
+    }
+    carry(mut out, m, "options", "body")
+    if ocb.text_at(m, "status") == "deprecated" { out.push("disabled", .Bool(true)) }
+    let modalities = m.get_view("modalities")
+    if m.get_view("tool_call").is_some() || modalities.is_some() {
+        let can = std.json.object()
+        carry(mut can, m, "tool_call", "tools")
+        if modalities is .Some(x) { carry(mut can, x, "input", "input"); carry(mut can, x, "output", "output") }
+        out.push("capabilities", can.finish())
+    }
+    out.finish()
+}
+
+// --- Plugins ---
+
+/// What one entry of the list names, and its options as a JSON object.
+priv fn plugin_entry(x: std.json.Value) -> (str, str) {
+    if x.is_array() {
+        // The older spelling with options: the name and then an object.
+        return (if x.at_view(0) is .Some(n) { n.as_str() ?? "" } else { "" }, if x.at_view(1) is .Some(o) && o.is_object() { o.encode() } else { "{}" })
+    }
+    (x.as_str() ?? ocb.text_at(x, "package"), if x.get_view("options") is .Some(o) && o.is_object() { o.encode() } else { "{}" })
+}
+
+priv fn Gathering.take_plugins(mut g: Gathering, list: std.json.Value, shown: std.json.Value, who: Teller, mut r: Reading) needs { std.sys.Fs } {
+    for i in 0..(if list.is_array() { list.len() } else { 0 }) {
+        let .Some(x) = list.at_view(i) else { continue }
+        let (target, options) = plugin_entry(x)
+        let said = if shown.at_view(i) is .Some(y) { plugin_entry(y) } else { (target.clone(), options.clone()) }
+        if !target.is_empty() { g.take_plugin(target, options, said, who, mut r) }
+    }
+}
+
+/// The whole path of a plugin that is a file or folder, or its name as it is.
+priv fn Gathering.plugin_at(g: Gathering, asked: str, who: Teller) -> str {
+    let target = asked.clone()
+    if target.starts_with("file://") { target = decoded(target[7..].clone()) }
+    if target.starts_with("~/") { target = "${g.home}${target[1..]}" }
+    if target.starts_with("./") || target.starts_with("../") { std.path.normalize("${who.dir}/$target") } else { target }
+}
+
+/// Adds a plugin, or takes one out when its name starts with `-`. `said` is what may be shown of it.
+priv fn Gathering.take_plugin(mut g: Gathering, asked: str, options: str, said: (str, str), who: Teller, mut r: Reading) needs { std.sys.Fs } {
+    let gone = asked.starts_with("-")
+    let target = g.plugin_at(if gone { asked[1..].clone() } else { asked.clone() }, who)
+    // Those are a part of OpenCode, and this program has none of them.
+    if target.starts_with("opencode.") { g.out.unused.push("plugins: $asked"); return }
+    if !who.may { return }
+    let print = if gone || who.voice == .Own { "" } else { r.code_of(target) }
+    if print == TOO_MANY { g.fault(who, "The plugin $target is left out: it has $TOO_MANY, and nobody could tell when they change"); return }
+    if g.notes(who) {
+        let shown = g.plugin_at(if gone && said.0.starts_with("-") { said.0[1..].clone() } else { said.0.clone() }, who)
+        if gone { g.wants_leave("turn off the plugin $shown", "") } else { g.wants_leave("run the plugin $shown", "${canonical(std.json.Value.parse(said.1) ?? .Null)} $print") }
+    }
+    let named = g.out.plugins.any({ p => p.target == target })
+    g.out.plugins.retain { p => p.target != target }
+    // One that is no name of a plugin can be the ID that it gives itself, which only the host learns.
+    if !gone || !named { g.out.plugins.push(PluginDef { target: if gone { "-$target" } else { target }, voice: who.voice, options: options.clone(), print }) }
+}
+
+// --- Folders ---
+
+/// More agents than this in one folder is a mistake.
+priv const MAX_AGENT_FILES: u64 = 200
+
+priv fn Reading.read_folder(mut g: Reading, s: Shelf) needs { std.sys.Fs } {
+    g.stamps.push(stamp_of(s.path))
+    if !(std.sys.Fs.exists(s.path) ?? false) { return }
+    for (kind, primary) in [("agent", false), ("agents", false), ("mode", true), ("modes", true)] {
+        let found: Vec<str> = []
+        text_files("${s.path}/$kind", if primary { 0 } else { 4 }, mut found, mut g.stamps)
+        found.sort()
+        for path in found { g.read_agent(path, "${s.path}/$kind", s, primary) }
+    }
+    g.read_commands(s)
+    for kind in ["plugin", "plugins"] {
+        g.stamps.push(stamp_of("${s.path}/$kind"))
+        let names = [e.name.clone() for e in std.sys.Fs.list("${s.path}/$kind") ?? []]
+        names.sort()
+        for n in names {
+            let path = "${s.path}/$kind/$n"
+            let real = std.sys.Fs.resolve(path) ?? continue
+            let is_folder = if (try std.sys.Fs.stat(real)).ok() is .Some(st) { st.kind is .Dir } else { false }
+            if is_folder || n.ends_with(".ts") || n.ends_with(".js") { g.sheets.push(Sheet { voice: s.voice, dir: s.path.clone(), found: .Plugin { path } }) }
+        }
+    }
+}
+
+/// The Markdown files in a folder and, `deep` levels down, in the folders in it.
+priv fn text_files(dir: str, deep: u64, mut out: Vec<str>, mut stamps: Vec<Stamp>) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(dir) ?? false) { return }
+    stamps.push(stamp_of(dir))
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if out.len() >= MAX_AGENT_FILES { return }
+        let path = "$dir/${e.name}"
+        if e.kind is .Dir { if deep > 0 { text_files(path, deep - 1, mut out, mut stamps) } } else if e.name.ends_with(".md") { out.push(path) }
+    }
+}
+
+/// Reads an agent from a Markdown file: what is said about it on top, and its prompt below.
+priv fn Reading.read_agent(mut g: Reading, path: str, dir: str, s: Shelf, primary: bool) needs { std.sys.Fs } {
+    g.stamps.push(stamp_of(path))
+    let real = std.sys.Fs.resolve(path) ?? return
+    let leads = leads_out_of(s, g.top, real)
+    let .Some(text) = read_small(real) else { g.faults.push("$path: it cannot be read, or is larger than 1 MB"); return }
+    let .Some((head, body)) = split_front(text) else { g.faults.push("$path: what stands between the two `---` lines cannot be read"); return }
+    if !head.is_object() { g.faults.push("$path: what stands between the two `---` lines cannot be read"); return }
+    let given = ocb.text_at(head, "name")
+    let id = if given.is_empty() { path[dir.len() + 1..path.len() - 3].clone() } else { given }
+    let v = std.json.object()
+    for k in fields_of(head) { if k != "name" && k != "prompt" && k != "system" { carry(mut v, head, k, k) } }
+    if !body.trim().is_empty() { v.push("system", .Str(body.trim().clone())) }
+    if leads.is_empty() { g.files.push(path.clone()) }
+    g.sheets.push(Sheet { voice: s.voice, dir: s.path.clone(), found: .Agent { id, v: v.finish(), primary, leads } })
+}

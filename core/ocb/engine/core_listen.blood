@@ -1,0 +1,238 @@
+namespace engine
+
+// One reply of the model: asking for it, hearing it as it comes, and trying again.
+
+/// How often a request is sent again, as in OpenCode: after a wait of 2, 4 and 8 seconds, and then of 10.
+priv const MAX_RETRIES: u64 = 10
+/// One that got no answer in time has waited for minutes already.
+priv const MAX_LATE: u64 = 3
+/// How long to go on while this computer has no network: a router that starts anew, or a laptop on its way.
+priv const AWAY_NS: u64 = 3_600_000_000_000
+/// How often in a row the model is asked to go on after a reply that was empty or cut off, as in OpenCode.
+priv const MAX_NUDGES: u64 = 2
+/// The longest wait a provider can ask for, as in OpenCode.
+priv const MAX_WAIT_MS: u64 = 900_000
+
+@derive(Copy, Eq)
+priv enum Open { None, Text, Thought }
+
+/// A reply as it arrives.
+struct Hearing {
+    message: str
+    pieces: Vec<Piece> = []
+    calls: Vec<Asked> = []
+    open: Open = .None
+    buf: str = ""
+    signature: str = ""
+    thought_name: str = ""
+    texts: u64 = 0
+    thoughts: u64 = 0
+    tokens: Tokens = Tokens {}
+    finish: Finish = .Unknown
+    /// When the open thought began, and when the first of all came.
+    began: u64 = 0
+    first_token: u64 = 0
+    /// Whether the person has seen anything of it.
+    seen: bool = false
+}
+
+/// What was tried for one reply so far.
+@derive(Copy)
+struct Tries {
+    attempt: u64 = 1
+    /// Failures of the usual kind, those without an answer in time among them, and those without a network. The last
+    /// ones have a budget of their own, from the first of them on.
+    failed: u64 = 0
+    late: u64 = 0
+    away: u64 = 0
+    away_since: u64 = 0
+    /// Ours: the model runs on this computer, so a failure is not the network's.
+    near: bool = false
+}
+
+/// Whether this computer found no way to the provider at all, and whether the provider was silent for too long.
+priv fn ModelError.is_away(e: ModelError) -> bool { e.status == 0 && e.message.ends_with("Check the network connection.") }
+priv fn ModelError.is_late(e: ModelError) -> bool { e.status == 0 && (e.message.contains("no answer within") || e.message.ends_with("stopped answering.")) }
+
+fn Tries.may(t: Tries, e: ModelError, now: u64) -> bool {
+    if t.near { return t.attempt < 2 && !(e.status >= 400 && e.status < 500) && !is_too_long(e) }
+    if !e.again || is_too_long(e) { return false }
+    if e.is_away() { return t.away == 0 || now - t.away_since < AWAY_NS }
+    t.failed < MAX_RETRIES && !(e.is_late() && t.late >= MAX_LATE)
+}
+
+/// Counts a failure, and says how long to wait before the next try, in milliseconds. Many that failed together must not
+/// all come back together, so each wait is a little shorter or longer.
+fn Tries.next_wait(mut t: Tries, e: ModelError, pace: Pace, now: u64) -> u64 {
+    t.attempt += 1
+    let away = e.is_away()
+    if away && t.away == 0 { t.away_since = now }
+    let before = if away { t.away } else { t.failed }
+    if away { t.away += 1 } else { t.failed += 1 }
+    if e.is_late() { t.late += 1 }
+    let most = if away { pace.most_ms * 3 } else { pace.most_ms }
+    let ms = std.num.min(pace.first_ms << std.num.min(before, 20), most) * (800 + now / 1_000 % 401) / 1_000
+    if away { std.num.min(ms, most) } else { std.num.max(ms, std.num.min(e.retry_after_ms, MAX_WAIT_MS)) }
+}
+
+/// Asks the model until a reply arrived whole. A connection lost in the middle of one leaves what
+/// had come as a failed message, and the model starts over in a new one: it is not sent the part.
+fn Hub.whole_reply(h: Hub, mut r: Run, info: SessionInfo, p: Provider, nudge: str) -> (Saved, Vec<Asked>) needs { Io, Parts } fails { Halt } {
+    let tries = Tries { near: h.setup.helm.is_some() }
+    while true {
+        let m = Saved { id: Parts.new_id("msg"), kind: .Assistant, agent: info.agent.clone(), provider: info.provider.clone(), model: info.model.clone(), variant: info.variant.clone(), created: now_ms() }
+        let heard = Hearing { message: m.id.clone() }
+        let fault = h.listen(r, m, p, h.model_call(mut r, info, nudge), mut tries, mut heard)
+        if fault is .Some(e) && is_too_long(e) && !heard.seen {
+            if h.shortened(mut r) { fault = h.listen(r, m, p, h.model_call(mut r, info, nudge), mut tries, mut heard) }
+        }
+        if fault is .Some(e) && e.message == CUT { h.emit("session.step.cut", r.place.root, r.sid, step_json(r.sid, m.id, "")); continue }
+        h.close_open(r, mut heard)
+        h.calls_written(r, mut heard)
+        m.pieces = std.mem.take(mut heard.pieces)
+        m.tokens = heard.tokens
+        m.finish = heard.finish
+        m.first_token = heard.first_token
+        if h.slots[r.slot].stopped() {
+            h.give_up(mut r, mut m, p, heard.calls, "aborted", STEP_INTERRUPTED)?
+            fail Halt.Stopped
+        }
+        let .Some(e) = fault else { return (m, std.mem.take(mut heard.calls)) }
+        let again = heard.seen && tries.may(e, std.sys.Clock.now())
+        if again {
+            // On disk before the wait. The screen is told after it, and until then shows the retry.
+            m.error = e.message.clone()
+            h.save(r, m)?
+            h.wait_to_retry(r, .Some(m.clone()), e, mut tries)
+        }
+        h.give_up(mut r, mut m, p, heard.calls, error_kind(e), e.message)?
+        if !again { fail Halt.Failed { kind: error_kind(e), message: e.message.clone(), more: "${if e.status == 0 { "" } else { ",\"status\":${e.status}" }}${if e.body.is_empty() { "" } else { ",\"response\":{\"body\":${ocb.quote(e.body)}}" }}" } }
+        if h.slots[r.slot].stopped() { fail Halt.Stopped }
+    }
+    fail Halt.Stopped
+}
+
+/// Streams one reply into `heard`. Returns what went wrong.
+fn Hub.listen(h: Hub, r: Run, m: Saved, p: Provider, call: ModelCall, mut tries: Tries, mut heard: Hearing) -> Option<ModelError> needs { Io, Parts } {
+    try {
+        h.stream(r, .Some(m.clone()), p, call, mut tries, { d => h.hear(r, mut heard, d) })?
+    } catch { e => return .Some(e) }
+    .None
+}
+
+/// Streams a reply, trying again while nothing of it was seen. `step` is the message to report
+/// each attempt for; a summary has none.
+pub fn Hub.stream(h: Hub, r: Run, step: Option<Saved>, p: Provider, call: ModelCall, mut tries: Tries, on: (Delta) -> ()) needs { Io, Parts } fails { ModelError } {
+    while true {
+        if !h.enter(r) { return }
+        if step is .Some(m) { h.step_started(r, m) }
+        let seen = false
+        let fault: Option<ModelError> = .None
+        try {
+            Parts.stream(p, call, h.slots[r.slot].halt, { d =>
+                if !(d is .Usage(_) | .Finish(_)) { seen = true }
+                on(d)
+            })?
+        } catch { e => { fault = .Some(e) } }
+        h.leave_model(r)
+        if h.slots[r.slot].halt.load(.Acquire) && !h.slots[r.slot].stopped() { h.slots[r.slot].halt.store(false, .Release); fail ModelError { message: CUT, again: true } }
+        let .Some(e) = fault else { return }
+        if h.slots[r.slot].stopped() { return }
+        if seen || !tries.may(e, std.sys.Clock.now()) { fail e }
+        h.wait_to_retry(r, step, e, mut tries)
+        if h.slots[r.slot].stopped() { return }
+    }
+}
+
+/// Says that the model will be asked again, and waits until then or until the person stops it. The
+/// wait is measured by a clock that nobody can set; the time of day is only for showing.
+fn Hub.wait_to_retry(h: Hub, r: Run, step: Option<Saved>, e: ModelError, mut tries: Tries) needs { std.sys.Clock, Parts } {
+    let ms = tries.next_wait(e, h.pace, std.sys.Clock.now())
+    if step is .Some(m) {
+        h.emit("session.retry.scheduled", r.place.root, r.sid, step_json(r.sid, m.id, "\"attempt\":${tries.attempt},\"at\":${now_ms() + ms},\"error\":${error_json(error_kind(e), e.message)}"))
+    }
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    while !h.slots[r.slot].stopped() {
+        let now = std.sys.Clock.now()
+        if now >= until { return }
+        h.slots[r.slot].wait((until - now) / 1_000_000 + 1)
+    }
+}
+
+fn Hub.hear(h: Hub, r: Run, mut a: Hearing, d: Delta) needs { std.sys.Clock, Parts } {
+    if !a.seen && !(d is .Usage(_) | .Finish(_)) {
+        a.seen = true
+        a.first_token = now_ms()
+        h.emit("session.step.first-token", r.place.root, r.sid, step_json(r.sid, a.message, ""))
+    }
+    match d {
+        .Text { text } => h.grow(r, mut a, .Text, text),
+        .Thought { text } => {
+            // Each signature ends its thought.
+            if !a.signature.is_empty() { h.close_open(r, mut a) }
+            h.grow(r, mut a, .Thought, text)
+        },
+        .Signature { text } => {
+            if a.open != .Thought { h.grow(r, mut a, .Thought, "") }
+            a.signature.push(text)
+        },
+        .ThoughtName { name } => { a.thought_name = name.clone() },
+        .CallStart { id, name } => {
+            h.close_open(r, mut a)
+            a.calls.push(Asked { id: id.clone(), name: name.clone(), args: "", at: a.pieces.len() })
+            a.pieces.push(.Tool { id: id.clone(), name: name.clone(), args: "{}", state: .Running, text: "", metadata: "{}", error: "" })
+            h.emit("session.tool.input.started", r.place.root, r.sid, step_json(r.sid, a.message, "\"id\":${ocb.quote(id)},\"name\":${ocb.quote(name)}"))
+        },
+        .CallArgs { id, json } => for c in mut a.calls { if c.id == id { c.args.push(json) } },
+        .Usage { tokens } => { a.tokens = a.tokens.latest(tokens) },
+        .Finish { reason } => { a.finish = reason },
+    }
+}
+
+/// Adds to the open text or thought, opening one when needed.
+fn Hub.grow(h: Hub, r: Run, mut a: Hearing, what: Open, text: str) needs { std.sys.Clock, Parts } {
+    let (name, ordinal) = if what == .Text { ("text", a.texts) } else { ("reasoning", a.thoughts) }
+    if a.open != what {
+        h.close_open(r, mut a)
+        a.open = what
+        a.began = now_ms()
+        h.emit("session.$name.started", r.place.root, r.sid, step_json(r.sid, a.message, "\"ordinal\":$ordinal"))
+    }
+    if text.is_empty() { return }
+    a.buf.push(text)
+    h.emit("session.$name.delta", r.place.root, r.sid, step_json(r.sid, a.message, "\"ordinal\":$ordinal,\"delta\":${ocb.quote(text)}"))
+}
+
+/// The name that a thought came under, which `ocb run --format json` tells.
+priv fn native_json(a: Hearing) -> str { if a.thought_name.is_empty() { "" } else { ",\"native\":{\"reasoningField\":${ocb.quote(a.thought_name)}}" } }
+
+fn Hub.close_open(h: Hub, r: Run, mut a: Hearing) needs { std.sys.Clock, Parts } {
+    if a.open == .None { return }
+    let text = std.mem.take(mut a.buf)
+    let (name, ordinal) = if a.open == .Text { ("text", a.texts) } else { ("reasoning", a.thoughts) }
+    h.emit("session.$name.ended", r.place.root, r.sid, step_json(r.sid, a.message, "\"ordinal\":$ordinal,\"text\":${ocb.quote(text)}${if a.open == .Thought { native_json(a) } else { "" }}"))
+    if a.open == .Text {
+        a.texts += 1
+        a.pieces.push(.Text { text })
+    } else {
+        a.thoughts += 1
+        let signature = std.mem.take(mut a.signature)
+        if signature.is_empty() && !(a.thought_name is "" | "reasoning_content") { signature = "$FIELD_MARK${a.thought_name}" }
+        a.pieces.push(.Thought { text, signature, began: a.began, ended: now_ms() })
+    }
+    a.open = .None
+}
+
+/// Announces the calls once their arguments are complete. Broken arguments are saved as an empty
+/// object, because a provider would refuse the whole conversation with them.
+fn Hub.calls_written(h: Hub, r: Run, mut a: Hearing) needs { std.sys.Clock, Parts } {
+    for i in 0..a.calls.len() {
+        let c = a.calls[i].clone()
+        if c.args.trim().is_empty() { c.args = "{}" }
+        a.calls[i].args = c.args.clone()
+        let args = object_or_empty(c.args)
+        a.pieces[c.at] = .Tool { id: c.id.clone(), name: c.name.clone(), args: args.clone(), state: .Running, text: "", metadata: "{}", error: "" }
+        h.emit("session.tool.input.ended", r.place.root, r.sid, step_json(r.sid, a.message, "\"id\":${ocb.quote(c.id)},\"text\":${ocb.quote(c.args)}"))
+        h.emit("session.tool.called", r.place.root, r.sid, step_json(r.sid, a.message, "\"id\":${ocb.quote(c.id)},\"input\":$args,\"executed\":false"))
+    }
+}

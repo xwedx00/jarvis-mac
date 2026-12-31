@@ -1,0 +1,82 @@
+namespace jarvis
+
+// Who works here. An agent is a session of the engine under a name of ours, with what the screen has to know about it.
+
+@derive(Copy, Eq, Show)
+pub enum Doing { Idle, InLine, Thinking, Writing, Tool, Asking }
+
+pub struct ToolRun { pub call: str, pub name: str, pub began: u64, pub args: str = "{}", pub shown: str = "" }
+
+pub struct Agent {
+    pub id: str
+    /// Its session in the engine.
+    pub sid: str
+    pub parent: str = ""
+    pub name: str = ""
+    pub task: str = ""
+    pub workspace: str
+    pub system: str = ""
+    /// The job of a helper, or "".
+    pub job: str = ""
+    pub doing: Doing = .Idle
+    /// Whether the engine works on its session. Kept on disk, so that a new start knows what was unfinished.
+    pub busy: bool = false
+    /// Whether this run of the program has begun with it.
+    pub busy_here: bool = true
+    pub held: bool = false
+    pub held_why: str = ""
+    pub failed: bool = false
+    pub ended: bool = false
+    pub why: str = ""
+    pub turns: u64 = 0
+    pub tokens: u64 = 0
+    pub priority: u64 = 5
+    /// Whether it answers words of the user.
+    pub words: bool = false
+    /// Whether the user spoke while its tools were at work.
+    pub speaks_up: bool = false
+    /// When its turn began, and when the first of the answer came.
+    pub began: u64 = 0
+    pub first: u64 = 0
+    pub speech: Speech = Speech {}
+    pub runs: Vec<ToolRun> = []
+    /// The last words of its answer.
+    pub text: str = ""
+    pub last: u64 = 0
+    pub told: str = ""
+}
+
+pub fn Agent.is_main(a: Agent) -> bool { a.id == "main" }
+
+/// What it does, in the words of the design, and why.
+pub fn Agent.state(a: Agent) -> (str, str) {
+    if a.failed { return ("failed", a.why.clone()) }
+    if a.held { return ("frozen", a.held_why.clone()) }
+    match a.doing {
+        .Idle => ("done", a.why.clone()),
+        .InLine => ("ready", ""),
+        .Thinking => ("thinking", ""),
+        .Writing => ("writing", ""),
+        .Tool => ("tool", if a.runs.is_empty() { "" } else { a.runs[0].name.clone() }),
+        .Asking => ("waiting", "waits for your answer"),
+    }
+}
+
+pub fn Agent.fields(a: Agent) -> str {
+    let (state, why) = a.state()
+    "\"id\":${q(a.id)},\"parent\":${q(a.parent)},\"name\":${q(a.name)},\"task\":${q(head(a.task, 300))},\"state\":\"$state\",\"why\":${q(why)},\"turns\":${a.turns},\"tokens\":${a.tokens}"
+}
+
+/// What is kept of it.
+pub fn Agent.stored(a: Agent) -> str {
+    "{\"id\":${q(a.id)},\"sid\":${q(a.sid)},\"parent\":${q(a.parent)},\"name\":${q(a.name)},\"task\":${q(a.task)},\"workspace\":${q(a.workspace)},\"system\":${q(a.system)},\"job\":${q(a.job)},\"busy\":${a.busy},\"turns\":${a.turns},\"tokens\":${a.tokens},\"last\":${a.last}}"
+}
+
+pub fn agent_from(raw: str) -> Option<Agent> {
+    if !is_object(raw) || !field_text(raw, "sid").starts_with("ses_") { return .None }
+    .Some(Agent {
+        id: field_text(raw, "id"), sid: field_text(raw, "sid"), parent: field_text(raw, "parent"), name: field_text(raw, "name"), task: field_text(raw, "task"),
+        workspace: field_text(raw, "workspace"), system: field_text(raw, "system"), job: field_text(raw, "job"), busy: field_flag(raw, "busy") ?? false,
+        turns: field_number(raw, "turns"), tokens: field_number(raw, "tokens"), last: field_number(raw, "last"),
+    })
+}

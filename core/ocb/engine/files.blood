@@ -1,0 +1,406 @@
+namespace engine
+
+// The read and write tools, and what they share with edit: opening a file that was judged, and
+// replacing one in a single step.
+
+const MAX_READ_LINES: u64 = 2_000
+const MAX_READ_BYTES: u64 = 51_200
+const READ_CHUNK: u64 = 65_536
+/// How much of a line too large for a page is shown.
+const EXCERPT_BYTES: u64 = 2_000
+/// What a read past the end shows instead.
+const TAIL_LINES: u64 = 100
+/// Larger files are not edited: the text, its copy and its patch are all held in memory.
+const MAX_EDIT_BYTES: u64 = 33_554_432
+
+const BOM: [u8; 3] = b"\xEF\xBB\xBF"
+
+/// Opens the file `p` named when it was judged. A link put in its place since then is not followed,
+/// and a folder swapped on the way is noticed.
+pub fn open_judged(p: ToolPath, place: Place) -> std.os.Fd needs { std.sys.Fs } fails { ToolFault, std.sys.IoError } {
+    let fd = std.sys.Fs.open(p.real, .ReadNonBlockNoFollow)?
+    errdefer std.sys.close_quiet(move fd)
+    let opened = std.sys.Fs.stat_fd(fd)?
+    let again = locate_path(p.asked, place)?
+    let named = std.sys.Fs.stat(again.real)?
+    if again.real != p.real || named.file_id() != opened.file_id() {
+        fail ToolFault { text: "${p.asked} changed while it was being opened. Try again." }
+    }
+    fd
+}
+
+// --- read ---
+
+/// A page of a text file.
+priv struct Page {
+    from: u64
+    limit: u64
+    lines: Vec<str> = []
+    size: u64 = 0
+    /// The line to read on from, when the page does not reach the end of the file.
+    next: u64 = 0
+    /// Lines seen so far.
+    seen: u64 = 0
+    /// A line too large for a page: its number, its size and its beginning.
+    big: Option<(u64, u64, str)> = .None
+    binary: bool = false
+}
+
+priv fn Page.is_full(g: Page) -> bool {
+    g.big.is_some() || g.lines.len() >= g.limit || g.size >= MAX_READ_BYTES
+}
+
+/// Takes the next line, of which `d` is all or the first `MAX_READ_BYTES + 1` bytes. False once the page ends.
+priv fn Page.take(mut g: Page, d: [u8], size: u64) -> bool {
+    g.seen += 1
+    if g.seen < g.from { return true }
+    let start: u64 = if g.seen == 1 && std.bytes.starts_with(d, BOM) { 3 } else { 0 }
+    if size - start > MAX_READ_BYTES {
+        if g.lines.is_empty() {
+            let end = std.bytes.utf8_rewind_incomplete(d, start + EXCERPT_BYTES)
+            g.big = .Some((g.seen, size, std.text.from_utf8_lossy(d[start..end])))
+            return true
+        }
+        g.next = g.seen
+        return false
+    }
+    // The model sees a Windows line end, as in OpenCode.
+    let text = std.text.from_utf8_lossy(d[start..std.num.max(start, d.len())])
+    if !g.lines.is_empty() && g.size + text.len() + 1 > MAX_READ_BYTES {
+        g.next = g.seen
+        return false
+    }
+    g.size += text.len() + 1
+    g.lines.push(text)
+    true
+}
+
+/// Reads a page without holding more of the file than the page and one chunk.
+priv fn read_page(fd: std.os.Fd, from: u64, limit: u64, stop: std.sync.Atomic<bool>) -> Page needs { std.sys.Fs } fails { std.sys.IoError } {
+    let g = Page { from, limit }
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let size: u64 = 0
+    let at: u64 = 0
+    while !stop.load(.Relaxed) {
+        chunk.clear()
+        let n = std.sys.Fs.read_at(fd, at, READ_CHUNK, mut chunk)?
+        if n == 0 { break }
+        at += n
+        let d = chunk.view_of()
+        let pos: u64 = 0
+        while pos < n {
+            if g.is_full() {
+                g.next = g.seen + 1
+                return g
+            }
+            let nl = std.bytes.find_byte(d, pos, n, '\n')
+            if std.bytes.find_byte(d, pos, nl, 0) < nl {
+                g.binary = true
+                return g
+            }
+            size += nl - pos
+            let room = MAX_READ_BYTES + 4 - std.num.min(line.len(), MAX_READ_BYTES + 4)
+            if g.seen + 1 >= g.from { line.push_bytes(d[pos..std.num.min(nl, pos + room)]) }
+            pos = nl + 1
+            if nl < n {
+                if !g.take(line.view_of(), size) { return g }
+                line.clear()
+                size = 0
+            }
+        }
+    }
+    // The end of the file ends a last line that has no line break.
+    if size > 0 && !g.is_full() { let _ = g.take(line.view_of(), size) }
+    g
+}
+
+priv fn size_text(bytes: u64) -> str {
+    if bytes < 1024 { return if bytes == 1 { "1 byte" } else { "$bytes bytes" } }
+    if bytes < 1024 * 1024 { return "${(bytes + 1023) / 1024} KB" }
+    let tenths = bytes * 10 / (1024 * 1024)
+    "${tenths / 10}.${tenths % 10} MB"
+}
+
+priv fn page_text(asked: str, g: Page, past: u64) -> str {
+    let out = "Read file $asked, "
+    let first = if g.big is .Some(b) { b.0 } else { g.from }
+    let last = first + std.num.max(g.lines.len(), 1) - 1
+    let note = if past > 0 { " (offset $past is past the end; the file has $last ${if last == 1 { "line" } else { "lines" }})" } else { "" }
+    if g.big is .Some(b) {
+        out.push("line $first$note\n$first: [line $first is ${size_text(b.1)}; only its first 2,000 characters are shown below]\n${b.2}")
+    } else if g.lines.is_empty() {
+        out.push("0 lines")
+    } else {
+        out.push("lines $first-$last$note")
+        let n = first
+        for l in g.lines {
+            out.push("\n$n: $l")
+            n += 1
+        }
+    }
+    if g.next > 0 { out.push("\n[Output truncated. Continue reading with offset: ${g.next}]") }
+    out
+}
+
+priv fn read_text_file(p: ToolPath, fd: std.os.Fd, offset: i64, limit: u64, stop: std.sync.Atomic<bool>) -> Outcome needs { std.sys.Fs } fails { ToolFault, std.sys.IoError } {
+    let from: u64 = if offset > 0 { offset.to_u64() } else { 1 }
+    // A negative offset counts from the end, which needs the number of lines first.
+    if offset < 0 {
+        let all = read_page(fd, std.u64.MAX, 1, stop)?
+        from = all.seen + 1 - std.num.min((0 - offset).to_u64(), all.seen)
+    }
+    let past: u64 = 0
+    let g = read_page(fd, from, limit, stop)?
+    if !g.binary && g.lines.is_empty() && g.big.is_none() && g.seen > 0 {
+        past = from
+        g = read_page(fd, g.seen + 1 - std.num.min(g.seen, std.num.min(limit, TAIL_LINES)), limit, stop)?
+    }
+    if stop.load(.Relaxed) { fail ToolFault { text: "Read interrupted by the user." } }
+    if g.binary { fail ToolFault { text: "Cannot read binary file: ${p.asked}" } }
+    Outcome { text: page_text(p.asked, g, past), metadata: "{\"truncated\":${g.next > 0 || g.big.is_some()}}" }
+}
+
+/// A picture or a PDF, which goes to the model as it is, or `None` when the file is something else.
+priv fn read_media(p: ToolPath, fd: std.os.Fd, size: u64, data: str) -> Option<Outcome> needs { std.sys.Fs, std.sys.Process } fails { ToolFault, std.sys.IoError } {
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 16, mut head)?
+    let mime = sort_of_bytes(head.view_of())
+    if mime != "application/pdf" && !mime.starts_with("image/") { return .None }
+    if size > ATTACHED_MAX { fail ToolFault { text: "Media exceeds $ATTACHED_MAX byte ingestion limit: ${p.asked}" } }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, ATTACHED_MAX)?
+    if mime.starts_with("image/") {
+        let Fitted { bytes: fitted, mime: sort } = fit_picture(move bytes, p.asked, data) catch { AttachFault { text } => fail ToolFault { text } }
+        bytes = fitted
+        mime = sort
+    }
+    let file = Attached { hash: keep_blob(data, bytes.view_of())?, mime: mime.clone(), name: p.asked.clone(), size: bytes.len() }
+    .Some(Outcome { text: "${if mime == "application/pdf" { "PDF" } else { "Image" }} read successfully: ${p.asked} [$mime]", metadata: "{\"truncated\":false}", files: [file] })
+}
+
+/// Folders first, each with a `/`.
+priv fn read_folder(p: ToolPath, offset: i64, limit: u64) -> Outcome needs { std.sys.Fs } fails { ToolFault, std.sys.IoError } {
+    if offset < 0 { fail ToolFault { text: "A negative offset only works for files, and ${p.asked} is a directory" } }
+    let entries = std.sys.Fs.list(p.real)?
+    let names: Vec<str> = []
+    for e in entries { if e.kind is .Dir { names.push("${e.name}/") } }
+    for e in entries { if e.kind is .File | .Symlink { names.push(e.name.clone()) } }
+    let from = std.num.max(offset.to_u64(), 1)
+    let end = std.num.min(names.len(), from - 1 + limit)
+    let shown = if from <= end { end + 1 - from } else { 0 }
+    let out = if shown == 0 { "Read directory ${p.asked}, 0 entries" } else { "Read directory ${p.asked}, entries $from-$end" }
+    if from <= end { for n in names.view_of()[from - 1..end] { out.push("\n$n") } }
+    let more = shown > 0 && end < names.len()
+    if more { out.push("\n[Output truncated. Continue reading with offset: ${end + 1}]") }
+    Outcome { text: out, metadata: "{\"truncated\":$more}" }
+}
+
+pub fn run_read(args: std.json.Value, place: Place, given: Option<Gate>, stop: std.sync.Atomic<bool>) -> Outcome needs { std.sys.Fs, std.sys.Process } fails { ToolFault } {
+    let p = enter_path(need_text(args, "read", "path")?, .Read, place, given)?
+    let offset = arg_int(args, "offset") ?? 1
+    let asked_limit = arg_int(args, "limit") ?? MAX_READ_LINES.to_i64()
+    if asked_limit <= 0 { fail ToolFault { text: "Limit must be a positive integer" } }
+    let limit = std.num.min(asked_limit.to_u64(), MAX_READ_LINES)
+    try {
+        let fd = open_judged(p, place)?
+        defer std.sys.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd)?
+        match st.kind {
+            .File => if read_media(p, fd, st.len, place.data)? is .Some(o) { o } else { read_text_file(p, fd, offset, limit, stop)? },
+            .Dir => read_folder(p, offset, limit)?,
+            _ => fail ToolFault { text: "Path is not a file or directory: ${p.asked}" },
+        }
+    } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => fail ToolFault { text: missing_text(p) },
+        std.sys.IoError { kind, .. } => fail ToolFault { text: "Unable to read ${p.asked}: ${kind.message()}" },
+        ToolFault { text, metadata } => fail ToolFault { text, metadata },
+    }
+}
+
+// --- a missing file ---
+
+priv fn stem_of(name: str) -> str {
+    let dot = std.text.rfind(name, ".") ?? return name.clone()
+    if dot == 0 { name.clone() } else { name[..dot].clone() }
+}
+
+/// How well a folder's entry fits a missing name, lower is better: the same but for case, the same
+/// with another extension, one holding the other, or a slip or two of spelling.
+priv fn name_rank(entry: str, wanted: str) -> Option<u64> {
+    let (e, w) = (std.text.ascii_lower_str(entry), std.text.ascii_lower_str(wanted))
+    if e == w { return .Some(1) }
+    let (es, ws) = (stem_of(e), stem_of(w))
+    if es == ws { return .Some(2) }
+    if std.num.min(es.len(), ws.len()) >= 3 && (e.contains(w) || w.contains(e) || es.contains(ws) || ws.contains(es)) { return .Some(3) }
+    let slips: u64 = if ws.len() < 3 { 0 } else if ws.len() < 5 { 1 } else { 2 }
+    if slips > 0 && std.text.damerau_levenshtein(es, ws, slips).is_some() { return .Some(4) }
+    .None
+}
+
+/// Up to three entries that a missing name may have meant, best first.
+pub fn similar_names(entries: Vec<std.sys.DirEntry>, wanted: str) -> Vec<str> {
+    let found: Vec<(u64, str)> = []
+    for e in entries {
+        if e.name == wanted { continue }
+        if name_rank(e.name, wanted) is .Some(r) { found.push((r, e.name.clone())) }
+    }
+    found.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let out: Vec<str> = []
+    for f in found { if out.len() < 3 { out.push(f.1.clone()) } }
+    out
+}
+
+/// Says a file is missing, naming the first folder on its way that is missing too, and near names.
+priv fn missing_text(p: ToolPath) -> str needs { std.sys.Fs } {
+    let out = "File not found: ${p.asked}"
+    let child = p.real.clone()
+    let parent = folder_of(child)
+    let entries: Vec<std.sys.DirEntry> = []
+    while true {
+        let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(parent)
+        if listed is .Some(l) {
+            entries = l.clone()
+            break
+        }
+        if parent == "/" { return out }
+        child = parent.clone()
+        parent = folder_of(child)
+    }
+    let direct = child == p.real
+    if !direct { out.push("\n\nThe folder $child does not exist. The nearest folder that does is $parent.") }
+    let near = similar_names(entries, leaf_of(child))
+    if near.is_empty() { return out }
+    out.push("\n\nDid you mean one of these?")
+    let folder = if !direct { parent } else if p.asked.contains("/") { folder_of(p.asked) } else { "" }
+    for n in near { out.push(if folder.is_empty() { "\n$n" } else { "\n${std.path.join(folder, n)}" }) }
+    out
+}
+
+// --- write ---
+
+/// A file as it was before a change.
+pub struct Original { pub bytes: std.bytes.Bytes, pub mode: u32 }
+
+pub fn has_bom(d: [u8]) -> bool { std.bytes.starts_with(d, BOM) }
+
+/// The text after a byte-order mark.
+pub fn after_bom(d: [u8]) -> [u8] { if has_bom(d) { d[3..] } else { d } }
+
+/// The file as it is now, or nothing when there is none. Fails for a file this user cannot write:
+/// replacing it by name would quietly get around that.
+pub fn read_original(p: ToolPath, place: Place) -> Option<Original> needs { std.sys.Fs } fails { ToolFault, std.sys.IoError } {
+    if !std.sys.Fs.exists(p.real)? { return .None }
+    let fd = open_judged(p, place)?
+    defer std.sys.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind is .Dir { fail ToolFault { text: "Path is a directory, not a file: ${p.asked}" } }
+    if !(st.kind is .File) { fail ToolFault { text: "Path is not a file: ${p.asked}" } }
+    if st.len > MAX_EDIT_BYTES { fail ToolFault { text: "${p.asked} is ${size_text(st.len)}, too large to edit. Use shell to change it." } }
+    std.sys.close_quiet(std.sys.Fs.open(p.real, .WriteOnlyNoFollow)?)
+    .Some(Original { bytes: std.sys.Fs.read_regular_bounded_fd(fd, MAX_EDIT_BYTES)?, mode: st.mode.to_u32() & 0o7777 })
+}
+
+/// Whether the path still leads to the same place and the file still holds what was read.
+priv fn is_unchanged(p: ToolPath, place: Place, before: Option<Original>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if locate_path(p.asked, place)?.real != p.real { return false }
+    let .Some(old) = before else { return !std.sys.Fs.exists(p.real)? }
+    let now = std.sys.Fs.read_regular_bounded_nofollow(p.real, MAX_EDIT_BYTES)?
+    std.bytes.eq(now.view_of(), old.bytes.view_of())
+}
+
+/// Writes the new file beside the old one, with the old one's permissions. A new file gets the usual ones.
+priv fn write_staged(staged: str, mode: Option<u32>, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(staged), .CreateNew, if mode.is_some() { 0o600 } else { 0o666 })?
+    defer std.sys.close_quiet(move fd)
+    errdefer remove_quiet(staged)
+    std.sys.Fs.write_all(fd, bytes)?
+    if mode is .Some(m) { std.sys.set_file_mode(fd, m)? }
+}
+
+/// Writes a file whole and puts it in place with one rename, so no reader ever sees half of it. The
+/// last look at the old file comes right before the rename; a change in the microseconds between
+/// the two is the one thing that could still be lost.
+pub fn replace_file(p: ToolPath, place: Place, before: Option<Original>, bytes: [u8]) needs { std.sys.Fs } fails { ToolFault, std.sys.IoError } {
+    let folder = folder_of(p.real)
+    if before.is_none() { std.sys.Fs.make_dir_all(folder)? }
+    let (pid, seed) = std.sys.Fs.temp_seed(leaf_of(p.real))
+    let staged = std.path.join(folder, ".ocb-$pid-$seed.tmp")
+    let mode: Option<u32> = if before is .Some(old) { .Some(old.mode) } else { .None }
+    write_staged(staged, mode, bytes)?
+    errdefer remove_quiet(staged)
+    if !is_unchanged(p, place, before)? {
+        fail ToolFault { text: "${p.asked} changed on disk while it was being edited, so nothing was written. Read it again and retry." }
+    }
+    std.sys.Fs.rename(staged, p.real)?
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) ?? () }
+
+/// The bytes a write puts in the file: an existing byte-order mark stays, and there is never more than one.
+priv fn written_bytes(before: Option<Original>, content: str) -> std.bytes.Bytes {
+    let d = std.bytes.of_str(content)
+    let marked = has_bom(d)
+    if before is .Some(old) { marked = marked || has_bom(old.bytes.view_of()) }
+    let out = std.bytes.Bytes.with_capacity(d.len() + 3)
+    if marked { out.push_bytes(BOM) }
+    out.push_bytes(after_bom(d))
+    out
+}
+
+priv fn write_change(p: ToolPath, before: Option<Original>, bytes: std.bytes.Bytes) -> FileChange {
+    if before is .Some(old) { return file_change(p.shown, after_bom(old.bytes.view_of()), after_bom(bytes.view_of()), "modified") }
+    file_change(p.shown, [], after_bom(bytes.view_of()), "added")
+}
+
+pub fn files_json(c: FileChange) -> str { "{\"files\":[${c.json()}],\"truncated\":false}" }
+
+/// Words an operating system failure for the model.
+pub fn io_fault(doing: str, asked: str, kind: std.sys.IoKind) -> ToolFault {
+    ToolFault { text: "Unable to $doing $asked: ${kind.message()}" }
+}
+
+/// A person who allowed one change has not allowed another.
+pub fn check_shown(given: Option<Gate>, p: ToolPath, now: str) fails { ToolFault } {
+    if given is .Some(g) && !g.action.is_empty() && g.metadata != now {
+        fail ToolFault { text: "${p.asked} changed after this edit was allowed, so nothing was written. Read it again and retry." }
+    }
+}
+
+pub fn run_write(args: std.json.Value, place: Place, given: Option<Gate>) -> Outcome needs { std.sys.Fs } fails { ToolFault } {
+    let content = need_text(args, "write", "content")?
+    let asked = need_text(args, "write", "path")?
+    let p = enter_path(asked, .Edit, place, given) catch { ToolFault { text, metadata } => fail ToolFault { text: if text.starts_with("Unable to follow ") { "Unable to write $asked" } else { text }, metadata } }
+    if is_folder(p.real) { fail ToolFault { text: "Unable to write $asked" } }
+    try {
+        let before = read_original(p, place)?
+        let bytes = written_bytes(before, content)
+        let metadata = files_json(write_change(p, before, bytes))
+        check_shown(given, p, metadata)?
+        replace_file(p, place, before, bytes.view_of())?
+        let done = if before.is_some() { "Wrote" } else { "Created" }
+        Outcome { text: "$done file successfully: ${p.shown}", metadata }
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_fault("write", p.asked, kind),
+        ToolFault { text, metadata } => fail ToolFault { text, metadata },
+    }
+}
+
+/// What an edit or write would change, as a permission request shows it. Without a clear answer the
+/// list is empty: the call then fails by itself once it runs.
+pub fn change_preview(name: str, args: std.json.Value, p: ToolPath, place: Place) -> str needs { std.sys.Fs } {
+    try {
+        let before = read_original(p, place)?
+        if name == "write" {
+            files_json(write_change(p, before, written_bytes(before, need_text(args, name, "content")?)))
+        } else if before is .Some(old) {
+            files_json(plan_edit(p, old, args, false)?.change)
+        } else {
+            NO_FILES
+        }
+    } catch {
+        ToolFault { .. } => NO_FILES,
+        std.sys.IoError { .. } => NO_FILES,
+    }
+}
+
+const NO_FILES: str = "{\"files\":[],\"truncated\":false}"

@@ -1,0 +1,355 @@
+namespace engine
+
+// How hard a model can be told to think. The catalogue says which controls a model has, and each API and some
+// providers have words of their own for them. The names of the levels, their order and what is sent for each
+// are OpenCode's (`variant.ts`).
+
+/// The controls of a model: a switch, a list of efforts, and a budget of tokens.
+@derive(Eq, Show)
+pub struct Controls {
+    pub toggle: bool = false
+    /// The efforts it knows. `None` when it has none, and an empty list when nobody says which.
+    pub efforts: Option<Vec<str>> = .None
+    pub budget: bool = false
+    pub least: u64 = 0
+    pub most: u64 = std.u64.MAX
+}
+
+/// What a model of the settings has when they say nothing: efforts, whichever are usual for its API.
+pub fn Controls.usual() -> Controls { Controls { efforts: .Some([]) } }
+
+/// The words of a provider, where they are not those of its API.
+@derive(Copy, Eq, Show)
+priv enum Dialect { Chat, Google, Router, DeepSeek, Moonshot, Zai, Alibaba, Nvidia, Baseten, DeepInfra, Venice, OpenAi, Open, Claude, MiniMax, Kimi, Qwen, Glm }
+
+priv fn dialect_of(provider: str, wire: Wire) -> Dialect {
+    let zai = provider.starts_with("zai") || provider.starts_with("zhipuai")
+    let kimi = provider.starts_with("moonshotai") || provider.starts_with("kimi-code-plan")
+    match wire {
+        .Responses => if provider is "openai" | "meta" || provider.is_empty() { .OpenAi } else { .Open },
+        .Anthropic => if provider.starts_with("minimax") { .MiniMax } else if kimi { .Kimi } else if provider.starts_with("alibaba") { .Qwen } else if provider.ends_with("-coding-plan") && zai { .Glm } else { .Claude },
+        .OpenAi => if zai { .Zai } else if kimi { .Moonshot } else if provider.starts_with("alibaba") { .Alibaba } else {
+            match provider {
+                "openrouter" | "standardcompute" => .Router,
+                "google" => .Google,
+                "deepseek" => .DeepSeek,
+                "nvidia" => .Nvidia,
+                "baseten" => .Baseten,
+                "deepinfra" => .DeepInfra,
+                "venice" => .Venice,
+                _ => .Chat,
+            }
+        },
+    }
+}
+
+const PLAIN_EFFORTS: [str; 3] = ["low", "medium", "high"]
+const WIDE_EFFORTS: [str; 3] = ["low", "high", "max"]
+priv const THINK_OFF: str = "{\"thinking\":{\"type\":\"disabled\"}}"
+priv const THINK_ON: str = "{\"thinking\":{\"type\":\"enabled\"}}"
+
+priv fn level(id: str, body: str) -> Variant { Variant { id: id.clone(), body: body.clone() } }
+
+/// The switch as two levels.
+priv fn on_off(off: str, on: str) -> Vec<Variant> { [level("none", off), level("thinking", on)] }
+
+/// A switch in the template that a model's chat is put into.
+priv fn in_template(name: str) -> Vec<Variant> { on_off("{\"chat_template_kwargs\":{\"$name\":false}}", "{\"chat_template_kwargs\":{\"$name\":true}}") }
+
+priv fn effort_field(e: str) -> str { "{\"reasoning_effort\":${ocb.quote(e)}}" }
+
+/// Google's own controls, as its version of Chat Completions takes them.
+priv fn google_budget(n: str, thoughts: bool) -> str { "{\"extra_body\":{\"google\":{\"thinking_config\":{\"thinking_budget\":$n,\"include_thoughts\":$thoughts}}}}" }
+
+/// What is sent for a level that goes by its name alone.
+pub fn level_body(provider: str, wire: Wire, id: str, output: u64, name: str) -> Option<str> {
+    Thinker { of: dialect_of(provider, wire), id: std.text.ascii_lower_str(id), output }.effort_body(if name == "persistent" { "disabled" } else { name })
+}
+
+/// The same levels without what is known by their names, which most are.
+pub fn brief_levels(provider: str, wire: Wire, id: str, output: u64, list: Vec<Variant>) -> Vec<Variant> {
+    [if level_body(provider, wire, id, output, v.id) == .Some(v.body.clone()) { Variant { id: v.id.clone() } } else { v.clone() } for v in list]
+}
+
+/// The levels of a model, in the order in which they are offered. `id` is the name the provider knows it by, and
+/// `output` how much it can write.
+pub fn levels_of(provider: str, wire: Wire, id: str, output: u64, c: Controls) -> Vec<Variant> {
+    let m = Thinker { of: dialect_of(provider, wire), id: std.text.ascii_lower_str(id), output }
+    let toggle = if c.toggle { m.by_switch(c) } else { [] }
+    let out = [v.clone() for v in toggle if v.id == "none"]
+    let main = if c.efforts is .Some(list) { m.by_effort(list, c) } else if c.budget { m.by_budget(c) } else { toggle }
+    for v in main { if !out.any({ x => x.id == v.id }) { out.push(v.clone()) } }
+    out
+}
+
+/// A model that can think, and who speaks for it.
+priv struct Thinker { of: Dialect, id: str, output: u64 }
+
+priv fn Thinker.is_any(m: Thinker, parts: [str]) -> bool {
+    for p in parts { if m.id.contains(p) { return true } }
+    false
+}
+
+priv fn Thinker.by_switch(m: Thinker, c: Controls) -> Vec<Variant> {
+    match m.of {
+        .Chat | .OpenAi | .Open | .Kimi => [],
+        .Google => on_off(google_budget("0", false), google_budget("-1", true)),
+        .Router | .Venice => on_off("{\"reasoning\":{\"enabled\":false}}", "{\"reasoning\":{\"enabled\":true}}"),
+        .DeepInfra => if m.is_any(["kimi-k2.7-code", "kimi-k2-7-code", "kimi.k2.7-code", "kimik2.7-code"]) { [] } else { on_off("{\"reasoning\":{\"enabled\":false}}", "{\"reasoning\":{\"enabled\":true}}") },
+        .DeepSeek => on_off(THINK_OFF, THINK_ON),
+        .Moonshot => if m.is_any(["k2.5", "k2-5", "k2.6", "k2-6"]) { on_off(THINK_OFF, THINK_ON) } else { [] },
+        .Zai => if m.glm_age() == .Latest { [] } else { on_off(THINK_OFF, "{\"thinking\":{\"type\":\"enabled\",\"clear_thinking\":false}}") },
+        .Alibaba => on_off("{\"enable_thinking\":false}", "{\"enable_thinking\":true}"),
+        .Nvidia => m.of_nvidia(c, true),
+        .Baseten => on_off("{\"chat_template_args\":{\"enable_thinking\":false}}", "{\"chat_template_args\":{\"enable_thinking\":true}}"),
+        .Claude => {
+            let k = Claude.of(m.id)
+            if k.always() { return [] }
+            let on = m.claude_thinks(k, k.is_manual()) ?? return []
+            on_off(THINK_OFF, "{$on}")
+        },
+        .MiniMax => if m.is_any(["minimax-m2", "minimax.m2", "minimaxm2"]) { [] } else { on_off(THINK_OFF, "{\"thinking\":{\"type\":\"adaptive\"}}") },
+        .Qwen => on_off(THINK_OFF, THINK_ON),
+        .Glm => if m.is_any(["glm-5.3", "glm-5-3", "glm-5p3"]) { [] } else { on_off(THINK_OFF, THINK_ON) },
+    }
+}
+
+/// One level for each effort. Without a list it is the usual ones.
+priv fn Thinker.by_effort(m: Thinker, list: Vec<str>, c: Controls) -> Vec<Variant> {
+    let said = !list.is_empty()
+    match m.of {
+        .Moonshot => {
+            if m.is_any(["k2-thinking", "k2.7-code", "k2-7-code"]) { return [] }
+            if m.is_any(["k2.5", "k2-5", "k2.6", "k2-6"]) { return if said { [] } else { m.by_switch(c) } }
+        },
+        .Zai => if !said && m.glm_age() == .Early { return m.by_switch(c) },
+        .Alibaba => if !said && m.is_any(["-thinking", "qwq", "deepseek-r1", "minimax-m2"]) { return [] },
+        .DeepInfra => if m.is_any(["kimi-k2.7-code", "kimi-k2-7-code", "kimi.k2.7-code", "kimik2.7-code"]) { return [] },
+        .Kimi => if m.is_any(["kimi-k2", "kimi.k2", "kimik2"]) { return [] },
+        .MiniMax => if !said || m.is_any(["minimax-m2", "minimax.m2", "minimaxm2"]) { return m.by_switch(c) },
+        .Nvidia => return m.of_nvidia(c, false),
+        .Claude => {
+            let k = Claude.of(m.id)
+            if k.is_manual() && !k.is_opus45() { return m.by_budget(Controls { least: 1_024 }) }
+        },
+        _ => {},
+    }
+    let out: Vec<Variant> = []
+    for e in if said { list } else { m.usual_efforts() } { if m.effort_body(e) is .Some(body) { out.push(level(if e == "disabled" && m.of is .OpenAi | .Open { "persistent" } else { e }, body)) } }
+    out
+}
+
+priv fn Thinker.usual_efforts(m: Thinker) -> Vec<str> {
+    let hosted = m.is_any(["glm", "deepseek"])
+    match m.of {
+        .OpenAi => ["none", "minimal", "low", "medium", "high", "xhigh"],
+        .DeepSeek | .Moonshot | .Kimi => ["low", "high", "max"],
+        .Zai => if m.glm_age() == .Latest { ["low", "high", "max"] } else { ["high", "max"] },
+        .Glm => if m.is_any(["glm-5.3", "glm-5-3", "glm-5p3"]) { ["low", "high", "max"] } else { ["high", "max"] },
+        .Alibaba | .Qwen => if hosted { ["high", "max"] } else { ["low", "medium", "xhigh"] },
+        .Claude => {
+            let k = Claude.of(m.id)
+            if k.major == 4 && k.minor == 6 { ["low", "medium", "high", "max"] } else { ["low", "medium", "high", "xhigh", "max"] }
+        },
+        _ => ["low", "medium", "high"],
+    }
+}
+
+/// What is sent for an effort. `None` when the model has no such level.
+priv fn Thinker.effort_body(m: Thinker, e: str) -> Option<str> {
+    let q = ocb.quote(e)
+    .Some(match m.of {
+        .Chat | .Google | .Moonshot | .DeepInfra | .Nvidia => effort_field(e),
+        .Router | .Venice => "{\"reasoning\":{\"effort\":$q}}",
+        .OpenAi | .Open => "{\"reasoning\":{\"effort\":$q,\"summary\":\"auto\"}}",
+        .DeepSeek => if e == "none" { THINK_OFF } else { "{\"reasoning_effort\":$q,\"thinking\":{\"type\":\"enabled\"}}" },
+        .Zai => if e is "none" | "minimal" { THINK_OFF } else { "{\"thinking\":{\"type\":\"enabled\",\"clear_thinking\":false},\"reasoning_effort\":$q}" },
+        .Alibaba => if e == "none" { "{\"enable_thinking\":false}" } else { "{\"enable_thinking\":true,\"reasoning_effort\":$q}" },
+        .Baseten => {
+            let more = if m.is_any(["glm-5.2", "glm-5-2", "glm-5p2"]) { ",\"chat_template_args\":{\"enable_thinking\":${e != "none"}}" } else { "" }
+            if m.id.contains("deepseek-v4-pro-0813") && e != "none" { more.push(",\"thinking\":{\"type\":\"enabled\"}") }
+            "{\"reasoning_effort\":$q$more}"
+        },
+        .Kimi => "{\"output_config\":{\"effort\":$q}}",
+        .MiniMax => if e == "none" { THINK_OFF } else { "{\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":$q}}" },
+        .Qwen => if e == "none" { THINK_OFF } else { "{\"thinking\":{\"type\":\"enabled\"},\"output_config\":{\"effort\":$q}}" },
+        .Glm => "{\"thinking\":{\"type\":\"${if e is "none" | "minimal" { "disabled" } else { "enabled" }}\"},\"output_config\":{\"effort\":$q}}",
+        .Claude => {
+            let k = Claude.of(m.id)
+            if e == "none" { return if k.always() { .None } else { .Some(THINK_OFF) } }
+            let on = m.claude_thinks(k, k.is_opus45())?
+            "{$on,\"output_config\":{\"effort\":$q}}"
+        },
+    })
+}
+
+/// Two levels: half of the largest budget, and all of it.
+priv fn Thinker.by_budget(m: Thinker, c: Controls) -> Vec<Variant> {
+    let ceiling = match m.of { .Claude => 32_000, .Alibaba | .Qwen => 64_000, _ => m.output }
+    if m.output == 0 || ceiling == 0 { return [] }
+    let most = std.num.min(c.most, std.num.min(m.output - 1, ceiling - 1))
+    if most == 0 { return [] }
+    let half = std.num.min(std.num.max(c.least, (most + 1) / 2), most)
+    let out: Vec<Variant> = []
+    for (id, n) in [("high", half), ("max", most)] {
+        out.push(level(id, match m.of {
+            .Router => "{\"reasoning\":{\"max_tokens\":$n}}",
+            .Google => google_budget("$n", true),
+            .Alibaba => "{\"enable_thinking\":true,\"thinking_budget\":$n}",
+            .Nvidia => "{\"chat_template_kwargs\":{\"enable_thinking\":true},\"reasoning_budget\":$n}",
+            .Claude | .Qwen => "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":$n}}",
+            _ => return [],
+        }))
+    }
+    out
+}
+
+/// NVIDIA runs models of many makers, each with the switch that its template has.
+priv fn Thinker.of_nvidia(m: Thinker, c: Controls, toggle: bool) -> Vec<Variant> {
+    let list = c.efforts ?? []
+    let plain = Thinker { of: .Chat, id: m.id.clone(), output: m.output }
+    if m.id.contains("deepseek-v4") {
+        if toggle { return in_template("thinking") }
+        let some: Vec<str> = ["none", "high", "max"]
+        if !list.is_empty() { some = list.clone() }
+        return [level(e, if e == "none" { "{\"chat_template_kwargs\":{\"thinking\":false}}" } else { "{\"chat_template_kwargs\":{\"thinking\":true,\"reasoning_effort\":${ocb.quote(e)}}}" }) for e in some]
+    }
+    if m.is_any(["kimi-k2.6", "kimi-k2-6"]) { return in_template("thinking") }
+    if m.id.contains("kimi-k3") { return if toggle { in_template("thinking") } else { plain.by_effort(if list.is_empty() { ["low", "high", "max"] } else { list }, c) } }
+    if m.id.contains("minimax-m3") { return on_off("{\"chat_template_kwargs\":{\"thinking_mode\":\"disabled\"}}", "{\"chat_template_kwargs\":{\"thinking_mode\":\"enabled\"}}") }
+    if m.id.contains("glm") { return on_off("{\"chat_template_kwargs\":{\"enable_thinking\":false}}", "{\"chat_template_kwargs\":{\"enable_thinking\":true,\"clear_thinking\":false}}") }
+    if toggle || (list.is_empty() && m.is_any(["qwen", "gemma", "nemotron"])) { return in_template("enable_thinking") }
+    plain.by_effort(list, c)
+}
+
+// --- Z.AI's models ---
+
+@derive(Copy, Eq)
+priv enum GlmAge { Early, Middle, Latest }
+
+/// GLM up to 5.1 only has a switch, 5.2 has efforts too, and later ones always think.
+priv fn Thinker.glm_age(m: Thinker) -> GlmAge {
+    let at = m.id.find("glm") ?? return .Latest
+    let rest = m.id[at + 3..].clone()
+    if rest.starts_with("-") { rest = rest[1..].clone() }
+    let (major, end) = digits_at(rest, 0) ?? return .Latest
+    let minor: u64 = 0
+    if end < rest.len() && rest.byte(end) is '.' | '-' | 'p' { if digits_at(rest, end + 1) is .Some((n, _)) { minor = n } }
+    if major > 5 || (major == 5 && minor >= 3) { .Latest } else if major == 5 && minor == 2 { .Middle } else { .Early }
+}
+
+/// The number that stands at a place, and where it ends.
+priv fn digits_at(s: str, from: u64) -> Option<(u64, u64)> {
+    let (n, i): (u64, u64) = (0, from)
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { if n < 1_000_000_000 { n = n * 10 + (s.byte(i) - '0').to_u64() }; i += 1 }
+    if i == from { .None } else { .Some((n, i)) }
+}
+
+// --- Anthropic's models ---
+
+/// Which of Anthropic's models a name stands for. Zeros and no family for any other.
+@derive(Eq, Show)
+pub struct Claude { pub family: str = "", pub major: u64 = 0, pub minor: u64 = 0, preview: bool = false }
+
+pub fn Claude.of(id: str) -> Claude {
+    let low = std.text.ascii_lower_str(id)
+    let preview = low.contains("mythos-preview")
+    for f in ["opus", "sonnet", "haiku", "fable", "mythos"] {
+        let at = low.find(f) ?? continue
+        let after = at + f.len()
+        if after < low.len() && low.byte(after) == '-' && digits_at(low, after + 1) is .Some((major, end)) && major < 1_000 {
+            return Claude { family: f.clone(), major, minor: minor_at(low, end), preview }
+        }
+        // `claude-3-7-sonnet`, as the older ones are called.
+        let begin = low.find("claude-") ?? continue
+        if digits_at(low, begin + 7) is .Some((major, end)) { return Claude { family: f.clone(), major, minor: if end + 1 < at { minor_at(low, end) } else { 0 }, preview } }
+    }
+    Claude { preview }
+}
+
+/// The second part of a version. Eight digits are the day on which it was made.
+priv fn minor_at(s: str, end: u64) -> u64 {
+    if end >= s.len() || !(s.byte(end) is '.' | '-') { return 0 }
+    if digits_at(s, end + 1) is .Some((n, to)) && to - end - 1 <= 2 { n } else { 0 }
+}
+
+pub fn Claude.at_least(k: Claude, major: u64, minor: u64) -> bool { k.major > major || (k.major == major && k.minor >= minor) }
+
+/// Whether it has to be told how many tokens to think for.
+priv fn Claude.is_manual(k: Claude) -> bool { (k.major == 3 && k.minor == 7) || (k.major == 4 && k.minor < 6) }
+priv fn Claude.is_opus45(k: Claude) -> bool { k.family == "opus" && k.major == 4 && k.minor == 5 }
+/// Whether its thinking cannot be switched off.
+priv fn Claude.always(k: Claude) -> bool { k.family is "fable" | "mythos" || k.preview }
+
+/// The field that has it think. `None` when it has no room for that.
+priv fn Thinker.claude_thinks(m: Thinker, k: Claude, manual: bool) -> Option<str> {
+    if !manual { return .Some("\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"}") }
+    let n = std.num.min(16_000, if m.output == 0 { 0 } else { m.output - 1 })
+    if n < 1_024 { .None } else { .Some("\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":$n}") }
+}
+
+// --- What the catalogue says ---
+
+/// The controls of a model in the catalogue, in its newer form or its older one.
+pub fn controls_in(e: std.json.DocNode) -> Controls {
+    let out = Controls {}
+    if e.get("capabilities") is .Some(can) && can.get("reasoning") is .Some(r) {
+        // The API that is used can say something else for itself.
+        if e.get("api") is .Some(all) && all.get(node_text(e, "recommended_api")) is .Some(api) && api.get("capabilities") is .Some(own) && own.get("reasoning") is .Some(x) { out.take_controls(x) } else { out.take_controls(r) }
+        return out
+    }
+    let .Some(options) = e.get("reasoning_options") else { return out }
+    if !node_flag(e, "reasoning") { return out }
+    let at = options.elems()
+    while at.next(options) is .Some(o) {
+        match node_text(o, "type") {
+            "toggle" => { out.toggle = true },
+            "effort" => {
+                let list = if o.get("values") is .Some(l) { [x.clone() for x in node_texts(l) if !(x is "default" | "null")] } else { [] }
+                if !list.is_empty() { out.efforts = .Some(list) }
+            },
+            "budget_tokens" => out.take_budget(o),
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn Controls.take_controls(mut c: Controls, r: std.json.DocNode) {
+    if !node_flag(r, "supported") { return }
+    c.toggle = node_flag(r, "toggle")
+    if r.get("effort") is .Some(list) {
+        let known = [x.clone() for x in node_texts(list) if x != "default"]
+        if !known.is_empty() { c.efforts = .Some(known) }
+    }
+    if r.get("budget") is .Some(b) { c.take_budget(b) }
+}
+
+priv fn Controls.take_budget(mut c: Controls, b: std.json.DocNode) {
+    c.budget = true
+    c.least = node_num(b, ["min"])
+    if node_num(b, ["max"]) > 0 { c.most = node_num(b, ["max"]) }
+}
+
+fn node_flag(n: std.json.DocNode, key: str) -> bool { if n.get(key) is .Some(x) { x.as_bool() == .Some(true) } else { false } }
+
+fn node_texts(list: std.json.DocNode) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = list.elems()
+    while at.next(list) is .Some(x) { if x.as_str() is .Some(s) { out.push(s.clone()) } }
+    out
+}
+
+/// The provider with what a request for this model needs at this thinking level.
+pub fn Hub.fitted(h: Hub, p: Provider, model: str, variant: str) -> Provider {
+    let info = h.model(p.id, model)
+    if info.request.is_empty() && variant.is_empty() { p.clone() } else { p.fitted(info, variant) }
+}
+
+/// The thinking level that the settings give a model: with the agent it is for, or as the model to start with.
+pub fn Hub.usual_level(h: Hub, agent: str, provider: str, model: str) -> str {
+    h.state.with { mut s =>
+        if s.settings.agent(agent) is .Some(a) && a.provider == provider && a.model == model { return a.variant.clone() }
+        if s.settings.provider == provider && s.settings.model == model { s.settings.variant.clone() } else { "" }
+    }
+}

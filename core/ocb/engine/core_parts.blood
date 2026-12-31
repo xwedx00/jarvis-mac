@@ -1,0 +1,59 @@
+namespace engine
+
+/// Everything the agent asks of the other parts of the engine. The live layer calls the real
+/// functions; tests provide a scripted one, so a whole turn can run without a model or a disk.
+pub shareable service Parts {
+    fn stream(p: Provider, call: ModelCall, stop: std.sync.Atomic<bool>, on: (Delta) -> ()) fails { ModelError };
+    fn providers(env: std.sys.EnvMap, auth_file: str) -> Vec<Provider>;
+    fn save_key(auth_file: str, provider: str, key: str) fails { std.sys.IoError };
+    fn models(p: Provider, data: str, stop: std.sync.Atomic<bool>) -> Vec<ModelInfo>;
+    fn refuses(p: Provider, stop: std.sync.Atomic<bool>) -> bool;
+    fn specs() -> Vec<ToolSpec>;
+    fn gate(name: str, args: std.json.Value, place: Place) -> Gate;
+    /// `given` is the gate the call was allowed for. A call that needs something else by now fails.
+    fn run(name: str, args: std.json.Value, place: Place, given: Gate, stop: std.sync.Atomic<bool>, progress: (str) -> ()) -> Outcome;
+    /// Whether the `shell` tool starts real commands. Tests can have one that only says something.
+    fn runs_commands() -> bool;
+    fn new_id(prefix: str) -> str;
+    fn save_info(data: str, info: SessionInfo) fails { std.sys.IoError };
+    fn save_message(data: str, sid: str, m: Saved) fails { std.sys.IoError };
+    fn edit_info(data: str, sid: str, e: Edit, now: u64) -> Option<SessionInfo> fails { std.sys.IoError };
+    fn save_queued(data: str, sid: str, q: Queued) fails { std.sys.IoError };
+    fn queued(data: str, sid: str) -> Vec<Queued>;
+    /// Takes a message and all after it out of a session.
+    fn cut(data: str, sid: str, from: str) fails { std.sys.IoError };
+    fn delete(data: str, sid: str) fails { std.sys.IoError };
+    fn load(data: str, sid: str) -> Option<Session>;
+    fn info(data: str, sid: str) -> Option<SessionInfo>;
+    fn totals(data: str, sid: str) -> Option<(SessionInfo, Used)>;
+    fn list(data: str, directory: str, limit: u64) -> Vec<SessionInfo>;
+    /// `live` is whether somebody works on the session. Otherwise nothing in it goes on.
+    fn page(data: str, sid: str, newest_first: bool, limit: u64, after: str, live: bool) -> str;
+    fn turns(messages: Vec<Saved>) -> Vec<Turn>;
+}
+
+pub layer Parts.Live: Parts needs { Io } {
+    fn stream(p: Provider, call: ModelCall, stop: std.sync.Atomic<bool>, on: (Delta) -> ()) fails { ModelError } { stream_model(p, call, stop, on)? }
+    fn providers(env: std.sys.EnvMap, auth_file: str) -> Vec<Provider> { all_providers(env, auth_file) }
+    fn save_key(auth_file: str, provider: str, key: str) fails { std.sys.IoError } { save_key(auth_file, provider, key)? }
+    fn models(p: Provider, data: str, stop: std.sync.Atomic<bool>) -> Vec<ModelInfo> { list_models(p, data, stop) }
+    fn refuses(p: Provider, stop: std.sync.Atomic<bool>) -> bool { refuses_key(p, stop) }
+    fn specs() -> Vec<ToolSpec> { tool_specs() }
+    fn gate(name: str, args: std.json.Value, place: Place) -> Gate { tool_gate(name, args, place) }
+    fn run(name: str, args: std.json.Value, place: Place, given: Gate, stop: std.sync.Atomic<bool>, progress: (str) -> ()) -> Outcome { run_allowed(name, args, place, given, stop, progress) }
+    fn runs_commands() -> bool { true }
+    fn new_id(prefix: str) -> str { new_id(prefix) }
+    fn save_info(data: str, info: SessionInfo) fails { std.sys.IoError } { save_info(data, info)? }
+    fn save_message(data: str, sid: str, m: Saved) fails { std.sys.IoError } { save_message(data, sid, m)? }
+    fn edit_info(data: str, sid: str, e: Edit, now: u64) -> Option<SessionInfo> fails { std.sys.IoError } { edit_info(data, sid, e, now)? }
+    fn save_queued(data: str, sid: str, q: Queued) fails { std.sys.IoError } { save_queued(data, sid, q)? }
+    fn queued(data: str, sid: str) -> Vec<Queued> { queued_prompts(data, sid) }
+    fn cut(data: str, sid: str, from: str) fails { std.sys.IoError } { cut_messages(data, sid, from)? }
+    fn delete(data: str, sid: str) fails { std.sys.IoError } { delete_session(data, sid)? }
+    fn load(data: str, sid: str) -> Option<Session> { load_session(data, sid) }
+    fn info(data: str, sid: str) -> Option<SessionInfo> { session_info(data, sid) }
+    fn totals(data: str, sid: str) -> Option<(SessionInfo, Used)> { session_totals(data, sid) }
+    fn list(data: str, directory: str, limit: u64) -> Vec<SessionInfo> { list_sessions(data, directory, limit) }
+    fn page(data: str, sid: str, newest_first: bool, limit: u64, after: str, live: bool) -> str { session_page(data, sid, newest_first, limit, after, live) }
+    fn turns(messages: Vec<Saved>) -> Vec<Turn> { to_turns(messages) }
+}

@@ -1,0 +1,127 @@
+namespace engine
+
+// What sign-ins left: tokens, kept in files that only this user can read, and renewed by one program
+// and one task at a time. Many servers take each refresh token once, and end the whole sign-in when
+// it comes a second time.
+
+/// A sign-in as it is kept.
+@derive(Eq, Show)
+pub struct Login {
+    /// Empty when the person has to sign in anew.
+    pub access: str = ""
+    pub refresh: str = ""
+    /// When the access token ends, in milliseconds since 1970. 0 when the server did not say.
+    pub until: u64 = 0
+    pub scope: str = ""
+    pub client_id: str = ""
+    pub client_secret: str = ""
+    /// Where tokens are renewed.
+    pub token_url: str = ""
+    /// Who it is for, in words for the person, such as an address.
+    pub account: str = ""
+    /// What else the one who made it wants to keep: a JSON object.
+    pub more: str = "{}"
+}
+
+/// The name a sign-in is kept under: what sort it is and what it is for. For an MCP server that is its
+/// address, so that a token never goes to another server that takes over the name.
+pub fn login_name(sort: str, what: str) -> str { "$sort-${hash_of(what)[..32]}" }
+
+priv const LOGINS: str = "logins"
+/// How long before its end a token is renewed.
+priv const RENEW_BEFORE_MS: u64 = 60_000
+/// How long to wait for another program that is renewing it.
+priv const RENEW_WAIT_NS: u64 = 60_000_000_000
+
+priv fn login_file(data: str, name: str) -> str { "$data/$LOGINS/$name.json" }
+
+pub fn load_login(data: str, name: str) -> Option<Login> needs { std.sys.Fs } {
+    let text = read_small(login_file(data, name))?
+    let v = (try std.json.Value.parse(text)).ok()?
+    .Some(Login {
+        access: ocb.text_at(v, "access"), refresh: ocb.text_at(v, "refresh"), until: ocb.num_at(v, "until"), scope: ocb.text_at(v, "scope"),
+        client_id: ocb.text_at(v, "client_id"), client_secret: ocb.text_at(v, "client_secret"), token_url: ocb.text_at(v, "token_url"),
+        account: ocb.text_at(v, "account"), more: if v.get_view("more") is .Some(m) && m.is_object() { m.encode() } else { "{}" },
+    })
+}
+
+pub fn save_login(data: str, name: str, l: Login) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        write_log_text(mut w, "access", l.access)
+        write_log_text(mut w, "refresh", l.refresh)
+        w.field_u64("until", l.until)
+        write_log_text(mut w, "scope", l.scope)
+        write_log_text(mut w, "client_id", l.client_id)
+        write_log_text(mut w, "client_secret", l.client_secret)
+        write_log_text(mut w, "token_url", l.token_url)
+        write_log_text(mut w, "account", l.account)
+        w.field_raw("more", object_or_empty(l.more)) ?? ()
+    }
+    private_dir(data)?
+    private_dir("$data/$LOGINS")?
+    write_private(login_file(data, name), std.bytes.of_str(w.finish()))?
+}
+
+/// Forgets a sign-in.
+pub fn drop_login(data: str, name: str) needs { std.sys.Fs } { remove_quiet(login_file(data, name)) }
+
+/// Takes what a token server gave over what was kept. Some leave out what has not changed.
+pub fn Login.renewed(l: Login, g: Grant) -> Login {
+    Login {
+        access: g.access.clone(), until: g.until, refresh: if g.refresh.is_empty() { l.refresh.clone() } else { g.refresh.clone() },
+        scope: if g.scope.is_empty() { l.scope.clone() } else { g.scope.clone() }, ..l.clone()
+    }
+}
+
+priv fn Login.is_good(l: Login, now: u64) -> bool { !l.access.is_empty() && (l.until == 0 || l.until > now + RENEW_BEFORE_MS) }
+
+/// The sign-in with a token that still works, renewed by `renew` when it has to be. `None` when there
+/// is none. `renew` is written `{ l => try work(l) }`. `worn` is a token the server has just refused although it should still be good.
+pub fn good_login(data: str, name: str, worn: str, stop: std.sync.Atomic<bool>, renew: (Login) -> Result<Login, SignInFault>) -> Option<Login> needs { std.sys.Fs, std.sys.Clock } fails { SignInFault } {
+    let l = load_login(data, name)?
+    if l.is_good(now_ms()) && l.access != worn { return .Some(l) }
+    let lock = renewal_lock(data, name, stop)?
+    defer std.sys.Fs.close_quiet(move lock)
+    // Another program may have renewed it, or signed out, while this one waited.
+    let now = load_login(data, name)?
+    if now.is_good(now_ms()) && now.access != worn { return .Some(now) }
+    if now.refresh.is_empty() { fail SignInFault { text: "The sign-in has ended. Sign in again.", ended: true } }
+    match renew(now) {
+        .Ok(new) => {
+            // The old refresh token may be used up by now, so this must not be lost quietly.
+            save_login(data, name, new) catch { e => fail SignInFault { text: "The renewed sign-in could not be saved: ${io_text(e)}" } }
+            .Some(new.clone())
+        },
+        .Err(e) => {
+            if e.ended { save_login(data, name, Login { access: "", refresh: "", until: 0, ..now.clone() }) ?? () }
+            // A server that cannot be reached for a moment does not make a token bad that still has time.
+            else if now.access != worn && !now.access.is_empty() && now.until > now_ms() { return .Some(now) }
+            fail e.clone()
+        },
+    }
+}
+
+/// Holds off every other task and program that wants to renew the same sign-in, until it is closed.
+priv fn renewal_lock(data: str, name: str, stop: std.sync.Atomic<bool>) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { SignInFault } {
+    let path = "$data/$LOGINS/$name.lock"
+    let until = std.sys.Clock.now() + RENEW_WAIT_NS
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o600) catch { e => fail SignInFault { text: "The sign-in cannot be renewed: ${io_text(e)}" } }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    while !raised(stop) && std.sys.Clock.now() < until {
+        let got: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+        if got.is_ok() { return fd }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail SignInFault { text: "Another program is still renewing this sign-in" }
+}
+
+/// Notes a token in use, so that no tool repeats it to a model.
+pub fn Hub.guard_secret(h: Hub, secret: str) {
+    h.state.with { mut s =>
+        if secret.len() < 8 || s.logins.secrets.contains(secret) { return }
+        // Old ones have ended.
+        if s.logins.secrets.len() >= 64 { let _ = std.Vec.remove(mut s.logins.secrets, 0) ?? "" }
+        s.logins.secrets.push(secret.clone())
+    }
+}

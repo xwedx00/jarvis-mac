@@ -1,0 +1,37 @@
+namespace jarvis
+
+/// An agent that is ready for the model.
+@derive(Copy)
+pub struct Waiting {
+    /// When it became ready.
+    pub since: u64
+    /// Whether it has new words of the user.
+    pub words: bool = false
+    pub main: bool = false
+    /// Of its job; 1 comes first.
+    pub priority: u64 = 5
+    /// Whether the engine still holds its conversation, after so many turns in a row.
+    pub loaded: bool = false
+    pub in_a_row: u64 = 0
+}
+
+/// Which one gets the model. Changing agents costs the engine a second or more, so the loaded one keeps it for a few turns.
+pub fn choose(ready: Vec<Waiting>, most_in_a_row: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..ready.len() {
+        let .Some(b) = best else { best = .Some(i); continue }
+        if goes_before(ready[i], ready[b], most_in_a_row) { best = .Some(i) }
+    }
+    best
+}
+
+priv fn goes_before(a: Waiting, b: Waiting, most: u64) -> bool {
+    if a.words != b.words { return a.words }
+    if a.main != b.main { return a.main }
+    let (stays_a, stays_b) = (a.loaded && a.in_a_row < most, b.loaded && b.in_a_row < most)
+    if stays_a != stays_b { return stays_a }
+    // After its turns the loaded one is last, so that everybody gets on.
+    if a.loaded != b.loaded { return b.loaded }
+    if a.priority != b.priority { return a.priority < b.priority }
+    a.since < b.since
+}

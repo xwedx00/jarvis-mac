@@ -1,0 +1,592 @@
+namespace engine
+
+// Summarizing a session that is getting too long, the way OpenCode does it.
+//
+// The model is sent the whole conversation and asked for a summary. That stands for the conversation from then
+// on, with the newest messages beside it as text. While there is room, the summary is written ahead of its need by a
+// task of its own, and held until the conversation is too long.
+
+/// Tokens of the window that stay free: this share of it in percent, and at least `ROOM_LEAST` when the window has room for that.
+priv const ROOM_SHARE: u64 = 15
+priv const ROOM_LEAST: u64 = 16_000
+/// The window of a model whose size nobody knows.
+priv const USUAL_WINDOW: u64 = 200_000
+/// After each "too long" the next try aims at this share, in percent, of what was refused first.
+priv const SHRINKS: [u64; 4] = [85, 70, 50, 35]
+/// How long before its need a summary is begun, in tokens.
+priv const AHEAD: u64 = 60_000
+/// How old the last reply may be for that: providers keep what they read for five minutes, and it is only cheap as
+/// long as they do.
+priv const AHEAD_MS: u64 = 270_000
+/// The most that may have been said since a summary was begun, in percent of the room.
+priv const AHEAD_TAIL: u64 = 40
+priv const AHEAD_FAILURES: u64 = 2
+
+// --- Sizes ---
+
+/// Tokens as OpenCode guesses them: a quarter of the characters, counted as JavaScript does.
+pub fn token_guess(s: str) -> u64 {
+    let n: u64 = 0
+    // A character takes one, and one of four bytes takes two.
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x80 || b >= 0xC0 { n += if b >= 0xF0 { 2 } else { 1 } }
+    }
+    (n + 2) / 4
+}
+
+/// The most that a model can be sent, or 0 when nobody knows.
+priv fn window_of(m: ModelInfo) -> u64 {
+    let context = std.num.min(m.context, MAX_COUNT)
+    if m.input_limit > 0 && context > 0 { return std.num.min(m.input_limit, context) }
+    std.num.max(m.input_limit, context)
+}
+
+/// How large a conversation may grow before it is summarized, or nothing when the window is not known. `buffer` is the
+/// setting: a share such as `20%`, or tokens. One that leaves no room is left out of account.
+pub fn ceiling_of(m: ModelInfo, buffer: str) -> Option<u64> {
+    let window = window_of(m)
+    if window == 0 { return .None }
+    let asked: Option<u64> = if buffer.ends_with("%") {
+        let share = std.num.parse_f64(buffer[..buffer.len() - 1].trim()) ?? 100.0
+        if share >= 0.0 && share < 100.0 { .Some((window.to_f64() * share / 100.0 + 0.5).to_u64()) } else { .None }
+    } else { (try std.text.parse_u64(buffer)).ok() }
+    if asked is .Some(n) && n < window { return .Some(window - n) }
+    .Some(window - std.num.max(window * ROOM_SHARE / 100, if window >= 2 * ROOM_LEAST { ROOM_LEAST } else { 0 }))
+}
+
+/// Whether the conversation has to be summarized before the model is asked again.
+fn Hub.is_full(h: Hub, r: Run, info: SessionInfo, buffer: str) -> bool needs { Io, Parts } {
+    if r.messages.is_empty() || has_summary(r.messages[r.messages.len() - 1]) { return false }
+    let .Some(most) = ceiling_of(h.model(info.provider, info.model), buffer) else { return false }
+    h.whole_size(r, info) >= most
+}
+
+/// The tokens that the next request takes.
+fn Hub.whole_size(h: Hub, r: Run, info: SessionInfo) -> u64 needs { Io, Parts } {
+    let (counted, bytes) = r.size()
+    // Until a reply was counted, what goes before the conversation counts too.
+    let before = if counted == 0 { r.system.len() + SCHEMA_BYTES * h.tools_of(r.place.root, info).len() } else { 0 }
+    counted + (bytes + before) / 4
+}
+
+// --- The newest messages, as text ---
+
+/// The most characters of a tool's output that stay.
+priv const RECENT_OUTPUT: u64 = 1_250
+
+/// The first `most` characters of a text, and a word when it had more.
+priv fn shortened_text(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let n: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) >= 0x80 && text.byte(i) < 0xC0 { continue }
+        if n == most { return "${text[..i]}\n[truncated]" }
+        n += 1
+    }
+    text.clone()
+}
+
+/// A tool's result with a line for each file in it.
+priv fn result_text(text: str, files: Vec<Attached>) -> str {
+    let out = text.clone()
+    for f in files { out.push("${if out.is_empty() { "" } else { "\n" }}[Attached ${f.mime}${if f.name.is_empty() { "" } else { ": ${f.name}" }}]") }
+    out
+}
+
+/// A message as it stands beside a summary. Empty for one that has no place there.
+pub fn recent_text(m: Saved) -> str {
+    let lines: Vec<str> = []
+    match m.kind {
+        .User => {
+            lines.push("[User]: ${m.text}")
+            for f in m.files { lines.push("[Attached ${f.mime}: ${if !f.name.is_empty() { f.name.clone() } else if f.from.is_empty() { "inline attachment" } else { f.from.clone() }}]") }
+        },
+        .Report => lines.push("[Synthetic context]: ${m.text}"),
+        .Skill => lines.push("[Skill activated: ${m.about}]\n${m.text}"),
+        .Shell => if m.ran is .Some(r) { lines.push("[Shell]: ${r.command}\n${shortened_text(m.text, RECENT_OUTPUT)}") },
+        .Assistant => for p in m.pieces {
+            match p {
+                .Text { text } => lines.push("[Assistant]: $text"),
+                // A model's thoughts are nobody else's to read.
+                .Thought { .. } => {},
+                .Tool { name, args, state, text, error, files, .. } => {
+                    lines.push("[Assistant tool call]: $name($args)")
+                    if state == .Done { lines.push("[Tool result]: ${shortened_text(result_text(text, files), RECENT_OUTPUT)}") }
+                    if state == .Failed { lines.push("[Tool error]: ${if error.is_empty() { text.clone() } else { error.clone() }}") }
+                },
+            }
+        },
+        .Compaction | .Idle => {},
+    }
+    std.text.join(lines, "\n")
+}
+
+/// The messages from one on, as they stand beside a summary.
+priv fn recent_from(messages: Vec<Saved>, from: u64) -> str {
+    let out: Vec<str> = []
+    for i in from..messages.len() {
+        let text = recent_text(messages[i])
+        if !text.is_empty() { out.push(text) }
+    }
+    std.text.join(out, "\n\n")
+}
+
+/// What stood beside the summary that the conversation begins with.
+priv fn recent_before(messages: Vec<Saved>) -> str {
+    if messages.is_empty() || !has_summary(messages[0]) { return "" }
+    std.text.join([words_of(p) for p in messages[0].pieces if !words_of(p).is_empty()], "\n\n")
+}
+
+/// The place of the first message that stays word for word beside a summary: as many of the newest ones as `keep`
+/// tokens hold. The number of messages when none does, and nothing when there is nothing to summarize.
+pub fn recent_start(messages: Vec<Saved>, keep: u64) -> Option<u64> {
+    let (sum, start, any, older) = (0u64, messages.len(), false, false)
+    for back in 1..messages.len() + 1 {
+        let i = messages.len() - back
+        let text = recent_text(messages[i])
+        if text.is_empty() { continue }
+        any = true
+        let next = sum + token_guess(text) + 1
+        if next > keep { older = true; break }
+        sum = next
+        start = i
+    }
+    if !any { return .None }
+    if older { return .Some(start) }
+    // All of it fits. Only the last exchange stays, or the whole would be there twice.
+    for back in 1..messages.len() + 1 {
+        let i = messages.len() - back
+        if messages[i].kind == .User { if i > start { return .Some(i) } else { break } }
+    }
+    // One exchange and nothing before it.
+    .Some(if recent_before(messages).is_empty() { messages.len() } else { start })
+}
+
+// --- A conversation that has to be cut ---
+
+/// How far an exchange is cut: not at all, the results of its tools, those left out and the calls cut, only the
+/// person's words, and nothing of it.
+priv const LEVELS: u64 = 5
+priv const CLIP: u64 = 2_000
+
+/// The start and the end of a text that has more than `CLIP` characters.
+priv fn both_ends(text: str) -> str {
+    if text.len() <= CLIP { return text.clone() }
+    let chars = [c for c in text.chars()]
+    if chars.len() <= CLIP { return text.clone() }
+    let out = ""
+    for i in 0..CLIP / 2 { out.push(std.text.from_scalar(chars[i])) }
+    out.push("\n[… ${chars.len() - CLIP} characters omitted …]\n")
+    for i in chars.len() - CLIP / 2..chars.len() { out.push(std.text.from_scalar(chars[i])) }
+    out
+}
+
+/// A message as a line of a transcript.
+priv fn transcript_text(m: Saved, level: u64) -> str {
+    if level >= 4 { return "" }
+    let lines: Vec<str> = []
+    if m.kind != .Assistant {
+        let said = match m.kind {
+            .Shell => if m.ran is .Some(r) { shell_words(r.command, m.text) } else { "" },
+            .User | .Report | .Skill => m.text.clone(),
+            _ => "",
+        }
+        if !said.is_empty() { lines.push("[User]: ${if level >= 3 { both_ends(said) } else { said }}") }
+        if level < 3 { for f in m.files { lines.push("[${f.mime} omitted]") } }
+        return std.text.join(lines, "\n")
+    }
+    if level >= 3 { return "" }
+    let results: Vec<str> = []
+    for p in m.pieces {
+        match p {
+            .Text { text } => if !text.is_empty() { lines.push("[Assistant]: $text") },
+            .Thought { .. } => {},
+            .Tool { name, args, state, text, error, files, .. } => {
+                lines.push("[Assistant tool call]: $name(${if level >= 2 { both_ends(args) } else { args.clone() }})")
+                let label = if state == .Done { "Tool result" } else { "Tool error" }
+                let said = if state == .Done { result_text(text, files) } else if error.is_empty() { text.clone() } else { error.clone() }
+                results.push(if level >= 2 { "[$label omitted]" } else { "[$label]: ${if level >= 1 { both_ends(said) } else { said }}" })
+            },
+        }
+    }
+    for x in results { lines.push(x.clone()) }
+    std.text.join(lines, "\n")
+}
+
+/// A conversation as text of at most `room` tokens. The oldest exchanges are cut first, and none further than it takes. A
+/// person's words and what follows them are one exchange. Nothing when even that does not fit.
+pub fn transcript(messages: Vec<Saved>, room: u64) -> Option<str> {
+    let parts: Vec<Vec<str>> = []
+    let before = recent_before(messages)
+    if !before.is_empty() { parts.push([before.clone(), before.clone(), before.clone(), before, ""]) }
+    let open = false
+    for i in 0..messages.len() {
+        let m = messages[i]
+        if m.kind is .Compaction | .Idle || (m.kind == .Shell && is_reported(messages, i)) { continue }
+        if m.kind != .Assistant || !open {
+            let none: Vec<str> = ["", "", "", "", ""]
+            parts.push(none)
+            open = true
+        }
+        let last = parts.len() - 1
+        for level in 0..LEVELS {
+            let text = transcript_text(m, level)
+            if text.is_empty() { continue }
+            if !parts[last][level].is_empty() { parts[last][level].push("\n") }
+            parts[last][level].push(text)
+        }
+    }
+    parts.retain { x => !x[0].is_empty() }
+    if parts.is_empty() { return .None }
+    let size = [[if text.is_empty() { 0 } else { token_guess(text) + 1 } for text in x] for x in parts]
+    let most = minus_or_zero(room, token_guess(omitted_note(parts.len())))
+    let levels: Vec<u64> = [0 for _ in 0..parts.len()]
+    let sum: u64 = 0
+    for x in size { sum += x[0] }
+    for level in 1..LEVELS {
+        for i in 0..parts.len() {
+            if sum <= most { break }
+            // The newest one is what a summary needs the most.
+            if i == parts.len() - 1 && parts[i][level].is_empty() { continue }
+            sum = sum + size[i][level] - size[i][levels[i]]
+            levels[i] = level
+        }
+    }
+    if sum > most { return .None }
+    let (gone, kept) = (0u64, Vec.new<str>())
+    for i in 0..parts.len() { if parts[i][levels[i]].is_empty() { gone += 1 } else { kept.push(parts[i][levels[i]].clone()) } }
+    .Some("${if gone == 0 { "" } else { omitted_note(gone) }}${std.text.join(kept, "\n\n")}")
+}
+
+priv fn omitted_note(n: u64) -> str { "[$n older ${if n == 1 { "exchange" } else { "exchanges" }} omitted]\n\n" }
+
+// --- Asking for it ---
+
+/// Why there is no summary.
+priv enum NoSummary {
+    Refused { error: ModelError }
+    /// The model answered, but not with one.
+    Unfit { kind: str, message: str }
+}
+
+/// Replaces the conversation so far with a summary. `inbox` is the request's ID when a person asked. `over` is whether
+/// the provider just found the conversation too long. A failure is reported, and ends the turn unless a person asked.
+pub fn Hub.compact(h: Hub, mut r: Run, inbox: str, over: bool) needs { Io, Parts } fails { Halt } {
+    let asked = !inbox.is_empty()
+    let reason = if asked { "manual" } else { "auto" }
+    let input = if asked { ",\"inputID\":${ocb.quote(inbox)}" } else { "" }
+    let head = "{\"sessionID\":${ocb.quote(r.sid)},\"reason\":\"$reason\""
+    h.emit("session.compaction.started", r.place.root, r.sid, "$head$input}")
+    let end: Option<Halt> = .None
+    let done = Saved { id: if asked { inbox.clone() } else { Parts.new_id("msg") }, kind: .Compaction, created: now_ms() }
+    try {
+        h.summarize(mut r, mut done, over)?
+        h.save(r, done)?
+        r.used = r.used.plus(done.tokens, done.cost)
+        h.tell_used(r)
+        h.emit("session.compaction.ended", r.place.root, r.sid, "$head,\"model\":${model_json(done.provider, done.model)},\"text\":${ocb.quote(done.text)},\"cost\":${ocb.money_json(done.cost)},\"tokens\":${tokens_json(done.tokens)}}")
+        r.messages = [done.clone()]
+        // What stood in it about the project is told anew, as it is now.
+        r.system = ""
+    } catch { e => { end = .Some(e) } }
+    let .Some(why) = end else { return }
+    let (kind, message) = match why { .Stopped => ("aborted", "Compaction cancelled"), .Failed { kind, message, .. } => (kind.clone(), message.clone()) }
+    let error = error_json(kind, message)
+    // That it failed, why, and what it took stays in the session, as in OpenCode. It stands for nothing.
+    done = Saved { error: message, text: "", note: "", pieces: [], completed: now_ms(), ..done }
+    h.save(r, done) ?? ()
+    r.used = r.used.plus(done.tokens, done.cost)
+    h.tell_used(r)
+    h.emit("session.compaction.failed", r.place.root, r.sid, "$head,\"error\":$error$input}")
+    if !asked || why == .Stopped { fail why }
+}
+
+/// The session's model and provider, or those that the settings give to summaries, and the size that a request for one aims at.
+fn Hub.summarizer(h: Hub, r: Run, own: SessionInfo, own_p: Provider, buffer: str) -> (SessionInfo, Provider, u64) needs { Io } {
+    let (info, p) = (own.clone(), own_p.clone())
+    if h.lent_model(r.place.root, "compaction", h.slots[r.slot].stop) is .Some((lender, model)) {
+        info.provider = lender.id.clone()
+        info.model = model.clone()
+        info.variant = ""
+        p = lender
+    }
+    let m = h.model(info.provider, info.model)
+    let most = ceiling_of(m, buffer) ?? ceiling_of(ModelInfo { context: USUAL_WINDOW, ..m }, buffer) ?? USUAL_WINDOW
+    (info, p, most)
+}
+
+/// Makes `m` the summary. When it fails, `m` still has what was spent.
+fn Hub.summarize(h: Hub, mut r: Run, mut m: Saved, over: bool) needs { Io, Parts } fails { Halt } {
+    let small = h.small_for(r.place.root)
+    let .Some(start) = recent_start(r.messages, small.keep) else { fail Halt.Failed { kind: "compaction.unavailable", message: "Nothing to compact yet" } }
+    let (own, own_p) = h.engaged(r)?
+    let size = h.whole_size(r, own)
+    let (info, p, most) = h.summarizer(r, own, own_p, small.buffer)
+    if over { most = std.num.min(most, size * SHRINKS[0] / 100) }
+    if h.take_ahead(r, most) is .Some(x) {
+        m = Saved { id: m.id.clone(), created: m.created, completed: now_ms(), ..x.clone() }
+        return
+    }
+    if h.slots[r.slot].stopped() { fail Halt.Stopped }
+    m = Saved { agent: info.agent.clone(), provider: info.provider.clone(), model: info.model.clone(), variant: info.variant.clone(), ..m }
+    let prompt = summary_prompt_for(r.messages)
+    let overhead = token_guess(prompt) + token_guess(SUMMARY_NUDGE)
+    let aim = minus_or_zero(most, overhead)
+    let model = h.model(info.provider, info.model)
+    // The whole conversation goes out as it is as long as the window has room for a summary behind it: then the
+    // provider has read it before, and takes less for it.
+    let room = minus_or_zero(window_of(model), if model.output == 0 { ROOM_LEAST } else { std.num.min(ROOM_LEAST, model.output) })
+    let fit = if over { aim } else { minus_or_zero(std.num.max(most, room), overhead) }
+    let (as_text, refusals, refused) = (over, 0u64, 0u64)
+    let tries = Tries {}
+    while true {
+        // The conversation, or what comes before the messages that stay, or that as text.
+        let sent = 0u64
+        let call = if !as_text && size <= fit {
+            sent = size
+            h.model_call(mut r, info, prompt)
+        } else {
+            let old = if start == 0 { r.messages.clone() } else { r.messages.slice(0, start) }
+            let part = Run { messages: old, sid: r.sid.clone(), slot: r.slot, place: r.place.clone(), system: r.system.clone(), head: r.head, system_for: r.system_for.clone() }
+            sent = h.whole_size(part, info)
+            if !as_text && sent <= aim { h.model_call(mut part, info, prompt) } else {
+                let before = (part.system.len() + if has_summary(part.messages[0]) { part.messages[0].text.len() } else { 0 }) / 4
+                let text = transcript(part.messages, minus_or_zero(aim, before))
+                // Limits and guesses can be wrong: what cannot be cut enough is sent all the same, once.
+                if text.is_none() && refusals == 0 && as_text { text = transcript(part.messages, MAX_COUNT) }
+                match text {
+                    .Some(t) => { as_text = true; sent = before + token_guess(t); h.text_call(mut part, info, t, prompt) },
+                    .None => {
+                        if refusals > 0 { fail Halt.Failed { kind: "compaction.failed", message: "The compaction request cannot be reduced further without losing the latest exchange or checkpoint" } }
+                        h.model_call(mut part, info, prompt)
+                    },
+                }
+            }
+        }
+        let fault = h.hear_summary(r, mut m, p, call, mut tries, true)
+        // Half a summary would lose the other half of the conversation.
+        if h.slots[r.slot].stopped() { fail Halt.Stopped }
+        match fault {
+            .None => break,
+            .Some(.Unfit { kind, message }) => fail Halt.Failed { kind: kind.clone(), message: message.clone() },
+            .Some(.Refused { error }) => {
+                if !is_too_long(error) { fail Halt.Failed { kind: error_kind(error), message: error.message.clone() } }
+                // That is about bytes, which are mostly pictures. A text has none.
+                if error.status == 413 && !as_text { as_text = true; continue }
+                if refusals >= SHRINKS.len() { fail Halt.Failed { kind: error_kind(error), message: error.message.clone() } }
+                if refused == 0 { refused = sent }
+                as_text = true
+                aim = refused * SHRINKS[refusals] / 100
+                refusals += 1
+            },
+        }
+    }
+    if start < r.messages.len() { m.keep_recent(r.messages, start) }
+    m.completed = now_ms()
+}
+
+/// Puts the messages from one on beside a summary.
+fn Saved.keep_recent(mut m: Saved, messages: Vec<Saved>, from: u64) {
+    m.note = messages[from].id.clone()
+    m.pieces = [.Text { text: recent_from(messages, from) }]
+}
+
+priv fn summary_prompt_for(messages: Vec<Saved>) -> str {
+    let first = has_summary(messages[0])
+    summary_prompt(first, first && messages[0].text.contains("## Additional Context"))
+}
+
+/// A request with a conversation as one text. Tools have no place in it: a summary needs none.
+fn Hub.text_call(h: Hub, mut r: Run, info: SessionInfo, text: str, extra: str) -> ModelCall needs { Io, Parts } {
+    let first: Vec<Saved> = []
+    if has_summary(r.messages[0]) { first.push(Saved { pieces: [], note: "", ..r.messages[0].clone() }) }
+    first.push(Saved { id: "", kind: .User, text: text.clone() })
+    r.messages = first
+    let call = h.model_call(mut r, info, extra)
+    call.tools = []
+    call
+}
+
+/// Asks for a summary, and once more when what came does not look like one. `aloud` is whether the screen may show it while it
+/// is written.
+fn Hub.hear_summary(h: Hub, r: Run, mut m: Saved, p: Provider, move call: ModelCall, mut tries: Tries, aloud: bool) -> Option<NoSummary> needs { Io, Parts } {
+    for again in 0..2 {
+        if again == 1 {
+            let n = call.turns.len()
+            call.turns[n - 1].blocks.push(.Text { text: SUMMARY_NUDGE })
+        }
+        // What a reply took is counted, whatever became of it.
+        let part = Saved { id: "", kind: .Compaction, provider: m.provider.clone(), model: m.model.clone() }
+        let fault: Option<ModelError> = .None
+        try {
+            h.stream(r, .None, p, call, mut tries, { d =>
+                if d is .Text { text } {
+                    part.text.push(text)
+                    if aloud { h.emit("session.compaction.delta", r.place.root, r.sid, "{\"sessionID\":${ocb.quote(r.sid)},\"text\":${ocb.quote(text)}}") }
+                }
+                if d is .Usage { tokens } { part.tokens = part.tokens.latest(tokens) }
+                if d is .Finish { reason } { part.finish = reason }
+            })?
+        } catch { e => { fault = .Some(e) } }
+        h.price(p, mut part)
+        let sum = (Used { tokens: m.tokens, cost: m.cost }).plus(part.tokens, part.cost)
+        m.tokens = sum.tokens
+        m.cost = sum.cost
+        if fault is .Some(e) { return .Some(.Refused { error: e.clone() }) }
+        if part.finish == .Length { return .Some(.Unfit { kind: "compaction.failed", message: "Compaction summary reached the output token limit" }) }
+        if part.finish == .Filtered { return .Some(.Unfit { kind: "provider.content-filter", message: "Compaction summary was blocked by the provider" }) }
+        m.finish = part.finish
+        m.text = std.mem.take(mut part.text)
+        if is_filled(m.text) || h.slots[r.slot].stopped() { return .None }
+    }
+    .Some(.Unfit { kind: "compaction.failed", message: if m.text.trim().is_empty() { "Compaction produced no summary" } else { "Compaction summary did not match the required template" } })
+}
+
+// --- A summary ahead of its need ---
+
+/// What `Hub.keep_cost` notes for one that was paid for and not used.
+priv const UNUSED_SUMMARY: str = "compaction"
+
+/// A summary of all that came before one message, held until it is needed.
+pub struct Ahead {
+    pub sid: str
+    /// The first message of the conversation it was made from, and the first one that it says nothing about.
+    first: str
+    until: str
+    /// The most tokens of messages since then that it can still be used with.
+    limit: u64
+    /// How many failed since the last time that one was used, and whether this one did.
+    failures: u64 = 0
+    failed: bool = false
+    done: Option<Saved> = .None
+    /// What the task that writes it needs. It takes this away.
+    work: Option<AheadWork> = .None
+}
+
+priv struct AheadWork { root: str, provider: Provider, call: ModelCall, to: Saved }
+
+/// The name that the writing task has among those that run beside the engine.
+priv fn ahead_name(sid: str, until: str) -> str { "summary $sid $until" }
+
+fn Ahead.is_writing(a: Ahead) -> bool { a.done.is_none() && !a.failed }
+
+/// The place of the first message that a held summary says nothing about. Nothing when the conversation is not the one it
+/// was made from any more.
+fn Ahead.place_in(a: Ahead, messages: Vec<Saved>) -> Option<u64> {
+    if messages.is_empty() || messages[0].id != a.first { return .None }
+    messages.find_index({ m => m.id == a.until })
+}
+
+/// The last reply that a provider counted and that is whole.
+priv fn last_counted(messages: Vec<Saved>, provider: str) -> Option<u64> {
+    for back in 1..messages.len() + 1 {
+        let m = messages[messages.len() - back]
+        if m.kind == .Assistant && m.error.is_empty() && m.provider == provider && m.tokens.prompt() > 0 { return .Some(messages.len() - back) }
+    }
+    .None
+}
+
+/// Begins a summary when the conversation comes near the size where one is needed. Nobody waits for it.
+fn Hub.write_ahead(h: Hub, mut r: Run, info: SessionInfo, p: Provider) needs { Io, Parts } {
+    let small = h.small_for(r.place.root)
+    if !small.compact_auto || !small.compact_ahead { return }
+    let .Some(most) = ceiling_of(h.model(info.provider, info.model), small.buffer) else { return }
+    let begun: u64 = 0
+    for m in r.messages { if m.kind == .Assistant && m.error.is_empty() && m.provider == info.provider && m.tokens.prompt() > 0 { begun = m.tokens.prompt(); break } }
+    if h.whole_size(r, info) < most - std.num.min(AHEAD, minus_or_zero(most, begun) / 2) { return }
+    let .Some(at) = last_counted(r.messages, info.provider) else { return }
+    if at == 0 || recent_from(r.messages, 0).is_empty() { return }
+    let until = r.messages[at].id.clone()
+    let failures: u64 = 0
+    let stays = h.state.with { mut s =>
+        let i = s.ahead.find_index({ a => a.sid == r.sid }) ?? return false
+        let a = s.ahead[i]
+        failures = a.failures
+        let .Some(place) = a.place_in(r.messages) else { return false }
+        a.until == until || failures >= AHEAD_FAILURES || (!a.failed && token_guess(recent_from(r.messages, place)) <= a.limit)
+    }
+    if stays { return }
+    h.keep_cost(r.sid, UNUSED_SUMMARY, h.drop_ahead(r.sid, false))
+    let last = r.messages[at].clone()
+    if last.model != info.model || last.variant != info.variant || now_ms() > last.created + AHEAD_MS { return }
+    // Nothing but a summary comes before it.
+    if recent_from(r.messages.slice(0, at), 0).is_empty() { return }
+    let (who, lender, size) = h.summarizer(r, info, p, small.buffer)
+    let part = Run { messages: r.messages.slice(0, at), sid: r.sid.clone(), slot: r.slot, place: r.place.clone(), system: r.system.clone(), head: r.head, system_for: r.system_for.clone() }
+    let call = h.model_call(mut part, who, summary_prompt_for(part.messages))
+    let to = Saved { id: "", kind: .Compaction, agent: who.agent.clone(), provider: who.provider.clone(), model: who.model.clone(), variant: who.variant.clone() }
+    let name = ahead_name(r.sid, until)
+    if h.open_partner(name).is_none() { return }
+    let first = r.messages[0].id.clone()
+    h.state.with { mut s => s.ahead.push(Ahead { sid: r.sid.clone(), first, until, limit: size * AHEAD_TAIL / 100, failures, work: .Some(AheadWork { root: r.place.root.clone(), provider: lender, call, to }) }) }
+    if !h.later(.Ahead { sid: r.sid.clone(), until: r.messages[at].id.clone() }) { h.partner_over(name) }
+}
+
+/// Writes a summary that was begun ahead of its need.
+@cold
+fn Hub.run_ahead(h: Hub, sid: str, until: str) needs { Io, Parts } {
+    let name = ahead_name(sid, until)
+    defer h.partner_over(name)
+    let .Some(slot) = h.partner_slot(name) else { return }
+    let work: Option<AheadWork> = h.state.with { mut s =>
+        for a in mut s.ahead { if a.sid == sid && a.until == until { return std.mem.take(mut a.work) } }
+        .None
+    }
+    let .Some(AheadWork { root, provider, call, to }) = move work else { return }
+    let r = Run { sid: sid.clone(), slot, place: Place { root, ..h.setup.place.clone() } }
+    let m = to
+    let fault = h.hear_summary(r, mut m, provider, call, mut (Tries {}), false)
+    let stopped = h.slots[slot].stopped()
+    let held = h.state.with { mut s =>
+        for a in mut s.ahead {
+            if a.sid != sid || a.until != until { continue }
+            if fault.is_some() || stopped { a.failed = true; a.failures += 1 } else { a.done = .Some(m.clone()); return true }
+        }
+        false
+    }
+    if !held { h.keep_cost(sid, UNUSED_SUMMARY, m.cost) }
+}
+
+/// Lets go of the summary that is held for a session, and stops it when it is still being written. With `unless_done`
+/// one that is ready stays: it costs nothing more. Gives what a finished one had cost, which nobody has counted yet.
+pub fn Hub.drop_ahead(h: Hub, sid: str, unless_done: bool) -> u64 {
+    let lost: u64 = 0
+    let names: Vec<str> = h.state.with { mut s =>
+        let out = [ahead_name(sid, a.until) for a in s.ahead if a.sid == sid && a.is_writing()]
+        if !unless_done { for a in s.ahead { if a.sid == sid && a.done is .Some(m) { lost += m.cost } } }
+        s.ahead.retain { a => a.sid != sid || (unless_done && !a.is_writing()) }
+        out
+    }
+    for name in names { h.stop_partner(name) }
+    lost
+}
+
+/// The summary that is held for a session, with all that came since beside it. Waits for one that is still being
+/// written. Nothing when there is none, or when it is of no use any more.
+fn Hub.take_ahead(h: Hub, r: Run, most: u64) -> Option<Saved> needs { Io, Parts } {
+    let at: Option<u64> = h.state.with { mut s =>
+        let i = s.ahead.find_index({ a => a.sid == r.sid }) ?? return .None
+        s.ahead[i].place_in(r.messages)
+    }
+    let .Some(i) = at else { h.keep_cost(r.sid, UNUSED_SUMMARY, h.drop_ahead(r.sid, false)); return .None }
+    let recent = recent_from(r.messages, i)
+    if token_guess(recent) > most * AHEAD_TAIL / 100 { h.keep_cost(r.sid, UNUSED_SUMMARY, h.drop_ahead(r.sid, false)); return .None }
+    while h.state.with({ mut s => s.ahead.any({ a => a.sid == r.sid && a.is_writing() }) }) && !h.slots[r.slot].stopped() { h.slots[r.slot].wait(50) }
+    let done: Option<Saved> = h.state.with { mut s =>
+        for a in mut s.ahead { if a.sid == r.sid { return std.mem.take(mut a.done) } }
+        .None
+    }
+    let _ = h.drop_ahead(r.sid, false)
+    let .Some(m) = move done else { return .None }
+    m.keep_recent(r.messages, i)
+    .Some(m)
+}
+
+/// The start and the end of a text that is longer than `max` bytes.
+priv fn clipped(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let head = text.floor_char_boundary(max / 2)
+    let tail = text.floor_char_boundary(text.len() - max / 2)
+    "${text[..head]}\n[… ${tail - head} bytes left out …]\n${text[tail..]}"
+}

@@ -1,0 +1,149 @@
+namespace jarvis
+
+// What the user does with agents: speak to them, stop, freeze and thaw them.
+
+/// Makes a session for an agent and tells the engine what it is told and offered.
+pub fn Core.open_session(mut c: Core, i: u64) needs { World } {
+    c.give_profile(i)
+    let a = c.agents[i]
+    let body = "{\"id\":${q(a.sid)},\"title\":${q(a.name)},\"agent\":\"build\",\"location\":{\"directory\":${q(a.workspace)}}}"
+    c.call("post", "/api/session", body, .Nothing)
+    c.store_agent(i)
+}
+
+pub fn Core.give_profile(c: Core, i: u64) { c.helm.set_profile(engine.Profile { sid: c.agents[i].sid.clone(), system: c.agents[i].system.clone(), tools: tools_of(!c.agents[i].is_main()) }) }
+
+pub fn new_sid() -> str needs { World } { "ses_${wall_ms()}${std.text.to_hex(std.sys.Random.bytes(6) ?? [])}" }
+
+pub fn Core.system_for(c: Core, helper: bool, workspace: str) -> str needs { World } {
+    system_text(helper, Setting { workspace: workspace.clone(), system: if std.os.linux() { "Linux" } else { "macOS" }, date: "${weekday()}, ${today()}", core: read_or_empty("${c.dir}/memory/core.md"), connected: [] })
+}
+
+/// Begins a new conversation of `main`. The old one stays with the engine's sessions.
+pub fn Core.new_main(mut c: Core) needs { World } {
+    let workspace = c.set.text("workspace")
+    let fresh = Agent { id: "main", sid: new_sid(), name: "Jarvis", workspace: workspace.clone(), system: c.system_for(false, workspace), last: wall_ms() }
+    if c.agent_at("main") is .Some(i) { c.agents[i] = fresh; c.open_session(i) } else { c.agents.push(fresh); c.open_session(c.agents.len() - 1) }
+}
+
+/// Whether the talk with `main` should begin anew before the next words.
+priv fn Core.is_stale(c: Core, i: u64) -> bool needs { World } {
+    let a = c.agents[i]
+    if !a.is_main() || a.busy { return false }
+    if a.ended || a.workspace != c.set.text("workspace") { return true }
+    if a.turns == 0 { return false }
+    if a.tokens > c.set.number("conversation.new_after_tokens") || (a.failed && a.why.contains("context")) { return true }
+    wall_ms() > a.last + c.set.number("conversation.new_after_hours") * 3_600_000
+}
+
+/// Hands words to an agent's session.
+pub fn Core.prompt(mut c: Core, i: u64, text: str) needs { World } {
+    c.agents[i].failed = false
+    c.agents[i].why = ""
+    c.agents[i].last = wall_ms()
+    if c.agents[i].doing == .Idle { c.agents[i].doing = .InLine }
+    c.agents[i].busy = true
+    c.store_agent(i)
+    let (id, sid) = (c.agents[i].id.clone(), c.agents[i].sid.clone())
+    c.call("post", "/api/session/$sid/prompt", "{\"text\":${q(text)}}", .Say { agent: id })
+}
+
+/// Words of the user for an agent.
+pub fn Core.say_to(mut c: Core, id: str, words: str) -> Result<(), str> needs { World } {
+    let text = words.trim()
+    if text.is_empty() { return .Err("there are no words") }
+    let .Some(i) = c.agent_at(id) else { return .Err("there is no agent $id") }
+    if c.asks.len() > 0 {
+        // The newest question is the one that was just heard.
+        let a = c.asks[c.asks.len() - 1]
+        let n = a.n
+        if a.understand(text) is .Some(d) { let _ = c.answer(n, d); return .Ok(()) }
+    }
+    if id == "main" { c.hush() }
+    if c.is_stale(i) { c.new_main() }
+    c.agents[i].words = true
+    c.agents[i].held = false
+    let sid = c.agents[i].sid.clone()
+    c.helm.hold(sid, false)
+    let (doing, was_busy) = (c.agents[i].doing, c.agents[i].busy)
+    c.prompt(i, text)
+    if !was_busy { return .Ok(()) }
+    if doing == .Asking {
+        // Its question is closed, and the model hears why.
+        let open = [a.n for a in c.asks if a.agent == id]
+        for n in open { let _ = c.answer(n, Decision { text: "they said something else instead" }) }
+    } else if doing == .Tool { c.agents[i].speaks_up = true; c.call("post", "/api/session/$sid/background", "", .Nothing) }
+    else { c.call("post", "/api/session/$sid/interrupt?resume=true", "", .Nothing) }
+    .Ok(())
+}
+
+/// Stops what is being generated and said. With `id`, ends that agent.
+pub fn Core.stop(mut c: Core, id: str) -> Result<(), str> needs { World } {
+    if id.is_empty() {
+        c.hush()
+        for i in 0..c.agents.len() {
+            if c.agents[i].is_main() { c.halt(i) } else if c.agents[i].busy && !c.agents[i].held { c.hold_agent(i, "you stopped it") }
+        }
+        return .Ok(())
+    }
+    let .Some(i) = c.agent_at(id) else { return .Err("there is no agent $id") }
+    if id == "main" { c.hush() }
+    c.halt(i)
+    c.agents[i].ended = true
+    c.agents[i].why = "ended by you"
+    .Ok(())
+}
+
+priv fn Core.halt(mut c: Core, i: u64) needs { World } {
+    let sid = c.agents[i].sid.clone()
+    for call in [a.call.clone() for a in c.asks if a.agent == c.agents[i].id] { c.drop_ask(call) }
+    if c.agents[i].busy { c.call("post", "/api/session/$sid/interrupt", "", .Nothing) }
+}
+
+/// Lets an agent stand still where it is. Its command goes on, and its result waits.
+pub fn Core.hold_agent(mut c: Core, i: u64, why: str) {
+    c.agents[i].held = true
+    c.agents[i].held_why = why.clone()
+    let sid = c.agents[i].sid.clone()
+    c.helm.hold(sid, true)
+    c.call("post", "/api/session/$sid/cut", "", .Nothing)
+}
+
+pub fn Core.freeze(mut c: Core, id: str) -> Result<(), str> needs { World } {
+    let .Some(i) = c.agent_at(id) else { return .Err("there is no agent $id") }
+    c.hold_agent(i, "frozen by you")
+    .Ok(())
+}
+
+pub fn Core.thaw(mut c: Core, id: str) -> Result<(), str> needs { World } {
+    let .Some(i) = c.agent_at(id) else { return .Err("there is no agent $id") }
+    let was = c.agents[i].held
+    c.agents[i].held = false
+    c.helm.hold(c.agents[i].sid, false)
+    if was && !c.agents[i].busy_here { c.go_on(i) }
+    .Ok(())
+}
+
+const RESTARTED: str = "[Mac] Jarvis was started anew. Go on where you were. A command that was at work may have run or not: check before you do it again."
+
+/// Has an agent go on whose work an earlier run left unfinished.
+pub fn Core.go_on(mut c: Core, i: u64) needs { World } {
+    c.agents[i].busy_here = true
+    c.prompt(i, RESTARTED)
+}
+
+/// Brings the agents of an earlier run back.
+pub fn Core.load_agents(mut c: Core) needs { World } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list("${c.dir}/agents")? {
+        if !e.name.ends_with(".json") { continue }
+        let a = agent_from(read_or_empty("${c.dir}/agents/${e.name}")) ?? continue
+        if "${a.id}.json" != e.name || (!a.busy && !a.is_main()) { std.sys.Fs.rename("${c.dir}/agents/${e.name}", "${c.dir}/agents/old/${wall_ms()}-${e.name}") ?? (); continue }
+        a.busy_here = !a.busy
+        c.agents.push(a)
+        let i = c.agents.len() - 1
+        c.give_profile(i)
+        if !c.agents[i].busy { continue }
+        if c.set.flag("resume") { c.go_on(i) } else { c.hold_agent(i, "Jarvis was started anew") }
+    }
+    if c.agent_at("main").is_none() { c.new_main() }
+}

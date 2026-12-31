@@ -1,0 +1,233 @@
+namespace engine
+
+// What git says about a project: its branch, and what changed.
+
+/// The project's own repository, asked without writing to it. Line endings and filters are the project's here, as
+/// `git status` has them.
+pub struct GitIn {
+    dir: str
+    env: Vec<str>
+    /// Options that keep it from running programs that the project's own `.git` names.
+    apart: Vec<str> = []
+    /// Why nothing is asked at all.
+    odd: str = ""
+}
+
+pub fn Hub.git_in(h: Hub, dir: str) -> GitIn needs { Io } {
+    let a = GitIn { dir: dir.clone(), env: git_env(h.setup.env) }
+    // Somebody who wants to be asked before a project runs something wants none of that. OpenCode has it run.
+    if h.settings_for(dir).trust == .Off { a } else { a.without_programs(std.text.parse_u64(h.setup.env.get("GIT_CONFIG_COUNT") ?? "0") ?? 0) }
+}
+
+/// Settings of git that name a program for some files.
+priv const GIT_PROGRAMS: str = "^(filter\\..*\\.(clean|smudge|process|required)|diff\\..*\\.(textconv|command))$"
+
+/// The same without the programs. `given` is how many settings the environment brings along already.
+@cold
+fn GitIn.without_programs(a: GitIn, given: u64) -> GitIn needs { Io } {
+    // Those of a worktree and of files that are included count, too. Each has a word before it that says whose it is.
+    let (code, said, _) = a.git(["config", "--show-scope", "-z", "--name-only", "--get-regexp", GIT_PROGRAMS])
+    let odd = if code > 1 { "The project's git settings cannot be read" } else { "" }
+    let words = (said.to_str() ?? { odd = "The project's git settings name a program in a way that cannot be read"; "" }).split("\0")
+    // As variables: a name can have a `=` in it. Nothing is fetched either, which can run a program.
+    let env = a.env.clone()
+    env.push("GIT_NO_LAZY_FETCH=1")
+    let n = given
+    for i in 0..words.len() / 2 {
+        if !(words[i * 2] is "local" | "worktree") { continue }
+        let k = words[i * 2 + 1]
+        env.push("GIT_CONFIG_KEY_$n=$k")
+        env.push("GIT_CONFIG_VALUE_$n=${if k.ends_with(".required") { "false" } else { "" }}")
+        n += 1
+    }
+    env.push("GIT_CONFIG_COUNT=$n")
+    GitIn { dir: a.dir.clone(), env, apart: ["-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false"], odd }
+}
+
+pub fn GitIn.git(a: GitIn, args: Vec<str>, most: u64 = GIT_MOST) -> (u64, std.bytes.Bytes, str) needs { Io } {
+    if !a.odd.is_empty() { return (128, std.bytes.Bytes.new(), a.odd.clone()) }
+    let words: Vec<str> = ["-c", "core.fsmonitor=false", "-c", "core.quotepath=false"]
+    words.append_cloned(a.apart)
+    words.append_cloned(args)
+    git_with(a.dir, words, [], a.env, most)
+}
+
+/// What git says in one line, or nothing when it fails.
+fn GitIn.line(a: GitIn, args: Vec<str>) -> str needs { Io } {
+    let (code, out, _) = a.git(args)
+    if code == 0 { (out.to_str() ?? "").trim().clone() } else { "" }
+}
+
+fn GitIn.lines(a: GitIn, args: Vec<str>) -> Vec<str> needs { Io } { [l.trim().clone() for l in a.line(args).split("\n") if !l.trim().is_empty()] }
+
+/// The folder that a call is about: `location[directory]`, or the one the program was started in.
+pub fn Hub.place_of(h: Hub, r: Route) -> str {
+    let dir = r.get("location[directory]")
+    if dir.is_empty() { h.setup.place.root.clone() } else { dir }
+}
+
+pub fn located(dir: str, data: str) -> (u16, str) { (200, "{\"location\":{\"directory\":${ocb.quote(dir)}},\"data\":$data}") }
+
+/// `/api/vcs`.
+@cold
+pub fn Hub.on_vcs(h: Hub, method: str, parts: Vec<str>, r: Route, body: std.json.Value, mut todo: Vec<Job>) -> (u16, str) needs { Io } fails { Refusal } {
+    if method != "get" || parts.len() > 1 { fail no_such(method, r) }
+    let dir = h.place_of(r)
+    let a = h.git_in(dir)
+    let p = project_of(dir)
+    let what = if parts.is_empty() { "" } else { parts[0].clone() }
+    if !(what is "" | "base" | "status" | "branch" | "diff") { fail no_such(method, r) }
+    // As for a folder without a repository in OpenCode.
+    if p.git.is_empty() { return located(dir, if what.is_empty() { "{\"branch\":{}}" } else if what == "base" { "null" } else { "[]" }) }
+    match what {
+        "" => {
+            let (now, usual) = (branch_of(p), a.usual_branch().0)
+            let out: Vec<str> = []
+            if !now.is_empty() { out.push("\"current\":${ocb.quote(now)}") }
+            if !usual.is_empty() { out.push("\"default\":${ocb.quote(usual)}") }
+            located(dir, "{\"provider\":\"git\",\"branch\":{${std.text.join(out, ",")}}}")
+        },
+        "base" => located(dir, a.review_base(branch_of(p))?),
+        "branch" => located(dir, list_json(a.branches(ocb.lower(r.get("search").trim()), std.text.parse_u64(r.get("limit")) ?? std.u64.MAX))),
+        "status" => {
+            let all = a.changed(h.setup.place.data, a.has_head(), "", 0, 1) catch { GitFault { text } => fail out_of_order(text) }
+            located(dir, "[${std.text.join(["{\"file\":${ocb.quote(f.file)},\"additions\":${f.additions},\"deletions\":${f.deletions},\"status\":\"${f.status}\"}" for f in all], ",")}]")
+        },
+        _ => {
+            let context = std.text.parse_u64(r.get("context")) ?? WHOLE_FILE
+            let mode = r.get("mode")
+            if !(mode is "working" | "branch" | "committed") { fail invalid("The mode must be working, branch or committed") }
+            let all = a.review(h.setup.place.data, mode, r.get("base"), context) catch { GitFault { text } => fail out_of_order(text) }
+            located(dir, changes_json(all))
+        },
+    }
+}
+
+// --- Branches ---
+
+fn GitIn.has_head(a: GitIn) -> bool needs { Io } { a.git(["rev-parse", "-q", "--verify", "HEAD"]).0 == 0 }
+
+/// The branch that others start from, and what git calls it: that of the remote, or the usual names.
+fn GitIn.usual_branch(a: GitIn) -> (str, str) needs { Io } {
+    let remotes = a.lines(["remote"])
+    let remote = if remotes.contains("origin") { "origin" } else if remotes.len() == 1 { remotes[0].clone() } else if remotes.contains("upstream") { "upstream" } else if remotes.is_empty() { "" } else { remotes[0].clone() }
+    if !remote.is_empty() {
+        let head = a.line(["symbolic-ref", "-q", "refs/remotes/$remote/HEAD"])
+        let start = "refs/remotes/$remote/"
+        if head.starts_with(start) && head.len() > start.len() { let name = head[start.len()..].clone(); return (name.clone(), "$remote/$name") }
+    }
+    let all = a.lines(["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"])
+    let usual = a.line(["config", "init.defaultBranch"])
+    for name in [usual, "main", "master"] { if !name.is_empty() && all.contains(name) { return (name.clone(), name.clone()) } }
+    ("", "")
+}
+
+/// Branches here and at remotes, the one with the newest commit first.
+fn GitIn.branches(a: GitIn, search: str, most: u64) -> Vec<str> needs { Io } {
+    let out: Vec<str> = []
+    // A name, a space, and what it stands for when it only stands for another.
+    for l in a.lines(["for-each-ref", "--sort=refname", "--sort=-committerdate", "--format=%(refname:lstrip=2) %(symref)", "refs/heads", "refs/remotes"]) {
+        if out.len() == most { break }
+        if !l.contains(" ") && (search.is_empty() || ocb.lower(l).contains(search)) { out.push(l.clone()) }
+    }
+    out
+}
+
+priv fn last_line(text: str) -> str { text[(text.rfind("\n") ?? return text.clone()) + 1..].clone() }
+
+/// A branch that a name stands for: its short name and its whole one.
+fn GitIn.named(a: GitIn, name: str) -> Option<(str, str)> needs { Io } {
+    if name == "HEAD" || name.ends_with("/HEAD") || name.starts_with("-") || name.skip_bytes(0, { b => b > ' ' && !(b is '~' | '^' | ':' | '@' | '{' | '}') }) < name.len() { return .None }
+    let whole = a.line(["rev-parse", "--symbolic-full-name", "--verify", "--end-of-options", name.clone()])
+    // Newer versions of git repeat the option.
+    let ref = last_line(whole)
+    if ref.starts_with("refs/heads/") { return .Some((ref[11..].clone(), ref)) }
+    if !ref.starts_with("refs/remotes/") || ref.ends_with("/HEAD") { return .None }
+    let end = ref.find_from("/", 13) ?? return .None
+    .Some((ref[end + 1..].clone(), ref))
+}
+
+/// What the branch was made from, when that is certain, as JSON.
+fn GitIn.review_base(a: GitIn, current: str) -> str needs { Io } fails { Refusal } {
+    if !a.has_head() { return "null" }
+    if current.is_empty() { fail out_of_order("Choose a review base") }
+    let history = a.lines(["reflog", "show", "--max-count=256", "--format=%H %gs", "refs/heads/$current"])
+    let mark = " branch: Created from "
+    if !history.any({ l => l.contains(" Branch: renamed ") }) {
+        for l in history {
+            let at = l.find(mark) ?? continue
+            let commit = l[..at].clone()
+            if a.named(l[at + mark.len()..].clone()) is .Some(b) && b.0 != current && is_object(commit) && a.is_before(commit, "HEAD") && a.is_before(commit, b.1) { return "{\"name\":${ocb.quote(b.0)},\"ref\":${ocb.quote(b.1)},\"source\":\"reflog\"}" }
+            break
+        }
+    }
+    let usual = a.usual_branch()
+    if usual.0.is_empty() || usual.0 != current { fail out_of_order("Choose a review base") }
+    let .Some(b) = a.named(usual.1) else { fail out_of_order("The default review base is unavailable") }
+    "{\"name\":${ocb.quote(usual.0)},\"ref\":${ocb.quote(b.1)},\"source\":\"default\"}"
+}
+
+fn GitIn.is_before(a: GitIn, commit: str, ref: str) -> bool needs { Io } { a.git(["merge-base", "--is-ancestor", commit.clone(), ref.clone()]).0 == 0 }
+
+// --- Changes ---
+
+/// What there is to review: what is not committed, what the branch has beside its base, or both.
+fn GitIn.review(a: GitIn, data: str, mode: str, base: str, context: u64) -> Vec<FileChange> needs { Io } fails { GitFault } {
+    let head = a.has_head()
+    if mode == "working" || (!head && mode == "branch") { return a.changed(data, head, "", context, MAX_PATCHES)? }
+    if !head { return [] }
+    let from = if base.is_empty() { a.usual_branch().1 } else { base }
+    if from.is_empty() { fail GitFault { text: "No review base available" } }
+    let commit = a.line(["rev-parse", "--verify", "--end-of-options", "$from^{commit}"])
+    let fork_point = if commit.is_empty() { "" } else { a.line(["merge-base", last_line(commit), "HEAD"]) }
+    if !is_object(fork_point) { fail GitFault { text: "No merge base available for $from" } }
+    if mode == "committed" { a.between([fork_point, "HEAD"], [], context, MAX_PATCHES)? } else { a.changed(data, true, fork_point, context, MAX_PATCHES)? }
+}
+
+/// What is on the disk against a commit, or against the last one when none is named: new files too, unless they are
+/// ignored. They are noted in an index of our own, so the project's stays as it is.
+fn GitIn.changed(a: GitIn, data: str, head: bool, commit: str, context: u64, most: u64) -> Vec<FileChange> needs { Io } fails { GitFault } {
+    let p = project_of(a.dir)
+    let (pid, seed) = std.sys.Fs.temp_seed("vcs")
+    let own = "$data/tmp/vcs-$pid-$seed"
+    std.sys.Fs.make_dir_all(own) catch { e => fail no_store(e) }
+    defer std.sys.Fs.remove_tree(own) ?? ()
+    let shared = git_file("${p.git}/commondir")
+    let objects = "${if shared.is_empty() { p.git.clone() } else { git_path(p.git, shared) }}/objects"
+    // Noting a file stores an empty object, which must not go to the project either.
+    let env = a.env.clone()
+    for w in ["GIT_INDEX_FILE=$own/index", "GIT_OBJECT_DIRECTORY=$own", "GIT_ALTERNATE_OBJECT_DIRECTORIES=${ocb.quote(objects)}"] { env.push(w.clone()) }
+    let b = GitIn { dir: a.dir.clone(), env, apart: a.apart.clone(), odd: a.odd.clone() }
+    let st: Option<std.sys.Stat> = (try std.sys.Fs.stat("${p.git}/index")).ok()
+    if st is .Some(x) {
+        std.sys.Fs.copy_file("${p.git}/index", "$own/index") catch { e => fail no_store(e) }
+        std.sys.Fs.set_times("$own/index", .Omit, .At { value: x.modified }) ?? ()
+        // Parts of an index can be in files beside it.
+        for e in std.sys.Fs.list(p.git) ?? [] { if e.name.starts_with("sharedindex.") { let _ = std.sys.Fs.copy_file("${p.git}/${e.name}", "$own/${e.name}") ?? 0 } }
+    }
+    let (_, list, _) = b.git(["ls-files", "--others", "--exclude-standard", "-z", "--", "."])
+    if !list.is_empty() {
+        let words = a.apart.clone()
+        for w in ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.splitIndex=false", "--literal-pathspecs", "add", "--intent-to-add", "--force", "--sparse", "--ignore-errors", "--pathspec-from-file=-", "--pathspec-file-nul"] { words.push(w.clone()) }
+        // Files that cannot be read are left out, and the others are there.
+        let _ = git_with(b.dir, words, list.view_of(), b.env)
+    }
+    let from = if !commit.is_empty() { commit.clone() } else if head { "HEAD" } else { b.line(["hash-object", "-t", "tree", "/dev/null"]) }
+    b.between([from], ["."], context, most)?
+}
+
+fn GitIn.between(a: GitIn, ends: Vec<str>, below: Vec<str>, context: u64, most: u64) -> Vec<FileChange> needs { Io } fails { GitFault } {
+    git_diffs(context, most, { how, limit =>
+        let args: Vec<str> = ["diff", "--no-ext-diff", "--no-renames"]
+        // To see whether a submodule has changes git would run what that one's own settings name.
+        if !a.apart.is_empty() { args.push("--no-textconv"); args.push("--ignore-submodules=dirty") }
+        args.append_cloned(how)
+        args.append_cloned(ends)
+        args.push("--")
+        args.append_cloned(if below.is_empty() { ["."] } else { below.clone() })
+        let (code, out, why) = a.git(args, limit)
+        if code == 129 { return (out, true) }
+        if code != 0 { fail GitFault { text: if why.is_empty() { "Unable to list Git changes" } else { ocb.fit(ocb.tidy(why), 300) } } }
+        (out, false)
+    })?
+}

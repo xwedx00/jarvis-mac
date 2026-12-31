@@ -1,0 +1,65 @@
+namespace jarvis
+
+priv fn moment(s: u64, free: u64, engine: u64, tools: Vec<(i32, u64)>) -> Readings {
+    let r = Readings { at: 1000 + s * 1000, available_mb: free, groups: [Group { pid: 1, mb: engine }] }
+    for t in tools { r.groups.push(Group { pid: t.0, mb: t.1 }) }
+    r
+}
+
+priv fn building(model: Load) -> Work { Work { model, engine: 1, wanted: true, tools: [Tool { pid: 7, name: "cargo build", kind: .Build }] } }
+
+/// All that is done in so many seconds in which nothing changes.
+priv fn quiet_seconds(mut g: Guard, from: u64, n: u64, free: u64, engine: u64, w: Work, l: Limits) -> Vec<Act> {
+    let out: Vec<Act> = []
+    for s in from..from + n { for a in decide(mut g, moment(s, free, engine, [(7, 500)]), w, l).acts { out.push(a.clone()) } }
+    out
+}
+
+test "nothing happens when there is enough of everything" {
+    let g = Guard { cache: 3264 }
+    assert quiet_seconds(mut g, 0, 600, 700, 5014, building(.Big), Limits {}).is_empty()
+}
+
+test "what the owner chose for the time of a build" {
+    let stop = Guard { cache: 3264 }
+    assert quiet_seconds(mut stop, 0, 8, 900, 5014, building(.Big), Limits { while_building: "stop" }) == [Act.Use(.None)]
+    let small = Guard { cache: 3264 }
+    assert quiet_seconds(mut small, 0, 8, 900, 5014, building(.Big), Limits { while_building: "small" }) == [Act.Use(.Small)]
+    let none = Guard { cache: 3264 }
+    assert quiet_seconds(mut none, 0, 8, 900, 5014, building(.Big), Limits { while_building: "small", has_small: false }).is_empty()
+    // The user's words are answered all the same.
+    let w = building(.None)
+    w.user_waits = true
+    assert quiet_seconds(mut stop, 9, 1, 5000, 0, w, Limits { while_building: "stop" }) == [Act.Calm(7), Act.Cache(260), Act.Use(.Big)]
+}
+
+test "switched off it undoes what it did" {
+    let g = Guard { cache: 260, rest: 50 }
+    let acts = quiet_seconds(mut g, 0, 12, 100, 2010, building(.Big), Limits {})
+    assert acts.contains(Act.Use(.None))
+    let paused = g.is_paused(7)
+    let back = quiet_seconds(mut g, 12, 2, 100, 2010, building(.Big), Limits { on: false })
+    assert paused == back.contains(Act.Resume(7)) && back.contains(Act.Cache(3264)) && back.contains(Act.Rest(0)) && !g.is_paused(7)
+}
+
+test "a server that is needed again, and a large start" {
+    let g = Guard { cache: 260 }
+    let w = Work { model: .Big, engine: 1, wanted: true, tools: [Tool { pid: 7, name: "vite", kind: .Server, idle_ms: 400_000 }] }
+    assert quiet_seconds(mut g, 0, 12, 450, 2010, w, Limits {}) == [Act.Pause(7)]
+    assert g.is_paused(7) && g.wake(7) && !g.wake(7)
+    let l = Limits {}
+    let h = Guard { cache: 3264 }
+    let r = moment(1, 700, 5014, [])
+    assert h.may_start(r, w, l, 300) == .Ok(true) && h.may_start(r, w, l, 1500) == .Ok(false)
+    let next = Work { model: .Big, engine: 1, next_mb: 1500 }
+    assert decide(mut h, r, next, l).acts.len() > 0 && h.cache <= 3264 - 1100
+    h.disk_low = true
+    assert h.may_start(r, w, l, 1500).is_err() && h.may_start(r, w, l, 100) == .Ok(true)
+}
+
+test "the settings of the guard" {
+    let s = Settings {}
+    let l = limits_of(s)
+    let m = Limits {}
+    assert l.on == m.on && l.target == m.target && l.critical == m.critical && l.least_cache == m.least_cache && l.most_cache == m.most_cache && l.server_idle_ms == m.server_idle_ms && l.disk_mb == m.disk_mb && l.while_building == m.while_building
+}

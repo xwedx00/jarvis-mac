@@ -1,0 +1,23 @@
+namespace jarvis
+
+priv fn read_all(text: str, size: u64) -> (u64, str, bool) {
+    let r = Reply {}
+    let body = std.bytes.Bytes.new()
+    let bytes = std.bytes.of_str(text)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + size, bytes.len())
+        r.feed(bytes.view_of()[at..end], mut body)
+        at = end
+    }
+    (r.status, std.text.from_utf8_lossy(body), r.is_done())
+}
+
+test "answers with a length, in chunks and until the end, cut anywhere" {
+    for size in 1..60u64 {
+        assert read_all("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloXX", size) == (200, "hello", true)
+        assert read_all("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\nA;x=1\r\nlo, world!\r\n0\r\n\r\n", size) == (200, "hello, world!", true)
+        assert read_all("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.0 500 Oh no\r\n\r\nbad", size) == (500, "bad", false)
+        assert read_all("HTTP/1.1 204 No Content\r\n\r\n", size) == (204, "", true)
+    }
+}

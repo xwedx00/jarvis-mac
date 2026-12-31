@@ -1,0 +1,88 @@
+namespace engine
+
+// What "Always allow" saved: patterns for a project, kept for good. They settle what would be asked, and never what
+// is forbidden.
+
+/// What an earlier version saved with other arguments than those that were allowed. Its other patterns were meant word
+/// for word, and `rm *` from there must not become every `rm`.
+priv const OPEN_ENDED: str = ",git diff *,git log *,git show *,git status *,ls *,blood build *,blood check *,blood lint *,blood test *,bun test *,cargo build *,cargo check *,cargo clippy *,cargo test *,go build *,go test *,go vet *,npm run build *,npm run lint *,npm run test *,npm run typecheck *,npm test *,pnpm test *,pytest *,swift build *,swift test *,yarn build *,yarn test *,"
+
+/// Whether a rule may be used as a pattern.
+priv fn SavedRule.counts(r: SavedRule) -> bool {
+    if !r.id.is_empty() || !(r.pattern.contains("*") || r.pattern.contains("?")) { return true }
+    if r.action != "shell" { return true }
+    OPEN_ENDED.contains(",${r.pattern},")
+}
+
+/// The ID of a rule. One of an earlier version gets one that is always the same.
+priv fn SavedRule.name(r: SavedRule) -> str { if r.id.is_empty() { "psv_${hash_of("${r.root}\0${r.action}\0${r.pattern}")[..24]}" } else { r.id.clone() } }
+
+/// Every rule there is, as it was saved.
+priv fn all_rules(data: str) -> Vec<SavedRule> needs { std.sys.Fs } {
+    let out: Vec<SavedRule> = []
+    for r in move load_log(rules_file(data)) { if r is .Rule(p) { out.push(p.clone()) } }
+    out
+}
+
+/// Whether a rule is for the project `p`. One of an earlier version is for the folder it was saved in.
+priv fn SavedRule.is_for(r: SavedRule, p: Project) -> bool { r.root == p.id || (r.id.is_empty() && r.root == p.root) }
+
+/// The rules for the project that a folder belongs to, as actions and patterns.
+pub fn saved_rules(data: str, root: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let p = project_of(root)
+    [(r.action.clone(), r.pattern.clone()) for r in all_rules(data) if r.is_for(p) && r.counts()]
+}
+
+/// Saves a rule for the project that a folder belongs to, unless it is there already.
+pub fn save_rule(data: str, root: str, action: str, pattern: str, id: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if saved_rules(data, root).contains((action.clone(), pattern.clone())) { return }
+    let rule = SavedRule { root: project_of(root).id, action: action.clone(), pattern: pattern.clone(), id: id.clone(), created: now_ms(), updated: now_ms() }
+    append_log(rules_file(data), log_line { mut w => write_log_rule(mut w, rule) }, true)?
+}
+
+/// Writes all rules anew, with what `change` makes of them, while no other copy of this program can add one.
+priv fn change_rules(data: str, change: (mut Vec<SavedRule>) -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = rules_file(data)
+    let fd = open_log_locked(path, false)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let rules = all_rules(data)
+    change(mut rules)
+    let w = std.json.Writer.new()
+    for r in rules { write_log_line(mut w) { mut w => write_log_rule(mut w, r) } }
+    write_private(path, w.finish_bytes().view_of())?
+}
+
+priv fn SavedRule.json(r: SavedRule) -> str {
+    "{\"id\":${ocb.quote(r.name())},\"projectID\":${ocb.quote(r.root)},\"action\":${ocb.quote(r.action)},\"resource\":${ocb.quote(r.pattern)},\"time\":{\"created\":${r.created},\"updated\":${r.updated}}}"
+}
+
+/// `/api/permission/saved`: the list, and for one of them `PATCH` and `DELETE`.
+pub fn Hub.on_saved_rules(h: Hub, method: str, parts: Vec<str>, r: Route, body: std.json.Value, mut todo: Vec<Job>) -> (u16, str) needs { Io } fails { Refusal } {
+    let data = h.setup.place.data.clone()
+    let rules = all_rules(data)
+    if parts.is_empty() {
+        if method != "get" { fail no_such(method, r) }
+        let project = project_of(h.setup.place.root)
+        let asked = r.get("projectID")
+        return wrapped("[${std.text.join([x.json() for x in rules if x.counts() && (if asked.is_empty() { x.is_for(project) } else { x.root == asked })], ",")}]")
+    }
+    let id = parts[0].clone()
+    if parts.len() > 1 || !(method is "patch" | "delete") { fail no_such(method, r) }
+    let .Some(i) = rules.find_index({ x => x.name() == id }) else {
+        // One that is gone already needs nothing done.
+        if method == "delete" { return NOTHING }
+        fail Refusal { status: 404, tag: "PermissionSavedNotFoundError", message: "Saved permission not found: $id", about: "\"id\":${ocb.quote(id)}," }
+    }
+    if method == "delete" {
+        try { change_rules(data, { mut all => all.retain { x => x.name() != id } })? } catch { e => fail unsaved(e) }
+        return NOTHING
+    }
+    let old = rules[i].clone()
+    let (action, pattern) = (ocb.text_at(body, "action"), ocb.text_at(body, "resource"))
+    let new = SavedRule { action: if action.is_empty() { old.action.clone() } else { action }, pattern: if pattern.is_empty() { old.pattern.clone() } else { pattern }, id: id.clone(), updated: now_ms(), ..old.clone() }
+    if rules.any({ x => x.name() != id && x.root == new.root && x.action == new.action && x.pattern == new.pattern }) {
+        fail Refusal { status: 409, tag: "ConflictError", message: "Saved permission already exists: ${new.action} ${new.pattern}" }
+    }
+    try { change_rules(data, { mut all => for x in mut all { if x.name() == id { x = new.clone() } } })? } catch { e => fail unsaved(e) }
+    wrapped(new.json())
+}

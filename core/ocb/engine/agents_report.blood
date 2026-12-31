@@ -1,0 +1,342 @@
+namespace engine
+
+// How a subagent's work gets back to the session that started it, and how the sessions below another
+// one are stopped and deleted.
+//
+// A report must not get lost, whenever this program ends. So it is on disk, among the parent's queued
+// prompts, before the subagent starts, saying that the program was closed too early. Nobody delivers
+// it while this program runs. Once the subagent is done, its real report takes that one's place, still
+// before anyone hears that it is done. The report then goes to the parent in the same moment in which
+// the subagent stops counting as working, so nobody ever sees both of them idle with a report between
+// them. After a crash the next prompt in the parent's session brings along whichever report is there.
+
+/// What is kept about subagents while this runs. It lives in `State`, so look at it under the lock.
+pub struct AgentState {
+    owed: Vec<Owed> = []
+    /// Sessions that a report has woken and that have no task yet, each with its slot.
+    woken: Vec<(str, u64)> = []
+}
+
+/// The report that a session owes to the one that started it.
+pub struct Owed {
+    child: str
+    parent: str
+    /// The report's ID, under which it is on disk from the start. Empty when nothing was put there.
+    id: str
+    /// What it is about, for the person.
+    about: str
+    since: u64
+    /// The last words of turns that ended while subagents of its own were still at work.
+    said: Vec<str> = []
+    /// Whether it has nothing to do but wait for those.
+    held: bool = false
+    /// Whether it was stopped together with the parent, which must not be woken by that.
+    quiet: bool = false
+    /// The report once the session is done, and the news of it for the screen.
+    ready: Option<(Saved, Out)> = .None
+}
+
+priv const NO_TEXT: str = "Subagent completed without a text response."
+priv const CUT_SHORT: str = "The program was closed before this subagent was done. To have it go on from where it was, call subagent again with this sessionID."
+
+/// The report, as the model reads it in OpenCode's words. `body` cannot end it early.
+fn Owed.report(o: Owed, state: str, body: str) -> Saved needs { std.sys.Clock } {
+    let safe = body.replace("</background-result", "&lt;/background-result")
+    let about = if o.about.is_empty() { "Subagent" } else { o.about.replace("\"", "'") }
+    let text = "<background-result kind=\"subagent\" sessionID=\"${o.child}\" state=\"$state\" description=\"$about\">\n$safe\n</background-result>"
+    Saved { id: o.id.clone(), kind: .Report, text, about: o.about.clone(), created: now_ms() }
+}
+
+priv fn State.owes(s: State, child: str) -> Option<u64> { s.agents.owed.find_index({ o => o.child == child }) }
+priv fn State.works(s: State, sid: str) -> bool { s.lives.any({ l => l.sid == sid }) }
+
+/// Whether `sid` stands below `top`. Every session that has worked since the start knows its parents.
+fn State.is_below(s: State, sid: str, top: str) -> bool {
+    let at = sid.clone()
+    for _ in 0..32 {
+        let up = ""
+        for i in s.infos { if i.id == at { up = i.parent.clone() } }
+        if up.is_empty() { return false }
+        if up == top { return true }
+        at = up
+    }
+    false
+}
+
+/// The sessions below `top` that work, or that still owe a report.
+priv fn State.busy_below(s: State, top: str) -> Vec<str> {
+    let out = [l.sid.clone() for l in s.lives if s.is_below(l.sid, top)]
+    for o in s.agents.owed { if !out.contains(o.child) && s.is_below(o.child, top) { out.push(o.child.clone()) } }
+    out
+}
+
+/// Whether something is still to come from below `sid`. What was stopped or deleted sends nothing.
+priv fn State.awaits(s: State, sid: str) -> bool {
+    for id in s.busy_below(sid) {
+        if s.owes(id) is .Some(i) && s.agents.owed[i].quiet { continue }
+        if !s.lives.any({ l => l.sid == id && l.gone }) { return true }
+    }
+    // The end of a command in the background wakes a session again.
+    s.has_commands(sid)
+}
+
+/// Forgets what a session owes. Its report stays on disk as it is.
+priv fn State.settle_owed(mut s: State, child: str) {
+    let .Some(i) = s.owes(child) else { return }
+    let id = s.agents.owed[i].id.clone()
+    if !id.is_empty() { s.arriving.retain({ a => a != id }) }
+    let _ = std.Vec.remove(mut s.agents.owed, i) ?? return
+}
+
+// --- A report's way ---
+
+/// Puts a report on disk for a session that is about to start: the one that holds if this program does
+/// not live to see it done. A session that is at work already owes one.
+fn Hub.promise(h: Hub, info: SessionInfo, about: str) needs { Io, Parts } fails { std.sys.IoError } {
+    let o = Owed { child: info.id.clone(), parent: info.parent.clone(), id: Parts.new_id("msg"), about: about.clone(), since: now_ms() }
+    let new = h.state.with { mut s =>
+        // It was stopped a moment ago, and now has something to do again.
+        if s.owes(info.id) is .Some(i) {
+            s.agents.owed[i].quiet = false
+            if !s.agents.owed[i].id.is_empty() { return false }
+            s.settle_owed(info.id)
+        }
+        s.agents.owed.push(o.clone())
+        s.arriving.push(o.id.clone())
+        true
+    }
+    if !new { return }
+    try { h.save_report(o, o.report("cancelled", CUT_SHORT))? }
+    catch { e => { h.state.with { mut s => s.settle_owed(info.id) }; fail e } }
+}
+
+fn Hub.save_report(h: Hub, o: Owed, said: Saved) needs { Io, Parts } fails { std.sys.IoError } {
+    Parts.save_queued(h.setup.place.data, o.parent, Queued { prompt: said.clone(), pid: std.sys.Process.pid().to_u64() })?
+}
+
+/// A session that was promised could not be started. The report that is on disk says so.
+fn Hub.call_off(h: Hub, info: SessionInfo, why: str) needs { Io, Parts } {
+    let owed: Option<Owed> = h.state.with { mut s => if s.owes(info.id) is .Some(i) && !s.works(info.id) { .Some(s.agents.owed[i].clone()) } else { .None } }
+    let .Some(o) = owed else { return }
+    // When this fails too, the model has heard why from the call itself.
+    h.save_report(o, o.report("error", why)) ?? ()
+    h.state.with { mut s => s.settle_owed(info.id) }
+}
+
+/// Called when a session has nothing left to do, before anyone hears of that: saves its report for the
+/// session that started it. One that a person talked to directly reports too, as in OpenCode.
+pub fn Hub.keep_report(h: Hub, r: Run, end: Option<Halt>) needs { Io, Parts } {
+    let .Some(info) = h.info(r.sid) else { return }
+    if info.parent.is_empty() { return }
+    // The program is closing, and what is on disk says so.
+    let quiet = h.state.with { mut s => if s.owes(info.id) is .Some(i) { s.agents.owed[i].quiet } else { false } }
+    if end == .Some(.Stopped) && raised(h.quit) && !quiet { return }
+    // A session that could not even be read does not go on, whatever is queued for it.
+    h.write_report(info, end, if end.is_none() { h.last_words(r) } else { .None }, r.place.root.is_empty())
+}
+
+/// What a session said last, when its turn ended well. Nothing when it only did what needs no reply.
+fn Hub.last_words(h: Hub, r: Run) -> Option<str> needs { Parts } {
+    if r.steps == 0 { return .None }
+    let n = r.messages.len()
+    if n > 0 && r.messages[n - 1].kind == .Assistant { return last_reply(r.messages) }
+    // A summary has already taken the place of the reply.
+    last_reply((Parts.load(h.setup.place.data, r.sid)?).messages)
+}
+
+/// The text of the last reply, unless that failed.
+priv fn last_reply(messages: Vec<Saved>) -> Option<str> {
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        let m = messages[i]
+        if m.kind != .Assistant { continue }
+        if !m.error.is_empty() || m.completed == 0 { return .None }
+        return .Some(std.text.join([words_of(p) for p in m.pieces if !words_of(p).is_empty()], "\n\n"))
+    }
+    .None
+}
+
+/// Saves a report and makes it ready to be passed on. A session whose own subagents are still at work
+/// is not done: their reports wake it again. Nor is one that got something new to do, unless it is `over`.
+fn Hub.write_report(h: Hub, info: SessionInfo, end: Option<Halt>, last: Option<str>, over: bool) needs { Io, Parts } {
+    let (id, now) = (Parts.new_id("msg"), now_ms())
+    let owed: Option<Owed> = h.state.with { mut s =>
+        if !over && s.lives.any({ l => l.sid == info.id && (!l.queue.is_empty() || !l.parked.is_empty()) }) { return .None }
+        if s.owes(info.id).is_none() {
+            if end.is_none() && last.is_none() { return .None }
+            s.agents.owed.push(Owed { child: info.id.clone(), parent: info.parent.clone(), id: id.clone(), about: in_one_line(info.title), since: now })
+            s.arriving.push(id.clone())
+        }
+        let i = s.owes(info.id) ?? return .None
+        if last is .Some(words) && !words.is_empty() { s.agents.owed[i].said.push(words.clone()) }
+        s.agents.owed[i].held = end.is_none() && s.awaits(info.id)
+        s.agents.owed[i].ready = .None
+        if s.agents.owed[i].held { return .None }
+        .Some(s.agents.owed[i].clone())
+    }
+    let .Some(o) = owed else { return }
+    // Nothing was promised for one that was only stopped along, and nobody is left to read the report of
+    // one whose parent is gone.
+    if o.id.is_empty() || h.info(o.parent).is_none() || h.is_gone(o.parent) { h.state.with { mut s => s.settle_owed(info.id) }; return }
+    let (state, body) = match end {
+        .None => ("completed", if o.said.is_empty() { NO_TEXT } else { std.text.join(o.said, "\n\n") }),
+        .Some(.Stopped) => ("cancelled", "Subagent cancelled"),
+        .Some(.Failed { message, .. }) => ("error", if message.is_empty() { "Subagent failed" } else { message.clone() }),
+    }
+    let said = o.report(state, body)
+    // Should this fail, the parent still gets it, and then tells the person that nothing can be saved.
+    h.save_report(o, said) ?? ()
+    let news = h.event("session.inbox.enqueued", info.directory, o.parent, "{\"inboxID\":${ocb.quote(o.id)},\"sessionID\":${ocb.quote(o.parent)},\"item\":{${payload_json(said)},\"delivery\":\"steer\"}}")
+    h.state.with { mut s => if s.owes(info.id) is .Some(i) { s.agents.owed[i].ready = .Some((said.clone(), news.clone())) } }
+}
+
+/// Gives a finished session's report to its parent, which starts to work when it was idle. Called under
+/// the same lock that ends the session.
+pub fn Hub.pass_on(h: Hub, mut s: State, sid: str) {
+    let .Some(i) = s.owes(sid) else { return }
+    let o = s.agents.owed[i].clone()
+    let .Some((said, news)) = o.ready else { return }
+    s.settle_owed(sid)
+    for l in mut s.lives {
+        if l.sid != o.parent { continue }
+        // One that was stopped together with this session hears of it only when it goes on anyway.
+        if l.gone || (o.quiet && h.slots[l.slot].stopped() && l.queue.is_empty()) { return }
+        h.put(news)
+        l.queue.push(.Prompt { said })
+        return
+    }
+    if o.quiet { return }
+    // Without a place the report waits on disk for the parent's next prompt.
+    let .Some(slot) = s.free_slot() else { return }
+    h.put(news)
+    h.slots[slot].set(false)
+    s.lives.push(Live { sid: o.parent.clone(), slot, since: said.created, queue: [.Prompt { said }] })
+    s.agents.woken.push((o.parent.clone(), slot))
+}
+
+/// Called once a session's run is over and nothing is queued for it. `end` is why it ended early.
+pub fn Hub.after_run(h: Hub, r: Run, end: Option<Halt>) needs { Io, Parts } {
+    h.start_woken()
+    let .Some(info) = h.info(r.sid) else { return }
+    // It ended without a report, and it may have been the last one that others were waiting for.
+    while !info.parent.is_empty() {
+        info = h.info(info.parent) ?? return
+        if !h.state.with({ mut s => if s.owes(info.id) is .Some(i) { s.agents.owed[i].held && !s.works(info.id) && !s.awaits(info.id) } else { false } }) { return }
+        h.write_report(info, .None, .None, false)
+        h.state.with { mut s => h.pass_on(mut s, info.id) }
+        h.start_woken()
+    }
+}
+
+/// Gives a task to every session that a report has woken.
+fn Hub.start_woken(h: Hub) {
+    for (sid, slot) in h.state.with({ mut s => std.mem.take(mut s.agents.woken) }) { let _ = h.later(.Run { sid: sid.clone(), slot }) }
+}
+
+// --- Stopping and deleting ---
+
+/// Stops a session and everything below it. With `go_on`, what a person has queued for it is worked on
+/// next. The subagents do not report that they were stopped: it would set the session to work again,
+/// right after the person stopped it. The model hears of it with the next prompt. False when nothing worked.
+pub fn Hub.stop_tree(h: Hub, sid: str, go_on: bool) -> bool needs { Io, Parts } {
+    let (was, waiting) = h.state.with { mut s =>
+        // A report alone is no reason to go on.
+        let asked = s.lives.any({ l => l.sid == sid && l.queue.any({ q => !q.waits() && !(q is .Prompt { said, .. } && said.kind == .Report) }) })
+        let was = h.stop(mut s, sid, go_on && asked)
+        let below = s.busy_below(sid)
+        for id in below { h.hush(mut s, id) }
+        let waiting = [id.clone() for id in below if !s.works(id)]
+        // It was only waiting for those that are stopped now. Its own parent hears of that.
+        if !was && s.owes(sid) is .Some(i) && s.agents.owed[i].held { waiting.push(sid.clone()) }
+        (was || !below.is_empty() || !waiting.is_empty(), waiting)
+    }
+    for id in waiting { h.end_waiting(id) }
+    h.start_woken()
+    was
+}
+
+/// Stops a session below one that was stopped.
+fn Hub.hush(h: Hub, mut s: State, sid: str) {
+    if s.owes(sid) is .Some(i) { s.agents.owed[i].quiet = true }
+    else { s.agents.owed.push(Owed { child: sid.clone(), parent: "", id: "", about: "", since: 0, quiet: true }) }
+    let _ = h.stop(mut s, sid, false)
+}
+
+/// Ends a session that has no run of its own any more: it only waited for its subagents.
+fn Hub.end_waiting(h: Hub, sid: str) needs { Io, Parts } {
+    let .Some(info) = h.info(sid) else { h.state.with { mut s => s.settle_owed(sid) }; return }
+    h.write_report(info, .Some(.Stopped), .None, false)
+    h.state.with { mut s => if !s.works(sid) { h.pass_on(mut s, sid) } }
+}
+
+/// Stops a subagent that was started in the very moment in which its parent was stopped or deleted.
+fn Hub.stop_late(h: Hub, r: Run, info: SessionInfo) needs { Io, Parts } {
+    if !h.slots[r.slot].stopped() || raised(h.quit) { return }
+    // Whether that works is for the one who deletes the parent to hear.
+    if h.is_gone(r.sid) { h.remove_tree(info) ?? (); return }
+    h.state.with { mut s => h.hush(mut s, info.id) }
+}
+
+/// Marks the first of these sessions and all others below it as deleted. Gives those that do not work, so
+/// that nobody else deletes them.
+fn Hub.end_all(h: Hub, mut s: State, listed: Vec<str>) -> Vec<str> {
+    let ids = listed.clone()
+    // One can have been started since the list was read. One that is started from now on sees the stop.
+    for i in s.infos { if !ids.contains(i.id) && s.is_below(i.id, ids[0]) { ids.push(i.id.clone()) } }
+    for l in mut s.lives { if ids.contains(l.sid) { l.gone = true } }
+    for id in ids { let _ = h.stop(mut s, id, false) }
+    // Only the first of them has a parent that is still there to be told.
+    for id in ids[1..] { s.settle_owed(id); if s.works(id) { h.hush(mut s, id) } }
+    [id.clone() for id in ids if !s.works(id)]
+}
+
+/// Deletes a session and everything below it. Those that work delete themselves once they have stopped.
+pub fn Hub.remove_tree(h: Hub, info: SessionInfo) needs { Io, Parts } fails { std.sys.IoError } {
+    let ids: Vec<str> = [info.id.clone()]
+    let all = Parts.list(h.setup.place.data, info.directory, 0)
+    let at: u64 = 0
+    while at < ids.len() {
+        for i in all { if i.parent == ids[at] && !ids.contains(i.id) { ids.push(i.id.clone()) } }
+        at += 1
+    }
+    let idle = h.state.with { mut s => h.end_all(mut s, ids) }
+    h.end_commands_of(ids)
+    if idle.contains(info.id) && h.state.with({ mut s => s.owes(info.id).is_some() }) { h.end_waiting(info.id) }
+    let fault: Option<std.sys.IoError> = .None
+    // From below, so that what is left after a failure still hangs together and can be deleted again.
+    idle.reverse()
+    for id in idle { try { h.forget(id)? } catch { e => { fault = .Some(e) } } }
+    h.start_woken()
+    if fault is .Some(e) { fail e.clone() }
+}
+
+// --- Who is at work ---
+
+/// `GET /api/experimental/job`: the subagents of a session that are at work, as OpenCode lists them.
+/// `busy` and `naming` are not in OpenCode's API: whether the session itself works, and whether a model is asked for its
+/// title. All are of the same moment.
+pub fn Hub.on_jobs(h: Hub, method: str, parts: Vec<str>, r: Route) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    if method != "get" || !parts.is_empty() { fail no_such(method, r) }
+    let top = r.get("sessionID")
+    let deep = r.get("descendants") == "true"
+    let (busy, naming, list) = h.state.with { mut s =>
+        let list: Vec<(str, u64)> = []
+        for id in s.busy_below(top) {
+            let since: u64 = 0
+            for l in s.lives { if l.sid == id { since = l.since } }
+            if s.owes(id) is .Some(i) && s.agents.owed[i].since > 0 { since = s.agents.owed[i].since }
+            list.push((id.clone(), since))
+        }
+        (s.works(top), s.naming.contains(top), list)
+    }
+    let items: Vec<str> = []
+    for (id, since) in list {
+        let .Some(i) = h.info(id) else { continue }
+        if !deep && i.parent != top { continue }
+        let (sid, title) = (ocb.quote(id), ocb.quote(i.title))
+        items.push("{\"kind\":\"subagent\",\"id\":$sid,\"sessionID\":${ocb.quote(i.parent)},\"status\":\"running\",\"title\":$title,\"time\":{\"started\":$since},\"childSessionID\":$sid,\"agent\":${ocb.quote(i.agent)},\"description\":$title}")
+    }
+    items.append_move(h.command_jobs(top, deep))
+    (200, "{\"data\":[${std.text.join(items, ",")}],\"busy\":$busy${if naming { ",\"naming\":true" } else { "" }}}")
+}

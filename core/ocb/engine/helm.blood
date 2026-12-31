@@ -1,0 +1,146 @@
+namespace engine
+
+// Ours, not ocb's: how the program around the engine steers it. There is one model and it answers one request at a time,
+// so every request waits here until the program gives the model to its session. A session can be held where it is, and
+// some tools are carried out by the program.
+
+/// What a session is told and offered. It stays the same for as long as the session lives, because the model would have
+/// to read the whole conversation again otherwise.
+pub struct Profile { pub sid: str, pub system: str, pub tools: Vec<ToolSpec> }
+
+/// A session that waits for the model.
+pub struct InLine { pub sid: str, pub slot: u64, pub since: u64 }
+
+/// A call of a tool that the program carries out.
+pub struct HelmCall { pub sid: str, pub slot: u64, pub call: str, pub name: str, pub args: str, pub taken: bool = false, pub answer: Option<Outcome> = .None }
+
+priv struct HelmState {
+    profiles: Vec<Profile> = []
+    line: Vec<InLine> = []
+    /// Who has the model.
+    holder: str = ""
+    /// Sessions that stand still, and whether all do.
+    held: Vec<str> = []
+    all_held: bool = false
+    calls: Vec<HelmCall> = []
+    /// Why the model can't be asked at all, or "".
+    closed: str = ""
+}
+
+pub struct Helm {
+    priv state: std.sync.Mutex<HelmState>
+    /// One for each slot, rung when something here may have changed for its session.
+    priv bells: Vec<std.sync.Semaphore>
+}
+
+pub const CUT: str = "Another conversation needs the model first."
+
+pub fn Helm.new() -> Helm {
+    let bells: Vec<std.sync.Semaphore> = []
+    for _ in 0..64u64 { bells.push(std.sync.Semaphore.new(0)) }
+    Helm { state: std.sync.Mutex.new(HelmState {}), bells }
+}
+
+pub fn Helm.close(move h: Helm) { let Helm { state, .. } = move h; let _ = std.sync.Mutex.into_inner(move state) }
+
+priv fn Helm.ring_all(h: Helm) { for i in 0..h.bells.len() { h.bells[i].release(1) } }
+
+// --- For the program ---
+
+pub fn Helm.set_profile(h: Helm, p: Profile) { h.state.with { mut s => s.profiles.retain { x => x.sid != p.sid }; s.profiles.push(p.clone()) } }
+
+/// The sessions that wait for the model, and who has it.
+pub fn Helm.line(h: Helm) -> (Vec<InLine>, str) { h.state.with { mut s => (s.line.clone(), s.holder.clone()) } }
+
+/// Gives the model to a session that waits for it.
+pub fn Helm.give(h: Helm, sid: str) {
+    h.state.with { mut s => if s.holder.is_empty() { s.holder = sid.clone() } }
+    h.ring_all()
+}
+
+pub fn Helm.hold(h: Helm, sid: str, on: bool) {
+    h.state.with { mut s => s.held.retain { x => x != sid }; if on { s.held.push(sid.clone()) } }
+    h.ring_all()
+}
+
+pub fn Helm.hold_all(h: Helm, on: bool) { h.state.with { mut s => s.all_held = on }; h.ring_all() }
+
+/// Calls that nobody has begun with yet.
+pub fn Helm.take_calls(h: Helm) -> Vec<HelmCall> {
+    h.state.with { mut s =>
+        let out: Vec<HelmCall> = []
+        for c in mut s.calls { if !c.taken { c.taken = true; out.push(c.clone()) } }
+        out
+    }
+}
+
+pub fn Helm.answer(h: Helm, sid: str, call: str, o: Outcome) {
+    h.state.with { mut s => for c in mut s.calls { if c.sid == sid && c.call == call { c.answer = .Some(o.clone()) } } }
+    h.ring_all()
+}
+
+// --- For the engine ---
+
+fn Helm.profile(h: Helm, sid: str) -> Option<Profile> {
+    h.state.with { mut s => for p in s.profiles { if p.sid == sid { return .Some(p.clone()) } }; .None }
+}
+
+/// Waits until a session has the model. False when it was stopped meanwhile.
+fn Hub.enter(h: Hub, r: Run) -> bool needs { std.sys.Clock } {
+    let .Some(helm) = h.setup.helm else { return true }
+    helm.state.with { mut s => s.line.push(InLine { sid: r.sid.clone(), slot: r.slot, since: now_ms() }) }
+    h.wake()
+    while true {
+        let has = helm.state.with { mut s => s.holder == r.sid }
+        let stopped = h.slots[r.slot].stopped()
+        if has || stopped {
+            helm.state.with { mut s => s.line.retain { x => x.sid != r.sid }; if stopped && s.holder == r.sid { s.holder = "" } }
+            if stopped { h.wake() } else { h.slots[r.slot].halt.store(false, .Release) }
+            return !stopped
+        }
+        let _ = helm.bells[r.slot].acquire_timeout(1, std.time.millis(250))
+    }
+    false
+}
+
+/// The model is free again.
+fn Hub.leave_model(h: Hub, r: Run) {
+    let .Some(helm) = h.setup.helm else { return }
+    helm.state.with { mut s => if s.holder == r.sid { s.holder = "" } }
+    h.wake()
+}
+
+fn Hub.wake(h: Hub) { if h.bell is .Some(b) { b.wake() } }
+
+/// Waits while a session is held. Tools don't begin then.
+fn Hub.stand_still(h: Hub, r: Run) {
+    let .Some(helm) = h.setup.helm else { return }
+    while helm.state.with({ mut s => s.all_held || s.held.contains(r.sid) }) && !h.slots[r.slot].stopped() { let _ = helm.bells[r.slot].acquire_timeout(1, std.time.millis(250)) }
+}
+
+/// The names of the tools that the program carries out go on the table, so that a call finds them.
+fn Hub.host_tools(h: Hub) needs { Parts } {
+    if h.setup.helm.is_none() { return }
+    let names: Vec<str> = ["use", "recall", "helper", "ask", "finish"]
+    let _ = h.set_tools(.Host, [ExtraTool { name: n.clone(), own_name: n.clone(), maker: .Host, about: "", asks: false, reads: true } for n in names])
+}
+
+/// Has the program carry a call out, and waits for its answer.
+fn Hub.run_host_tool(h: Hub, r: Run, c: Asked, args: std.json.Value) -> Ended needs { std.sys.Clock } {
+    let .Some(helm) = h.setup.helm else { return Ended.failed("tool.execution", "There is no such tool.") }
+    helm.state.with { mut s => s.calls.push(HelmCall { sid: r.sid.clone(), slot: r.slot, call: c.id.clone(), name: c.name.clone(), args: args.encode() }) }
+    h.wake()
+    while true {
+        let stopped = h.slots[r.slot].stopped()
+        let answer: Option<Outcome> = helm.state.with { mut s =>
+            let i = s.calls.find_index({ x => x.sid == r.sid && x.call == c.id }) ?? return Option<Outcome>.None
+            let a = s.calls[i].answer.clone()
+            if a.is_some() || stopped { let _ = std.Vec.remove(mut s.calls, i) ?? return a }
+            a
+        }
+        if answer is .Some(o) { return Ended { outcome: o.clone() } }
+        if stopped { return Ended.stopped(INTERRUPTED) }
+        let _ = helm.bells[r.slot].acquire_timeout(1, std.time.millis(250))
+    }
+    Ended.stopped(INTERRUPTED)
+}

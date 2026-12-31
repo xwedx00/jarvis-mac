@@ -1,0 +1,96 @@
+namespace engine
+
+// A call of a tool on one line, or with what came of it below, as OpenCode's `run` shows it.
+
+@derive(Eq, Show)
+pub struct ToolLine {
+    pub icon: str
+    pub title: str
+    pub about: str = ""
+    /// What stands below, for tools that show it.
+    pub body: Option<str> = .None
+}
+
+/// A path from the folder that the run works in, when it is in there.
+priv fn short_path(path: str, root: str) -> str { if path == root { "." } else if path.starts_with("$root/") { path[root.len() + 1..].clone() } else { path.clone() } }
+
+/// The first letter of each word large.
+priv fn titled_words(text: str) -> str { std.text.join([ocb.title_case(w) for w in text.split(" ")], " ") }
+
+/// The simple values of an object, but for some: `[limit=5, offset=2]`.
+priv fn values_of(v: std.json.Value, without: str) -> str {
+    let out: Vec<str> = []
+    for k in fields_of(v) {
+        if k == without { continue }
+        if v.get_view(k) is .Some(x) && (x.is_number() || x.as_bool().is_some() || x.as_str().is_some()) { out.push("$k=${x.as_str() ?? x.encode()}") }
+    }
+    if out.is_empty() { "" } else { "[${std.text.join(out, ", ")}]" }
+}
+
+/// What a command printed, without its colours and the space around it. A line that was written over stands above
+/// the one that took its place.
+priv fn printed_text(text: str) -> str {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 0x1B && i + 1 < b.len() && b[i + 1] is '[' | ']' {
+            let mode = b[i + 1]
+            i += 2
+            // A colour ends with a letter, and a title with a bell or the start of another sequence.
+            while i < b.len() && !(if mode == '[' { b[i] >= 0x40 && b[i] <= 0x7E } else { b[i] is 0x07 | 0x1B }) { i += 1 }
+            if mode == '[' || (i < b.len() && b[i] == 0x07) { i += 1 }
+            continue
+        }
+        if b[i] != '\r' { out.push_byte(b[i]) } else if i + 1 >= b.len() || b[i + 1] != '\n' { out.push_byte('\n') }
+        i += 1
+    }
+    out.into_str_lossy().trim().clone()
+}
+
+/// `text` is what the tool said, and `root` the folder that paths are shown from.
+pub fn tool_line(name: str, input: std.json.Value, metadata: std.json.Value, text: str, root: str) -> ToolLine {
+    let path = short_path(ocb.text_at(input, "path"), root)
+    match name {
+        "read" => ToolLine { icon: "→", title: "Read $path", about: values_of(input, "path") },
+        "glob" | "grep" => {
+            let about = if path.is_empty() { "" } else { "in $path" }
+            let field = if name == "glob" { "count" } else { "matches" }
+            if metadata.get_view(field).is_some() {
+                let n = ocb.num_at(metadata, field)
+                about.push("${if about.is_empty() { "" } else { " · " }}$n match${if n == 1 { "" } else { "es" }}")
+            }
+            ToolLine { icon: "✱", title: "${ocb.title_case(name)} \"${ocb.text_at(input, "pattern")}\"", about }
+        },
+        "write" => ToolLine { icon: "←", title: "Write $path", body: .Some(text.clone()) },
+        "edit" => {
+            let patch = if metadata.get_view("files") is .Some(list) && list.at_view(0) is .Some(f) { ocb.text_at(f, "patch") } else { "" }
+            ToolLine { icon: "←", title: "Edit $path", body: .Some(patch) }
+        },
+        "patch" => {
+            let n = if metadata.get_view("files") is .Some(list) { list.len() } else { 0 }
+            ToolLine { icon: "%", title: if n == 0 { "Patch" } else { "Patch $n file${if n == 1 { "" } else { "s" }}" } }
+        },
+        "shell" => ToolLine { icon: "$$", title: ocb.text_at(input, "command"), body: .Some(printed_text(text)) },
+        "webfetch" => ToolLine { icon: "%", title: "WebFetch ${ocb.text_at(input, "url")}".trim().clone() },
+        "websearch" => {
+            let provider = ocb.text_at(metadata, "provider")
+            ToolLine { icon: "◈", title: "Web Search${if provider.is_empty() { "" } else { " via ${ocb.title_case(provider)}" }} \"${ocb.text_at(input, "query")}\"" }
+        },
+        "subagent" => {
+            let (who, about) = (titled_words(if ocb.text_at(input, "agent").is_empty() { "unknown" } else { ocb.text_at(input, "agent") }), ocb.text_at(input, "description"))
+            if about.is_empty() { ToolLine { icon: "✓", title: "$who Subagent" } } else { ToolLine { icon: "✓", title: about, about: "$who Agent" } }
+        },
+        "skill" => ToolLine { icon: "→", title: "Skill \"${if ocb.text_at(metadata, "name").is_empty() { ocb.text_at(input, "id") } else { ocb.text_at(metadata, "name") }}\"" },
+        "question" => {
+            let n = if input.get_view("questions") is .Some(list) { list.len() } else { 0 }
+            ToolLine { icon: "→", title: "Asked $n question${if n == 1 { "" } else { "s" }}" }
+        },
+        "todowrite" => {
+            let rows: Vec<str> = []
+            if input.get_view("todos") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(t) { rows.push("${match ocb.text_at(t, "status") { "completed" => "[✓]", "in_progress" => "[•]", "cancelled" => "[-]", _ => "[ ]" }} ${ocb.text_at(t, "content")}") } } }
+            ToolLine { icon: "#", title: "Todos", body: .Some(std.text.join(rows, "\n")) }
+        },
+        _ => ToolLine { icon: "⚙", title: "$name ${if input.is_object() && input.len() > 0 { input.encode() } else { "Unknown" }}" },
+    }
+}

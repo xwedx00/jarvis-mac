@@ -1,0 +1,1148 @@
+namespace engine
+
+// Made by host/pack.sh from host/host.mjs. Change that file, not this one.
+
+/// The program that runs the plugins, for Bun or Node.
+const HOST_SCRIPT: str = r###"// Runs ocb's plugins. ocb starts this with Bun or Node when the settings name a plugin that may run,
+// and speaks with it in lines of JSON: they come in on file 3 and go out on file 4, so that nothing a
+// plugin prints gets in between. It ends when file 3 does. `host/pack.sh` puts this file into ocb.
+//
+// A plugin sees the context that OpenCode 2.6.6 gives it. What ocb cannot do is noted by its name
+// when a plugin asks for it, and ocb tells the person.
+import fs from "node:fs"
+import * as mod from "node:module"
+import path from "node:path"
+import util from "node:util"
+import { spawn } from "node:child_process"
+import { fileURLToPath, pathToFileURL } from "node:url"
+
+const BUN = typeof Bun !== "undefined"
+/** The most that all hooks for one thing may take together, that a plugin may take to start, and an installation. */
+const HOOK_MS = 5_000
+const LOAD_MS = 10_000
+const INSTALL_MS = 170_000
+/** How often in a row a hook may take too long before it is left out. */
+const LATE_MAX = 3
+const LOG_MAX = 1_000_000
+
+/** What ocb said at the start: `app`, `location`, `data`, `ops` and `tools`. */
+let setup = { data: ".", ops: [], tools: [], location: {} }
+/** Every plugin so far, in the order of the settings. */
+const plugins = []
+/** What is registered: hooks by name, changes to the table of tools, and who hears events. */
+const hooks = new Map()
+const changes = []
+const ears = new Set()
+/** The tools after every change, by name. */
+let table = new Map()
+/** Calls of tools under way, and questions to ocb. */
+const calls = new Map()
+const asked = new Map()
+let ready = false
+
+// --- Speaking with ocb ---
+
+const end = process.exit.bind(process)
+
+function send(message) {
+  let rest = Buffer.from(JSON.stringify(message) + "\n")
+  while (rest.length) {
+    try {
+      rest = rest.subarray(fs.writeSync(4, rest))
+    } catch (e) {
+      // Nobody listens any more.
+      if (e.code !== "EAGAIN") end(0)
+    }
+  }
+}
+
+const words = (e) => {
+  const text = e && typeof e === "object" && "message" in e ? String(e.message) : String(e)
+  return text.trim() || "an error without words"
+}
+
+/** Tells the person something about a plugin, once. */
+function tell(plugin, text) {
+  if (plugin.told.has(text)) return
+  plugin.told.add(text)
+  send({ method: "tell", params: { target: plugin.target, text } })
+}
+
+/** Notes something a plugin wants that ocb does not have. */
+function miss(plugin, part) {
+  if (plugin.missing.has(part)) return
+  plugin.missing.add(part)
+  if (plugin.up) send({ method: "missing", params: { target: plugin.target, part } })
+}
+
+let asks = 0
+/** Asks one of ocb's paths, which are those of OpenCode's server. */
+const ask = (method, at, body) => question("api", { method, path: at, body: body === undefined ? "" : JSON.stringify(body) })
+const question = (method, params) =>
+  new Promise((ok, no) => {
+    const id = `h${++asks}`
+    asked.set(id, { ok, no })
+    send({ id, method, params })
+  })
+
+function answered(m) {
+  const who = asked.get(m.id)
+  asked.delete(m.id)
+  const { status = 0, body } = m.result ?? {}
+  if (status < 200 || status > 299) return who?.no(Object.assign(new Error(body?.message ?? "ocb did not answer"), { _tag: body?._tag }))
+  // OpenCode's client gives what is in `data` when there is nothing beside it.
+  who?.ok(body && Object.keys(body).length === 1 && "data" in body ? body.data : (body ?? undefined))
+}
+
+// --- What plugins print ---
+
+let logged = 0
+function log(text) {
+  const file = path.join(setup.data, "plugins.log")
+  const line = `${new Date().toISOString()} ${text.endsWith("\n") ? text : text + "\n"}`
+  try {
+    if (!logged) logged = fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0
+    if (logged + line.length > LOG_MAX) {
+      fs.rmSync(file, { force: true })
+      logged = 0
+    }
+    fs.appendFileSync(file, line, { mode: 0o600 })
+    logged += line.length
+  } catch {}
+}
+
+for (const level of ["log", "info", "warn", "error", "debug", "trace"]) console[level] = (...all) => log(util.format(...all))
+for (const out of [process.stdout, process.stderr])
+  out.write = (text, how, done) => {
+    log(typeof text === "string" ? text : Buffer.from(text).toString())
+    const then = typeof how === "function" ? how : done
+    if (then) queueMicrotask(then)
+    return true
+  }
+
+// --- Running what belongs to plugins ---
+
+class Late extends Error {}
+/** What a tool or a hook fails with on purpose. */
+class ToolError extends Error {
+  constructor(input = {}) {
+    super(typeof input === "string" ? input : (input.message ?? ""))
+    if (typeof input === "object") Object.assign(this, input)
+    this._tag = "Tool.Error"
+  }
+}
+
+process.exit = () => {
+  const e = new Error("it tried to end the program that runs all plugins")
+  const plugin = owner(e)
+  if (plugin) tell(plugin, words(e))
+  throw e
+}
+
+/** Waits for what a plugin gave back, which for one written with Effect is an Effect. */
+async function settle(plugin, value, options) {
+  const E = plugin.effect
+  if (E && E.Effect.isEffect(value)) return E.Effect.runPromise(value, options)
+  return value
+}
+
+let turn = 0
+/** Runs a piece of a plugin. ocb hears of it first: should it never come back, it is known whose it was. */
+async function during(plugin, what, ms, run) {
+  const n = ++turn
+  let timer
+  send({ method: "at", params: { n, target: plugin.target, what } })
+  try {
+    const own = (async () => settle(plugin, await run()))()
+    if (ms === Infinity) return await own
+    return await Promise.race([own, new Promise((_, no) => (timer = setTimeout(() => no(new Late()), Math.max(ms, 0))))])
+  } finally {
+    clearTimeout(timer)
+    send({ method: "past", params: { n } })
+  }
+}
+
+/** The plugin an error comes from, by the files it passed through. Several can lie in one folder. */
+function owner(e) {
+  const stack = String(e?.stack ?? "")
+  return plugins.find((p) => p.files.some((f) => stack.includes(f))) ?? plugins.find((p) => p.alone && stack.includes(p.folder + path.sep))
+}
+for (const kind of ["uncaughtException", "unhandledRejection"])
+  process.on(kind, (e) => {
+    log(`${kind}: ${e?.stack ?? e}`)
+    const plugin = owner(e)
+    if (plugin) tell(plugin, `an error in it was not caught: ${words(e)}`)
+  })
+
+const nothing = { dispose: async () => {}, events: { emit: async () => {} } }
+
+/** Puts something on a list until it is disposed of, or the plugin goes. */
+function register(plugin, list, entry) {
+  // One that was given up as too slow goes on by itself, and must not act any more.
+  if (plugin.retired) return nothing
+  const add = list.add ? "add" : "push"
+  const own = Object.assign(entry, { plugin })
+  list[add](own)
+  changed()
+  return {
+    dispose: async () => {
+      if (list.delete) list.delete(own)
+      else if (list.includes(own)) list.splice(list.indexOf(own), 1)
+      changed()
+    },
+  }
+}
+
+/** Takes away all that a plugin registered. */
+function retire(plugin) {
+  plugin.up = false
+  plugin.retired = true
+  for (const list of [...hooks.values(), changes]) for (let i = list.length; i--; ) if (list[i].plugin === plugin) list.splice(i, 1)
+  for (const ear of ears) if (ear.plugin === plugin) ears.delete(ear)
+  changed()
+}
+
+const HOOKS = ["session.prompt", "session.context", "session.model.request", "tool.execute.before", "tool.execute.after"]
+
+async function hook(plugin, name, call, options) {
+  if (!HOOKS.includes(name)) {
+    miss(plugin, `the hook ${name}`)
+    return nothing
+  }
+  if (typeof call !== "function") throw new TypeError(`The hook ${name} needs a function`)
+  if (!hooks.has(name)) hooks.set(name, [])
+  return register(plugin, hooks.get(name), { call, provider: options?.providerID, late: 0 })
+}
+
+/** Gives an event to every hook for it, in order. `check` looks at what each did. False when they took too long. */
+async function fire(name, event, check = () => {}) {
+  const until = Date.now() + HOOK_MS
+  for (const h of [...(hooks.get(name) ?? [])]) {
+    if (h.provider !== undefined && h.provider !== event.model?.providerID) continue
+    try {
+      await during(h.plugin, `the hook ${name}`, until - Date.now(), () => h.call(event))
+      h.late = 0
+    } catch (e) {
+      if (e instanceof Late) {
+        const list = hooks.get(name)
+        const out = ++h.late === LATE_MAX && list.includes(h)
+        if (out) list.splice(list.indexOf(h), 1)
+        if (out) changed()
+        tell(h.plugin, `its hook ${name} took longer than ${HOOK_MS / 1000} seconds, so ocb went on without it`)
+        if (out) tell(h.plugin, `its hook ${name} was too slow ${LATE_MAX} times in a row and is not used any more`)
+        return false
+      }
+      // Only this one may refuse something.
+      if (name === "tool.execute.before") throw e
+      tell(h.plugin, `its hook ${name} failed: ${words(e)}`)
+    }
+    check(h.plugin)
+  }
+  return true
+}
+
+// --- The context of a plugin ---
+
+/** These only register something, so a plugin can go on when ocb does not have them. */
+const QUIET = new Set(["transform", "hook", "register", "reload"])
+
+/** Stands for a part of the context that ocb does not have, and for all that is in it. */
+function absent(plugin, name) {
+  const call = (...args) => {
+    const last = name.split(".").pop()
+    miss(plugin, last === "hook" ? `the hook ${name.slice(0, -4)}${args[0]}` : `ctx.${name}`)
+    return QUIET.has(last) ? Promise.resolve(nothing) : Promise.reject(new Error(`ocb does not have ctx.${name}`))
+  }
+  return new Proxy(call, {
+    get: (of, key) => (typeof key === "symbol" || key === "then" || key in of ? Reflect.get(of, key) : absent(plugin, `${name}.${key}`)),
+  })
+}
+
+const domain = (plugin, name, known) =>
+  new Proxy(known, {
+    get: (of, key) => (typeof key === "symbol" || key === "then" || Object.hasOwn(of, key) ? of[key] : absent(plugin, `${name}.${key}`)),
+  })
+
+const DOMAINS =
+  "agent aisdk command credential event experimental generate integration mcp model permission plugin provider reference rpc session shell skill storage tool vcs websearch worktree"
+
+const enc = encodeURIComponent
+const query = (input = {}) => {
+  const all = Object.entries(input ?? {}).filter(([, v]) => typeof v !== "object" && v !== undefined)
+  return all.length ? "?" + all.map(([k, v]) => `${enc(k)}=${enc(v)}`).join("&") : ""
+}
+const one = async (list, key, id, what) => {
+  const all = await list
+  const data = all.data.find((x) => x[key] === id)
+  if (!data) throw new Error(`${what} not found: ${id}`)
+  return { ...all, data }
+}
+
+/** Events that ocb sends, or that this makes of one it sends. */
+const EVENTS = new Set(
+  `agent.updated form.cancelled form.created form.replied integration.updated mcp.status.changed model.updated permission.asked
+   permission.replied plugin.updated provider.updated session.agent.selected session.compaction.delta session.compaction.ended
+   session.compaction.failed session.compaction.started session.created session.deleted session.execution.failed
+   session.execution.interrupted session.execution.started session.execution.succeeded session.idle session.inbox.cancelled
+   session.inbox.delivered session.inbox.enqueued session.instructions.updated session.model.selected session.reasoning.delta
+   session.reasoning.ended session.reasoning.started session.renamed session.retry.scheduled session.step.ended session.step.failed
+   session.step.first-token session.step.started session.step.streamed session.text.delta session.text.ended session.text.started
+   session.tool.called session.tool.failed session.tool.input.ended session.tool.input.started session.tool.progress
+   session.tool.success session.usage.updated`.split(/\s+/),
+)
+
+function context(plugin) {
+  const at = (id) => `/api/session/${enc(id)}`
+  const known = {
+    agent: {
+      list: () => ask("GET", "/api/agent"),
+      get: ({ agentID }) => one(ask("GET", "/api/agent"), "id", agentID, "Agent"),
+    },
+    command: { list: () => ask("GET", "/api/command") },
+    event: { subscribe: (options) => listen(plugin, options) },
+    mcp: { list: () => ask("GET", "/api/mcp") },
+    model: { list: () => ask("GET", "/api/model") },
+    permission: {
+      assert: async (input) => {
+        await question("assert", input).catch((e) => {
+          throw new ToolError({ message: words(e) })
+        })
+      },
+      list: ({ sessionID }) => ask("GET", `${at(sessionID)}/permission`),
+      reply: async () => {
+        miss(plugin, "answering a permission question in place of the person")
+        throw new Error("Only the person answers permission questions in ocb")
+      },
+    },
+    plugin: { list: () => ask("GET", "/api/plugin") },
+    provider: {
+      list: () => ask("GET", "/api/provider"),
+      get: ({ providerID }) => one(ask("GET", "/api/provider"), "id", providerID, "Provider"),
+    },
+    session: {
+      hook: (name, call, options) => hook(plugin, `session.${name}`, call, options),
+      list: (input) => ask("GET", `/api/session${query(input)}`),
+      create: (input = {}) => {
+        if (input.permissions) miss(plugin, "a session's own permission rules")
+        return ask("POST", "/api/session", input)
+      },
+      get: ({ sessionID }) => ask("GET", at(sessionID)),
+      remove: ({ sessionID }) => ask("DELETE", at(sessionID)),
+      context: async ({ sessionID }) => (await ask("GET", `${at(sessionID)}/message?limit=1000`)).data,
+      switchAgent: ({ sessionID, agent }) => ask("POST", `${at(sessionID)}/agent`, { agent }),
+      switchModel: ({ sessionID, model }) => ask("POST", `${at(sessionID)}/model`, { model }),
+      prompt: async ({ sessionID, ...prompt }) => {
+        const event = promptEvent(sessionID, "", prompt.text, prompt.files ?? [])
+        if (prompt.files?.length) miss(plugin, "files in a prompt")
+        const fits = await fire("session.prompt", event, (p) => checkPrompt(p, event))
+        return ask("POST", `${at(sessionID)}/prompt`, { text: fits ? event.prompt.text : prompt.text })
+      },
+      command: ({ sessionID, name, text }) => ask("POST", `${at(sessionID)}/command`, { name, text }),
+      synthetic: ({ sessionID, text, description }) => ask("POST", `${at(sessionID)}/synthetic`, { text, description }),
+      compact: ({ sessionID }) => ask("POST", `${at(sessionID)}/compact`, {}),
+      interrupt: ({ sessionID, resume }) => ask("POST", `${at(sessionID)}/interrupt?resume=${resume === true}`, {}),
+    },
+    storage: storage(plugin),
+    tool: {
+      transform: async (change) => {
+        const entry = { change }
+        const made = register(plugin, changes, entry)
+        await rebuild()
+        return made
+      },
+      hook: (name, call) => hook(plugin, `tool.${name}`, call),
+      reload: () => rebuild(),
+      list: async () => [...table.values()].map(shown),
+    },
+  }
+  const ctx = { app: setup.app, location: setup.location, options: plugin.options }
+  for (const name of DOMAINS.split(" ")) ctx[name] = known[name] ? domain(plugin, name, known[name]) : absent(plugin, name)
+  return ctx
+}
+
+/** What a plugin keeps, in a file of its own. */
+function storage(plugin) {
+  const dir = path.join(setup.data, "storage")
+  const file = path.join(dir, Buffer.from(plugin.id).toString("hex").slice(0, 200) + ".json")
+  const read = () => {
+    try {
+      return new Map(Object.entries(JSON.parse(fs.readFileSync(file, "utf8"))))
+    } catch (e) {
+      if (e.code === "ENOENT") return new Map()
+      throw e
+    }
+  }
+  const save = (all) => {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const part = `${file}.${process.pid}`
+    fs.writeFileSync(part, JSON.stringify(Object.fromEntries(all)), { mode: 0o600 })
+    fs.renameSync(part, file)
+  }
+  return {
+    get: async (key) => read().get(key),
+    set: async (key, value) => {
+      if (JSON.stringify(value) === undefined) throw new TypeError("Only JSON can be stored")
+      save(read().set(key, value))
+    },
+    remove: async (key) => {
+      const all = read()
+      if (all.delete(key)) save(all)
+    },
+    scan: async ({ prefix, after, limit = 1000 }) => {
+      const keys = [...(await read()).entries()].filter(([k]) => k.startsWith(prefix) && (after === undefined || k > after))
+      keys.sort(([a], [b]) => (a < b ? -1 : 1))
+      const entries = keys.slice(0, limit).map(([key, value]) => ({ key, value }))
+      return keys.length > limit ? { entries, next: entries.at(-1).key } : { entries }
+    },
+  }
+}
+
+/** The events a plugin asked for, one after another. */
+function listen(plugin, options = {}) {
+  const types = options.types?.length ? options.types.filter((t) => EVENTS.has(t)) : undefined
+  for (const t of options.types ?? []) if (!EVENTS.has(t)) miss(plugin, `the event ${t}`)
+  return {
+    [Symbol.asyncIterator]() {
+      const queue = []
+      let wake = () => {}
+      let over = false
+      const ear = register(plugin, ears, {
+        types,
+        give: (event) => {
+          if (queue.length < 10_000) queue.push(event)
+          wake()
+        },
+      })
+      const close = async () => {
+        if (!over) ear.dispose()
+        over = true
+        wake()
+        return { done: true, value: undefined }
+      }
+      if (options.signal?.aborted) close()
+      options.signal?.addEventListener("abort", close, { once: true })
+      return {
+        return: close,
+        next: async () => {
+          while (!queue.length && !over) await new Promise((go) => (wake = go))
+          return queue.length ? { done: false, value: queue.shift() } : { done: true, value: undefined }
+        },
+      }
+    },
+  }
+}
+
+let heard = 0
+function hear(event) {
+  if (ears.size) heard = Date.now()
+  const all = [event]
+  // OpenCode says this beside how the work ended.
+  if (/^session\.execution\.(succeeded|failed|interrupted)$/.test(event.type))
+    all.push({ ...event, id: `${event.id}_idle`, type: "session.idle", durable: undefined, data: { sessionID: event.data.sessionID } })
+  for (const e of all) for (const ear of ears) if (ear.types?.includes(e.type) ?? EVENTS.has(e.type)) ear.give(structuredClone(e))
+}
+
+/** The same context for a plugin written with Effect: what gives a promise there gives an Effect here. */
+function effectful(value, E) {
+  const lift = (run) =>
+    E.Effect.map(E.Effect.tryPromise({ try: async () => run(), catch: (e) => e }), (got) =>
+      got && typeof got.dispose === "function" ? { ...got, dispose: E.Effect.promise(() => got.dispose()) } : got,
+    )
+  return new Proxy(value, {
+    apply: (call, _, args) => lift(() => call(...args)),
+    get: (of, key) => {
+      const got = of[key]
+      if (typeof key === "symbol" || got === null || !["object", "function"].includes(typeof got)) return got
+      if (key === "subscribe") return (options) => E.Stream.fromAsyncIterable(got(options), (e) => e)
+      return effectful(got, E)
+    },
+  })
+}
+
+// --- Tools ---
+
+const plainName = (name) => String(name).replace(/[^a-zA-Z0-9_-]/g, "_")
+const nameOf = (tool) => (tool.options?.namespace === undefined ? "" : tool.options.namespace.replaceAll(".", "_") + "_") + plainName(tool.name)
+const shown = ({ plugin, own, ...tool }) => ({ ...tool, execute: own ? tool.execute : (input, more) => tool.execute(input, more) })
+
+let building = Promise.resolve()
+/** Makes the table of tools again, after whatever is still making it. */
+const rebuild = () => (building = building.then(remake, remake))
+
+/** ocb's own tools, and then every change in order. */
+async function remake() {
+  const next = new Map()
+  let who
+  const refuse = async () => {
+    miss(who, "running ocb's own tools from a plugin")
+    throw new ToolError({ message: "A plugin cannot run ocb's own tools" })
+  }
+  for (const t of setup.tools) next.set(t.name, { ...t, id: t.name, own: true, execute: refuse })
+  for (const c of [...changes]) {
+    who = c.plugin
+    const put = (id, tool) => {
+      const fault = !/^[A-Za-z0-9_-]+$/.test(id) ? "its name cannot be used" : typeof tool.execute !== "function" ? "it has no `execute`" : ""
+      if (fault) return tell(c.plugin, `its tool ${id || tool.name} was left out: ${fault}`)
+      next.set(id, { ...tool, id })
+    }
+    const editor = {
+      list: () => [...next.values()].map(shown),
+      get: (id) => (next.has(id) ? shown(next.get(id)) : undefined),
+      namespace: () => {},
+      add: (tool) => put(nameOf(tool), { ...tool, own: false, plugin: c.plugin }),
+      update: (id, update) => {
+        const old = next.get(id)
+        if (!old) return
+        const draft = { ...old, options: { ...old.options } }
+        update(draft)
+        const mine = draft.execute !== old.execute
+        put(id, { ...draft, name: old.name, own: old.own && !mine, plugin: mine ? c.plugin : old.plugin })
+      },
+      remove: (id) => void next.delete(id),
+    }
+    const n = ++turn
+    send({ method: "at", params: { n, target: c.plugin.target, what: "changing the tools" } })
+    try {
+      c.change(editor)
+    } catch (e) {
+      // While it starts, that fails with it.
+      if (!c.plugin.started) throw e
+      retire(c.plugin)
+      send({ method: "failed", params: { target: c.plugin.target, error: `changing the tools failed: ${words(e)}` } })
+      return remake()
+    } finally {
+      send({ method: "past", params: { n } })
+    }
+  }
+  for (const [id, tool] of next)
+    try {
+      tool.schema = await schemaOf(tool.plugin, tool.input)
+    } catch (e) {
+      next.delete(id)
+      if (tool.plugin) tell(tool.plugin, `its tool ${id} was left out: what it takes cannot be read (${words(e)})`)
+    }
+  table = next
+  changed()
+}
+
+const isStandard = (s) => (typeof s === "object" || typeof s === "function") && s !== null && "~standard" in s
+const isEffect = (s) => (typeof s === "object" || typeof s === "function") && s !== null && "ast" in s && !isStandard(s)
+
+/** The package Effect as the plugin has it. It is large, so only one that uses it loads it. */
+async function withEffect(plugin) {
+  if (plugin.effect) return plugin.effect
+  const found = await fromPlugin(plugin, "effect").catch(() => undefined)
+  if (!found) throw new Error(`the package "effect" is not installed in ${plugin.folder}`)
+  return (plugin.effect = found)
+}
+
+/** The JSON Schema of what a tool takes, which can be written in several ways. */
+async function schemaOf(plugin, input) {
+  let out = input ?? {}
+  if (isEffect(input)) {
+    const doc = (await withEffect(plugin)).Schema.toJsonSchemaDocument(input, { onExcessProperty: "error" })
+    out = Object.keys(doc.definitions ?? {}).length ? { ...doc.schema, $defs: doc.definitions } : doc.schema
+  } else if (isStandard(input)) {
+    const own = input["~standard"].jsonSchema
+    if (own) out = own.input({ target: "draft-2020-12" })
+    else {
+      if (input["~standard"].vendor !== "zod") throw new Error(`the schemas of ${input["~standard"].vendor} cannot be turned into JSON Schema`)
+      out = (await fromPlugin(plugin, "zod/v4/core")).toJSONSchema(input, { target: "draft-2020-12", io: "input" })
+    }
+  }
+  if (typeof out !== "object" || Array.isArray(out)) throw new Error("input must be a schema")
+  out = JSON.parse(JSON.stringify(out))
+  // Effect says of one without fields only that it is not null.
+  if (out.not && !out.type) return { type: "object", properties: {} }
+  if ((out.type ?? "object") !== "object") throw new Error("input must be an object")
+  return { ...out, type: "object", properties: out.properties ?? {} }
+}
+
+const kindOf = (v) => (v === null ? "null" : Array.isArray(v) ? "array" : Number.isInteger(v) ? "integer" : typeof v)
+
+/** What is wrong with a value, by the parts of JSON Schema that tools use. */
+function faults(schema, value, at = "root", out = []) {
+  if (!schema || typeof schema !== "object") return out
+  const kind = kindOf(value)
+  const types = schema.type === undefined ? [] : [schema.type].flat()
+  if (types.length && !types.includes(kind) && !(kind === "integer" && types.includes("number"))) out.push(`- ${at}: Expected ${types.join(" or ")}, got ${kind}`)
+  else if (schema.enum && !schema.enum.some((e) => util.isDeepStrictEqual(e, value))) out.push(`- ${at}: Expected one of ${JSON.stringify(schema.enum)}`)
+  else if (kind === "object") {
+    const under = (key) => (at === "root" ? key : `${at}.${key}`)
+    for (const key of schema.required ?? []) if (!(key in value)) out.push(`- ${under(key)}: Missing key`)
+    for (const [key, item] of Object.entries(value)) {
+      if (Object.hasOwn(schema.properties ?? {}, key)) faults(schema.properties[key], item, under(key), out)
+      else if (schema.additionalProperties === false) out.push(`- ${under(key)}: Unexpected key`)
+    }
+  } else if (kind === "array") value.forEach((item, i) => faults(schema.items, item, `${at}[${i}]`, out))
+  return out
+}
+
+/** The arguments as the tool wants them. Fails in OpenCode's words, for the model to try again. */
+async function fitted(tool, value) {
+  let found = []
+  if (isEffect(tool.input)) {
+    const E = tool.plugin.effect
+    try {
+      return await E.Effect.runPromise(E.Schema.decodeUnknownEffect(tool.input)(value))
+    } catch (e) {
+      found = [`- ${words(e)}`]
+    }
+  } else if (isStandard(tool.input)) {
+    const got = await tool.input["~standard"].validate(value)
+    if (!got.issues) return got.value
+    found = got.issues.map((i) => `- ${(i.path ?? []).map((p) => (typeof p === "object" ? p.key : p)).join(".") || "root"}: ${i.message}`)
+  } else found = faults(tool.schema, value)
+  if (!found.length) return value
+  const more = found.length > 5 ? [`- ...and ${found.length - 5} more issues`] : []
+  throw new ToolError({
+    message: `Invalid arguments for tool "${tool.id}":\n${[...found.slice(0, 5), ...more].join("\n")}\n\nArguments provided:\n${JSON.stringify(value, null, 2)}\n\nUpdate the arguments and call the tool again.`,
+  })
+}
+
+/** What a tool came back with, as text, files and metadata. */
+function result(plugin, got) {
+  const given = typeof got === "string" ? { content: got } : (got ?? {})
+  let parts = typeof given.content === "string" ? [{ type: "text", text: given.content }] : (given.content ?? [])
+  if (!parts.length) parts = [{ type: "text", text: typeof given.output === "string" ? given.output : (JSON.stringify(given.output) ?? "") }]
+  const text = []
+  const files = []
+  for (const part of parts) {
+    const data = part.type === "file" ? /^data:([^,;]*)[^,]*;base64,(.*)$/s.exec(part.uri) : null
+    if (part.type === "text") text.push(String(part.text))
+    else if (data) files.push({ mime: part.mime || data[1], name: part.name ?? "", data: data[2] })
+    else if (part.type === "file" && String(part.uri).startsWith("media:")) files.push({ hash: part.uri.slice(6), mime: part.mime, name: part.name ?? "" })
+    else {
+      miss(plugin, "a file in a tool's result that is not given as a data: address")
+      text.push(`[A file was left out: ${part.name ?? part.uri}]`)
+    }
+  }
+  let metadata = {}
+  try {
+    metadata = JSON.parse(JSON.stringify(given.metadata ?? {}))
+  } catch {
+    throw new ToolError({ message: "Tool returned non-JSON metadata" })
+  }
+  return { text: text.join("\n"), files, metadata: kindOf(metadata) === "object" ? metadata : {} }
+}
+
+async function runTool({ name, input, context: about }) {
+  const tool = table.get(name)
+  if (!tool || tool.own) throw new ToolError({ message: `No tool named "${name}" is currently available. Please use a tool from the available tool list.` })
+  const { plugin } = tool
+  const stop = new AbortController()
+  // Two sessions can have calls by the same ID.
+  const key = `${about.sessionID} ${about.id}`
+  calls.set(key, stop)
+  try {
+    const value = await fitted(tool, input)
+    const progress = async (update) => send({ method: "progress", params: { call: about.id, sessionID: about.sessionID, metadata: update ?? {} } })
+    const nested = async () => {
+      miss(plugin, "calling another tool from a tool")
+      throw new ToolError({ message: "Tools of plugins cannot call other tools in ocb" })
+    }
+    const lift = plugin.effect ? (f) => (...args) => plugin.effect.Effect.promise(() => f(...args)) : (f) => f
+    const more = { ...about, signal: stop.signal, progress: lift(progress), tool: { call: lift(nested) } }
+    const got = await during(plugin, `the tool ${name}`, Infinity, () => settle(plugin, tool.execute(value, more), { signal: stop.signal }))
+    return result(plugin, got)
+  } finally {
+    calls.delete(key)
+  }
+}
+
+// --- Hooks ---
+
+const promptEvent = (sessionID, messageID, text, files) => ({
+  sessionID, messageID, delivery: "steer", metadata: undefined, prompt: { text, files: structuredClone(files), agents: undefined, skills: undefined },
+})
+
+/** Notes what a hook did to a prompt that ocb cannot do. */
+function checkPrompt(plugin, event) {
+  if (event.prompt.files?.some((f) => !String(f.uri).startsWith("media:"))) miss(plugin, "adding files to a prompt")
+  if (event.prompt.skills?.length) miss(plugin, "adding skills to a prompt")
+  if (event.delivery !== "steer") miss(plugin, `the delivery "${event.delivery}" of a prompt`)
+  if (event.metadata !== undefined) miss(plugin, "metadata of a prompt")
+}
+
+/** Headers that say who asks or how the body is sent, and what a header can hold. */
+const KEPT = /^(authorization|x-api-key|anthropic-version|content-type|content-length|transfer-encoding|host|expect|connection)$/i
+const PLAIN = /^[\w-]+: [\x20\x21\x23-\x5b\x5d-\x7e]*$/
+
+const answers = {
+  "session.prompt": async ({ sessionID, messageID, text, files }) => {
+    const event = promptEvent(sessionID, messageID, text, files)
+    if (!(await fire("session.prompt", event, (plugin) => checkPrompt(plugin, event)))) return null
+    return { text: String(event.prompt.text) }
+  },
+  "session.context": async ({ system, tools, max, ...given }) => {
+    const before = JSON.stringify(given.messages)
+    const event = { ...given, system: [{ type: "text", text: system }], options: { maxTokens: max || undefined }, tools: {} }
+    const own = new Map()
+    for (const t of tools) {
+      event.tools[t.name] = { description: t.description, input: t.input }
+      own.set(event.tools[t.name], t.name)
+    }
+    const fits = await fire("session.context", event, (plugin) => {
+      for (const key of Object.keys(event.options)) if (key !== "maxTokens" && event.options[key] !== undefined) miss(plugin, `the request option ${key}`)
+      for (const [name, t] of Object.entries(event.tools)) if (own.has(t) && own.get(t) !== name) miss(plugin, "giving a tool another name")
+      if (event.messages.some((m) => m.role === "system")) miss(plugin, "system messages in the middle of a conversation")
+    })
+    if (!fits) return null
+    const said = event.system.map((p) => (typeof p === "string" ? p : p.text)).join("\n\n")
+    const out = { max: event.options.maxTokens ?? 0, gone: [], tools: [] }
+    if (said !== system) out.system = said
+    for (const t of tools) {
+      // One with another name keeps the old one: ocb could not tell whose a call is.
+      const now = event.tools[t.name] ?? Object.values(event.tools).find((x) => own.get(x) === t.name)
+      if (!now) out.gone.push(t.name)
+      else if (now.description !== t.description || JSON.stringify(now.input) !== JSON.stringify(t.input)) out.tools.push({ name: t.name, ...now })
+    }
+    if (JSON.stringify(event.messages) !== before) out.messages = event.messages.filter((m) => m.role !== "system")
+    return out
+  },
+  "session.model.request": async ({ baseURL, ...given }) => {
+    const event = { ...given, baseURL, headers: {} }
+    const fits = await fire("session.model.request", event, (plugin) => {
+      if (event.baseURL !== baseURL) miss(plugin, "sending requests to another address")
+      event.baseURL = baseURL
+      for (const [name, value] of Object.entries(event.headers))
+        if (value === undefined || KEPT.test(name) || !PLAIN.test(`${name}: ${value}`)) {
+          if (value !== undefined) miss(plugin, `the header ${name}`)
+          delete event.headers[name]
+        }
+    })
+    return fits ? { headers: Object.entries(event.headers).map(([k, v]) => [k, String(v)]) } : null
+  },
+  "tool.execute.before": async (given) => {
+    const event = { ...given, codemode: false }
+    const before = JSON.stringify(event.input)
+    try {
+      const fits = await fire("tool.execute.before", event, (plugin) => {
+        if (event.tool === given.tool) return
+        miss(plugin, "sending a call to another tool")
+        throw new ToolError({ message: `The plugin ${plugin.id} sends calls of ${given.tool} to ${event.tool}, which ocb cannot do.` })
+      })
+      if (!fits) return null
+    } catch (e) {
+      return { refused: words(e) }
+    }
+    return JSON.stringify(event.input) === before ? null : { input: event.input }
+  },
+  "tool.execute.after": async ({ text, files, metadata, failed, ...given }) => {
+    const content = [{ type: "text", text }, ...files.map((f) => ({ type: "file", uri: `media:${f.hash}`, mime: f.mime, name: f.name }))]
+    const event = failed
+      ? { ...given, codemode: false, status: "error", error: new ToolError({ message: text, metadata }) }
+      : { ...given, codemode: false, status: "completed", result: { content, metadata } }
+    let last
+    if (!(await fire("tool.execute.after", event, (plugin) => (last = plugin)))) return null
+    if (failed) return { text: words(event.error), files: [], metadata: event.error?.metadata ?? metadata }
+    return last ? result(last, event.result) : null
+  },
+}
+
+// --- Loading ---
+
+const stand = (name) =>
+  new Proxy(function () {}, {
+    // Schemas of OpenCode's only check here that something is there.
+    apply: (_, __, [x]) => x ?? {},
+    construct: (_, [x]) => Object.assign(new Error(x?.message ?? name), x),
+    get: (of, key) => (typeof key === "symbol" || key === "then" || key === "prototype" ? of[key] : stand(`${name}.${key}`)),
+  })
+const define = (plugin) => plugin
+const NAMES = "Agent Artifact Command Connection Credential Integration Location Mcp Model PersistentPty Provider Reference Skill Vcs WebSearch Worktree"
+/** What `@opencode/plugin` has: a plugin gets this one, whatever it brings along, as in OpenCode. */
+const sdk = { Plugin: { define }, Rpc: { define }, define, Error: ToolError, CallID: stand("CallID") }
+for (const name of NAMES.split(" ")) sdk[name] = stand(name)
+sdk.Tool = new Proxy({ Error: ToolError }, { get: (of, key) => of[key] ?? stand(`Tool.${String(key)}`) })
+
+const SDK = /^@opencode\/plugin(\/|$)/
+const PARTS =
+  "agent aisdk app artifact command event index integration mcp message model options permission plugin provider push reference registration rpc session shell skill storage tool vcs websearch worktree"
+
+function provide() {
+  if (BUN) {
+    const all = ["", "/rpc", "/effect", "/promise", "/tui", "/storage", "/options"]
+    for (const part of PARTS.split(" ")) all.push(`/${part}`, `/promise/${part}`, `/effect/${part}`)
+    return Bun.plugin({
+      name: "ocb",
+      setup: (build) => {
+        for (const name of new Set(all)) build.module(`@opencode/plugin${name}`, () => ({ exports: sdk, loader: "object" }))
+      },
+    })
+  }
+  globalThis[Symbol.for("ocb.sdk")] = sdk
+  const source = Object.keys(sdk).map((k) => `const s_${k} = globalThis[Symbol.for("ocb.sdk")].${k}; export { s_${k} as ${k} }`).join("\n")
+  mod.registerHooks({
+    load: (url, how, next) => (url.startsWith("ocb:") ? { format: "module", source, shortCircuit: true } : next(url, how)),
+    resolve: (name, how, next) => {
+      if (SDK.test(name)) return { url: `ocb:${name}`, shortCircuit: true }
+      const found = () => {
+        try {
+          return next(name, how)
+        } catch (e) {
+          // Bun finds a file without its ending, and one in TypeScript by the name it will have. So must this.
+          if (!/^\.\.?(\/|$)/.test(name)) throw e
+          const all = [".ts", ".js", ".mjs", ".cjs", "/index.ts", "/index.js"].map((x) => name + x)
+          if (name.endsWith(".js")) all.push(name.slice(0, -3) + ".ts")
+          for (const other of all)
+            try {
+              return next(other, how)
+            } catch {}
+          throw e
+        }
+      }
+      const got = found()
+      if (name === "effect" && how.parentURL?.startsWith("file:") && !how.parentURL.includes("/node_modules/effect/")) effects.set(path.dirname(fileURLToPath(how.parentURL)), got.url)
+      return got
+    },
+  })
+}
+/** Where the plugins in a folder have Effect from. */
+const effects = new Map()
+
+/** Loads a package from where a plugin would find it. */
+async function fromPlugin(plugin, name) {
+  if (name === "effect" && !BUN) {
+    for (const [dir, url] of effects) if (`${dir}/`.startsWith(`${plugin.folder}/`)) return import(url)
+    throw new Error("effect is not there")
+  }
+  const from = BUN ? Bun.resolveSync(name, plugin.folder) : mod.createRequire(plugin.entry).resolve(name)
+  return import(pathToFileURL(from).href)
+}
+
+const ENDINGS = [".tsx", ".jsx", ".ts", ".mjs", ".js", ".cjs"]
+const isFile = (file) => fs.statSync(file, { throwIfNoEntry: false })?.isFile() ?? false
+const json = (file) => {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"))
+  } catch {
+    return undefined
+  }
+}
+
+/** Which file an entry of `exports` leads to, or nothing. */
+function exported(of, part) {
+  const parts = kindOf(of) === "object" && Object.keys(of).some((k) => k.startsWith(".")) ? of : { ".": of }
+  const pick = (to, star) => {
+    if (typeof to === "string") return to.replaceAll("*", star)
+    if (Array.isArray(to)) return to.map((x) => pick(x, star)).find(Boolean)
+    if (kindOf(to) !== "object") return undefined
+    for (const [when, x] of Object.entries(to)) if (["import", "node", "default", "module", BUN ? "bun" : ""].includes(when)) return pick(x, star)
+  }
+  if (Object.hasOwn(parts, part)) return pick(parts[part], "")
+  for (const [key, to] of Object.entries(parts)) {
+    const [head, tail] = key.split("*")
+    if (tail !== undefined && part.startsWith(head) && part.endsWith(tail) && part.length >= key.length) return pick(to, part.slice(head.length, part.length - tail.length))
+  }
+}
+
+/** The parts of a plugin's folder: `server`, which runs here, and those that do not. */
+function partsOf(dir, isPackage) {
+  const about = json(path.join(dir, "package.json"))
+  const mapped = about?.exports != null && (isPackage || typeof about?.name === "string")
+  const at = (part) => {
+    if (mapped) {
+      const to = exported(about.exports, part === "index" ? "." : `./${part}`)
+      return to && isFile(path.join(dir, to)) ? path.join(dir, to) : undefined
+    }
+    const file = ENDINGS.map((e) => path.join(dir, part + e)).find(isFile)
+    if (file || part !== "index" || !isPackage) return file
+    const main = path.join(dir, about?.module ?? about?.main ?? "index.js")
+    return [main, ...ENDINGS.map((e) => main + e), path.join(main, "index.js")].find(isFile)
+  }
+  return { server: at("server") ?? at("index"), tui: at("tui"), rpc: at("rpc"), version: about?.version, desktop: mapped && exported(about.exports, "./gui-experimental") !== undefined }
+}
+
+const inside = (dir, file) => fs.realpathSync(file).startsWith(fs.realpathSync(dir) + path.sep)
+
+/** Whether a word in the settings, such as `acme.*`, is about a plugin with this ID. */
+const about = (word, id) => word === "*" || (word.endsWith(".*") ? id.startsWith(word.slice(0, -1)) : word === id)
+
+/** Whether a plugin runs, by what the settings say after they named it. */
+function wanted(at, id) {
+  let on = true
+  for (const op of setup.ops.slice(at + 1)) if (about(op.target.replace(/^-/, ""), id)) on = !op.target.startsWith("-")
+  return on
+}
+
+/** Why a module could not be loaded, with the place where that is known. */
+function loadFault(plugin, e) {
+  const first = e?.errors?.[0] ?? e
+  const text = words(first).split("\n")[0]
+  const lost = /Cannot find (?:package|module) '([^']+)'/.exec(text)?.[1]
+  if (lost && /^effect(\/|$)/.test(lost)) return `it needs the package "effect", which OpenCode brings along and ocb does not. Install it in ${plugin.folder}`
+  if (lost && !path.isAbsolute(lost)) return `it needs "${lost}", which is not installed in ${plugin.folder}`
+  if (e?.code === "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX") return `${text}. Bun can run it, and Bun was not found`
+  if (/\bBun is not defined\b/.test(text)) return "it needs Bun, which was not found"
+  const place = first?.position ? `${path.basename(first.position.file ?? plugin.entry)}, line ${first.position.line}: ` : first instanceof SyntaxError ? `${path.basename(plugin.entry)}: ` : ""
+  return `it cannot be loaded: ${place}${text}`
+}
+
+const OLD = "it is written for OpenCode 1, as a function that returns hooks. OpenCode 2 does not run those either"
+const SHAPE = "Plugin must export a default definition with an id and an effect or setup function."
+
+/** Loads a plugin and lets it register what it wants. Gives what is to be said about it. */
+async function load({ at, target, folder, file, options, isPackage, found: inFolder }) {
+  const plugin = { target, options, id: "", folder: folder ?? path.dirname(file), entry: file, told: new Set(), missing: new Set(), up: false }
+  const out = (more) => ({ id: plugin.id, version: plugin.version ?? "", missing: [...plugin.missing], ...more })
+  const failed = (error) => out({ state: "failed", error })
+  if (folder) {
+    const parts = partsOf(folder, isPackage)
+    plugin.version = parts.version
+    plugin.entry = parts.server
+    plugin.id = json(path.join(folder, "package.json"))?.name ?? path.basename(folder)
+    if (parts.tui) miss(plugin, "its part for OpenCode's screen")
+    if (parts.rpc) miss(plugin, "its rpc part")
+    if (!parts.server && parts.desktop) return out({ state: "active" })
+    // In a folder of plugins others lie about too, such as what several of them share.
+    if (!parts.server && !parts.tui && inFolder) return out({ state: "off" })
+    if (!parts.server && parts.tui) return failed("it only has a part for OpenCode's screen, which ocb cannot run")
+    if (!parts.server) return failed(`Plugin entrypoint not found: ${target}`)
+    if (!isPackage && !inside(folder, parts.server)) return failed("its entry leads out of its folder")
+  }
+  plugin.folder = fs.realpathSync(plugin.folder)
+  plugin.files = [plugin.entry, fs.realpathSync(plugin.entry)]
+  plugin.alone = !file
+  plugins.push(plugin)
+  const until = Date.now() + LOAD_MS
+  const gone = (error) => {
+    retire(plugin)
+    return failed(error)
+  }
+  let found
+  try {
+    found = await during(plugin, "loading", until - Date.now(), () => import(pathToFileURL(plugin.entry).href))
+  } catch (e) {
+    return gone(e instanceof Late ? `it was not loaded after ${LOAD_MS / 1000} seconds` : loadFault(plugin, e))
+  }
+  const made = found.default
+  const starts = typeof made?.effect === "function" ? "effect" : typeof made?.setup === "function" ? "setup" : ""
+  if (typeof made?.id !== "string" || !starts) {
+    const old = [made, ...Object.values(found)].some((x) => typeof x === "function" || typeof x?.server === "function")
+    return gone(old ? OLD : SHAPE)
+  }
+  plugin.id = made.id
+  if (!wanted(at, made.id)) return (gone(""), out({ state: "off" }))
+  if (plugins.some((p) => p !== plugin && p.up && p.id === made.id)) return gone(`Duplicate plugin ID: ${made.id}`)
+  plugin.up = true
+  try {
+    await during(plugin, "starting", until - Date.now(), () => start(plugin, made, starts))
+    await rebuild()
+  } catch (e) {
+    const why = gone(e instanceof Late ? `it was not ready after ${LOAD_MS / 1000} seconds` : `it failed at the start: ${words(e)}`)
+    await rebuild().catch(() => {})
+    return why
+  }
+  plugin.started = true
+  return out({ state: "active" })
+}
+
+async function start(plugin, made, how) {
+  const ctx = context(plugin)
+  if (how === "setup") {
+    const cleanup = await made.setup(ctx)
+    if (typeof cleanup === "function") plugin.cleanup = cleanup
+    return
+  }
+  const E = await withEffect(plugin)
+  const scope = await E.Effect.runPromise(E.Scope.make())
+  plugin.cleanup = () => E.Effect.runPromise(E.Scope.close(scope, E.Exit.void))
+  for (const name of DOMAINS.split(" ")) ctx[name] = effectful(ctx[name], E)
+  await E.Effect.runPromise(E.Effect.provideService(made.effect(ctx), E.Scope.Scope, scope))
+}
+
+// --- Packages ---
+
+const SPEC = /^(@[\w.~-]+\/)?[\w.~-]+(@[^\s@/][^\s]*)?$|^(github:|gitlab:|bitbucket:|git\+(https|ssh):|https:\/\/[^\s]+\.git)[^\s]*$/
+/** Whether a word names a package, and not a file or an option. */
+const isPackageName = (spec) => SPEC.test(spec) && !/^[-._]/.test(spec)
+const home = (spec) => path.join(setup.data, "npm", spec.replace(/[^\w@.~-]/g, "_"))
+
+/** Where a package is, when it is installed. */
+function installed(spec) {
+  const name = Object.keys(json(path.join(home(spec), "package.json"))?.dependencies ?? {})[0]
+  const dir = name && path.join(home(spec), "node_modules", name)
+  return dir && fs.existsSync(dir) ? dir : undefined
+}
+
+function run(program, args, cwd) {
+  return new Promise((ok, no) => {
+    const child = spawn(program, args, { cwd, stdio: ["ignore", "pipe", "pipe"], timeout: INSTALL_MS, killSignal: "SIGKILL" })
+    let said = ""
+    for (const out of [child.stdout, child.stderr]) out.on("data", (d) => (said = (said + d).slice(-4_000)))
+    child.on("error", no)
+    child.on("close", (code) => {
+      log(said)
+      const lines = said.split("\n").map((l) => l.trim()).filter(Boolean)
+      const why = lines.find((l) => /^(npm (error|ERR!) (?!code)|error:)/.test(l)) ?? lines.at(-1) ?? "no reason was given"
+      if (code === 0) ok()
+      else no(new Error(code === null ? `it was not done after ${INSTALL_MS / 1000} seconds` : why.replace(/^(npm (error|ERR!)|error:)\s*/, "")))
+    })
+  })
+}
+
+/** Installs a package from npm, without running anything of it: its install scripts stay out. */
+async function install({ target }) {
+  if (plugins.some((p) => p.id === target)) return { known: true }
+  return { folder: installed(target) ?? (await fetched(target)) }
+}
+
+/** Gets a package from npm, in the place of the one that is there, or with `look` only which one that would be. */
+async function fetched(target, look) {
+  if (!isPackageName(target)) throw new Error("this is no name of a package")
+  const dir = home(target)
+  const part = `${dir}.${process.pid}.part`
+  fs.mkdirSync(part, { recursive: true, mode: 0o700 })
+  // What an installation left behind that was cut short.
+  for (const name of fs.readdirSync(path.dirname(dir))) {
+    const old = path.join(path.dirname(dir), name)
+    if (name.endsWith(".part") && Date.now() - fs.statSync(old).mtimeMs > 3_600_000) fs.rmSync(old, { recursive: true, force: true })
+  }
+  try {
+    // An empty list, or Bun would trust some packages by itself.
+    fs.writeFileSync(path.join(part, "package.json"), JSON.stringify({ name: "ocb-plugin", private: true, trustedDependencies: [] }))
+    if (BUN) await run(process.execPath, ["add", "--ignore-scripts", "--exact", "--no-progress", "--no-cache", ...(look ? ["--lockfile-only"] : []), target], part)
+    else await run("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", ...(look ? ["--package-lock-only"] : []), "--", target], part)
+    if (look) {
+      const would = versionIn(part)
+      fs.rmSync(part, { recursive: true, force: true })
+      return would
+    }
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.renameSync(part, dir)
+  } catch (e) {
+    fs.rmSync(part, { recursive: true, force: true })
+    throw new Error(e.code === "ENOENT" ? "npm was not found, and it installs packages" : words(e))
+  }
+  const found = installed(target)
+  if (!found) throw new Error("nothing was installed")
+  return found
+}
+
+/** Which version of a package was chosen in a folder: its number, or the commit of one that comes from Git. */
+function versionIn(dir) {
+  const name = Object.keys(json(path.join(dir, "package.json"))?.dependencies ?? {})[0]
+  if (!name) return ""
+  const lock = json(path.join(dir, "package-lock.json"))?.packages?.[`node_modules/${name}`]
+  let bun = ""
+  try {
+    bun = fs.readFileSync(path.join(dir, "bun.lock"), "utf8")
+  } catch {}
+  const at = bun.indexOf(`${JSON.stringify(name)}: ["`)
+  const from = lock?.resolved?.startsWith("git") ? lock.resolved : at < 0 ? "" : bun.slice(at).match(/: \["([^"]*)"/)[1]
+  if (from.includes("#")) return from.slice(from.lastIndexOf("#") + 1)
+  return lock?.version ?? json(path.join(dir, "node_modules", name, "package.json"))?.version ?? from.slice(name.length + 1)
+}
+
+/** One thing about a package, for the command line. Nothing of the package runs. */
+async function aboutPackage({ data, target, what }) {
+  setup = { data }
+  fs.mkdirSync(data, { recursive: true, mode: 0o700 })
+  if (what === "is") return { is: isPackageName(target) }
+  if (what === "update") await fetched(target)
+  const folder = installed(target) ?? (await fetched(target))
+  const version = versionIn(home(target))
+  if (what === "check") return { version, outdated: version !== (await fetched(target, true)) }
+  const { server, tui, desktop } = partsOf(folder, true)
+  return { version, server: !!server, tui: !!tui, desktop: !!desktop }
+}
+
+// --- What ocb asks ---
+
+/** What ocb has to know to leave this program alone when there is nothing for it to do. */
+function wants() {
+  const list = []
+  for (const [name, all] of hooks) for (const h of all) list.push(h.provider === undefined ? name : `${name}:${h.provider}`)
+  const events = [...ears].flatMap((e) => e.types ?? ["*"])
+  if (events.includes("session.idle")) events.push("session.execution.succeeded", "session.execution.failed", "session.execution.interrupted")
+  const own = new Map(setup.tools.map((t) => [t.name, t]))
+  const tools = []
+  const words = []
+  for (const t of table.values()) {
+    if (!t.own) tools.push({ name: t.id, plugin: t.plugin.id, about: String(t.description ?? ""), schema: t.schema, action: t.options?.permission ?? "" })
+    else if (t.description !== own.get(t.id).description || t.input !== own.get(t.id).input) words.push({ name: t.id, about: String(t.description), schema: t.schema })
+  }
+  return { hooks: [...new Set(list)], events: [...new Set(events)], tools, words, gone: [...own.keys()].filter((n) => !table.has(n)) }
+}
+
+let noted = false
+function changed() {
+  if (!ready || noted) return
+  noted = true
+  setImmediate(() => {
+    noted = false
+    send({ method: "changed", params: wants() })
+  })
+}
+
+const ways = {
+  begin: async (given) => {
+    setup = given
+    if (!BUN && !mod.registerHooks) throw new Error(`Node ${process.versions.node} is too old for plugins: they need Bun, or Node 22.15 or newer`)
+    fs.mkdirSync(setup.data, { recursive: true, mode: 0o700 })
+    provide()
+    await rebuild()
+  },
+  install,
+  load,
+  ready: async () => {
+    ready = true
+    return wants()
+  },
+  hook: ({ name, event }) => answers[name](event),
+  tool: runTool,
+  ping: async () => true,
+}
+
+async function take(m) {
+  if (m.method === undefined) return answered(m)
+  if (m.method === "event") return hear(m.params)
+  if (m.method === "cancel") return calls.get(`${m.params.sessionID} ${m.params.call}`)?.abort()
+  try {
+    send({ jsonrpc: "2.0", id: m.id, result: (await ways[m.method](m.params)) ?? null })
+  } catch (e) {
+    send({ jsonrpc: "2.0", id: m.id, error: { code: 1, message: words(e) } })
+  }
+}
+
+/** Lets every plugin clean up, the last one first, and ends. */
+async function leave() {
+  setTimeout(() => end(0), 1_500)
+  // One that has just heard that the work is done may still be telling someone.
+  if (Date.now() - heard < 500) await new Promise((go) => setTimeout(go, 500))
+  for (const plugin of plugins.toReversed())
+    try {
+      if (plugin.up) await settle(plugin, plugin.cleanup?.())
+    } catch (e) {
+      log(`cleaning up ${plugin.id}: ${words(e)}`)
+    }
+  end(0)
+}
+
+if (process.argv[2] === "package") {
+  let said
+  try {
+    said = await aboutPackage(JSON.parse(process.argv[3]))
+  } catch (e) {
+    said = { error: words(e) }
+  }
+  fs.writeSync(1, JSON.stringify(said) + "\n")
+  end(0)
+} else {
+  send({ method: "up", params: { pid: process.pid } })
+  const parts = []
+  fs.createReadStream(null, { fd: 3 })
+    .on("data", (piece) => {
+      let from = 0
+      for (let to; (to = piece.indexOf(10, from)) >= 0; from = to + 1) {
+        parts.push(piece.subarray(from, to))
+        const line = Buffer.concat(parts.splice(0)).toString()
+        if (line.trim()) take(JSON.parse(line))
+      }
+      parts.push(piece.subarray(from))
+    })
+    .on("error", leave)
+    .on("end", leave)
+}
+"###

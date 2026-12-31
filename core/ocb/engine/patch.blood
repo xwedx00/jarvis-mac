@@ -1,0 +1,180 @@
+namespace engine
+
+// Unified patches exactly as the `diff` npm package writes them, which is what the screen reads.
+
+const PATCH_CONTEXT: u64 = 4
+/// Past this many changed lines the search for the shortest patch costs too much memory, and the
+/// changed region is shown as removed and added whole.
+const MAX_LINE_CHANGES: u64 = 2_000
+
+/// Lines `a0..a1` of the old text became lines `b0..b1` of the new one.
+@derive(Copy, Eq, Show)
+pub struct LineChange { pub a0: u64, pub a1: u64, pub b0: u64, pub b1: u64 }
+
+pub struct FileChange {
+    pub file: str
+    pub patch: str
+    /// `added` or `modified`.
+    pub status: str
+    pub additions: u64
+    pub deletions: u64
+}
+
+pub fn FileChange.json(c: FileChange) -> str {
+    "{\"file\":${ocb.quote(c.file)},\"patch\":${ocb.quote(c.patch)},\"status\":\"${c.status}\",\"additions\":${c.additions},\"deletions\":${c.deletions}}"
+}
+
+/// Where each line starts and ends, its line break included.
+pub fn line_ranges(d: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let nl = std.bytes.find_byte(d, at, d.len(), '\n')
+        let end = if nl < d.len() { nl + 1 } else { nl }
+        out.push((at, end))
+        at = end
+    }
+    out
+}
+
+/// The changes a shortest edit script makes, in order, where `same(i, j)` compares old line `i`
+/// with new line `j`. Between equally short scripts it picks the one the npm package picks.
+pub fn line_changes(n: u64, m: u64, same: (u64, u64) -> bool) -> Vec<LineChange> {
+    let head: u64 = 0
+    while head < n && head < m && same(head, head) { head += 1 }
+    let (w, h) = (n - head, m - head)
+    if w == 0 && h == 0 { return [] }
+    let rounds = search_rounds(w, h, { x, y => same(head + x, head + y) })
+    if rounds.is_empty() {
+        let tail: u64 = 0
+        while tail < w && tail < h && same(n - 1 - tail, m - 1 - tail) { tail += 1 }
+        return [LineChange { a0: head, a1: n - tail, b0: head, b1: m - tail }]
+    }
+    let out: Vec<LineChange> = []
+    for s in walk_back(rounds, w, h) {
+        let (x, y, adds) = (head + s.0, head + s.1, s.2)
+        let last = out.len()
+        if last == 0 || out[last - 1].a1 != x || out[last - 1].b1 != y {
+            out.push(LineChange { a0: x, a1: x, b0: y, b1: y })
+            last += 1
+        }
+        if adds { out[last - 1].b1 += 1 } else { out[last - 1].a1 += 1 }
+    }
+    out
+}
+
+/// A diagonal no path has reached.
+const UNREACHED: u32 = 0xFFFF_FFFF
+
+/// Whether the best way to a diagonal adds a line, coming from the diagonal above, or removes one,
+/// coming from the diagonal below. `.None` when neither stays inside the texts.
+priv fn best_step(before: [u32], d: u64, i: u64, w: u64, h: u64) -> Option<bool> {
+    let below = if i > 0 { before[i - 1] } else { UNREACHED }
+    let above = if i < d { before[i] } else { UNREACHED }
+    // On diagonal `k = 2i - d`, `x` old lines go with `x - k` new ones.
+    let can_add = above != UNREACHED && above.to_u64() + d <= h + 2 * i
+    let can_remove = below != UNREACHED && below.to_u64() < w
+    if can_add && (!can_remove || below < above) { return .Some(true) }
+    if can_remove { .Some(false) } else { .None }
+}
+
+/// Myers' greedy search. Round `d` holds, for each diagonal `d` changes can reach, how many old
+/// lines the furthest path there has used. Returns nothing when there are too many changes.
+priv fn search_rounds(w: u64, h: u64, same: (u64, u64) -> bool) -> Vec<Vec<u32>> {
+    let rounds: Vec<Vec<u32>> = [[0]]
+    // Diagonals outside `low..=high` have run off the end of a text.
+    let low: i64 = std.i64.MIN
+    let high: i64 = std.i64.MAX
+    for d in 1..std.num.min(w + h, MAX_LINE_CHANGES) + 1 {
+        let round: Vec<u32> = Vec.filled<u32>(d + 1, UNREACHED)
+        let from = low
+        for i in 0..d + 1 {
+            let k = 2 * i.to_i64() - d.to_i64()
+            if k < from || k > high { continue }
+            let .Some(adds) = best_step(rounds[d - 1].view_of(), d, i, w, h) else { continue }
+            let x = if adds { rounds[d - 1][i].to_u64() } else { rounds[d - 1][i - 1].to_u64() + 1 }
+            let y = x + d - 2 * i
+            while x < w && y < h && same(x, y) {
+                x += 1
+                y += 1
+            }
+            round[i] = x.to_u32()
+            if x >= w && y >= h {
+                rounds.push(move round)
+                return rounds
+            }
+            if x >= w { high = std.num.min(high, k - 1) }
+            if y >= h { low = std.num.max(low, k + 1) }
+        }
+        rounds.push(move round)
+    }
+    []
+}
+
+/// Follows the rounds from the end to the start. Each step is (old line, new line, whether it adds).
+priv fn walk_back(rounds: Vec<Vec<u32>>, w: u64, h: u64) -> Vec<(u64, u64, bool)> {
+    let out: Vec<(u64, u64, bool)> = []
+    let (x, y) = (w, h)
+    let d = rounds.len() - 1
+    while d > 0 {
+        let i = (x + d - y) / 2
+        let adds = best_step(rounds[d - 1].view_of(), d, i, w, h) ?? false
+        x = if adds { rounds[d - 1][i].to_u64() } else { rounds[d - 1][i - 1].to_u64() }
+        y = if adds { x + d - 1 - 2 * i } else { x + d + 1 - 2 * i }
+        out.push((x, y, adds))
+        d -= 1
+    }
+    out.reverse()
+    out
+}
+
+priv fn put_patch_line(mut out: std.bytes.Bytes, sign: u8, d: [u8], line: (u64, u64)) {
+    out.push_byte(sign)
+    out.push_bytes(d[line.0..line.1])
+    if line.1 == line.0 || d[line.1 - 1] != '\n' { out.push_str("\n\\ No newline at end of file\n") }
+}
+
+/// `start,count` of a hunk's side. An empty side names the line before it.
+priv fn put_side(mut out: std.bytes.Bytes, start: u64, count: u64) {
+    out.push_u64(if count == 0 { start } else { start + 1 })
+    out.push_byte(',')
+    out.push_u64(count)
+}
+
+/// `around` is how many lines that stayed are shown on both sides of a change.
+pub fn file_change(file: str, before: [u8], after: [u8], status: str, around: u64 = PATCH_CONTEXT) -> FileChange {
+    let old = line_ranges(before)
+    let new = line_ranges(after)
+    let changes = line_changes(old.len(), new.len(), { i, j => std.bytes.eq(before[old[i].0..old[i].1], after[new[j].0..new[j].1]) })
+    let out = std.bytes.Bytes.new()
+    out.push_str("Index: $file\n===================================================================\n--- $file\n+++ $file\n")
+    let additions: u64 = 0
+    let deletions: u64 = 0
+    let first: u64 = 0
+    while first < changes.len() {
+        // Changes close enough to share their context lines go in one hunk.
+        let last = first
+        while last + 1 < changes.len() && changes[last + 1].a0 - changes[last].a1 <= 2 * around { last += 1 }
+        let lead = std.num.min(changes[first].a0, around)
+        let trail = std.num.min(old.len() - changes[last].a1, around)
+        let (a0, a1) = (changes[first].a0 - lead, changes[last].a1 + trail)
+        let (b0, b1) = (changes[first].b0 - lead, changes[last].b1 + trail)
+        out.push_str("@@ -")
+        put_side(mut out, a0, a1 - a0)
+        out.push_str(" +")
+        put_side(mut out, b0, b1 - b0)
+        out.push_str(" @@\n")
+        let at = a0
+        for c in changes.view_of()[first..last + 1] {
+            for i in at..c.a0 { put_patch_line(mut out, ' ', before, old[i]) }
+            for i in c.a0..c.a1 { put_patch_line(mut out, '-', before, old[i]) }
+            for j in c.b0..c.b1 { put_patch_line(mut out, '+', after, new[j]) }
+            deletions += c.a1 - c.a0
+            additions += c.b1 - c.b0
+            at = c.a1
+        }
+        for i in at..a1 { put_patch_line(mut out, ' ', before, old[i]) }
+        first = last + 1
+    }
+    FileChange { file: file.clone(), patch: out.into_str_lossy(), status: status.clone(), additions, deletions }
+}

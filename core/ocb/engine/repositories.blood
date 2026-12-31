@@ -1,0 +1,222 @@
+namespace engine
+
+// Repositories that references name, and skills at an address. Both are fetched into this program's data folder the
+// first time a session wants them, and looked at again once a day.
+
+/// A repository somewhere else.
+@derive(Eq, Show)
+pub struct Repository {
+    /// Where it is, in small letters and with its port, and the way to it there.
+    pub host: str
+    pub path: Vec<str>
+    /// What git is given.
+    pub remote: str
+}
+
+/// Reads a repository as people write it: `owner/name` at GitHub, `host/owner/name`, `git@host:owner/name`, or a whole
+/// address. `None` when it is none, or one on this computer.
+pub fn read_repository(text: str) -> Option<Repository> {
+    let all = text.trim().clone()
+    if all.starts_with("git+") { all = all[4..].clone() }
+    if (try all.find("#")).ok() is .Some(at) { all = all[..at].clone() }
+    while all.ends_with("/") { all = all[..all.len() - 1].clone() }
+    if all.is_empty() { return .None }
+    if all.starts_with("github:") { let rest = all[7..].clone(); return if rest.split("/").len() == 2 { made_repository("github.com", rest, "") } else { .None } }
+    if (try all.find("://")).ok() is .Some(at) {
+        let sort = all[..at].clone()
+        if !(sort is "https" | "http" | "ssh" | "git") { return .None }
+        let rest = all[at + 3..].clone()
+        let slash = rest.find("/") ?? return .None
+        let host = rest[..slash].clone()
+        // A name or a password in front is git's business.
+        if (try host.rfind("@")).ok() is .Some(i) { host = host[i + 1..].clone() }
+        return made_repository(host, rest[slash + 1..].clone(), if host == "github.com" { "" } else { all })
+    }
+    let colon = all.find(":") ?? all.len()
+    if colon < all.len() && !all[..colon].contains("/") {
+        let host = all[..colon].clone()
+        if (try host.find("@")).ok() is .Some(i) { host = host[i + 1..].clone() }
+        return made_repository(host, all[colon + 1..].clone(), all)
+    }
+    let slash = all.find("/") ?? return .None
+    let first = all[..slash].clone()
+    if first.contains(".") || first == "localhost" { return made_repository(first, all[slash + 1..].clone(), "") }
+    if all.split("/").len() == 2 { made_repository("github.com", all, "") } else { .None }
+}
+
+/// Whether a text can be the name of a folder of ours, and is nothing that git takes for an option.
+priv fn is_plain_name(name: str) -> bool { !name.is_empty() && !(name is "." | "..") && !name.contains("/") && !name.contains("\\") && !name.contains(":") && !name.contains(" ") && !name.contains("\t") && !name.contains("\n") && !name.contains("\0") }
+
+priv fn made_repository(host: str, path: str, remote: str) -> Option<Repository> {
+    let parts: Vec<str> = []
+    for p in path.split("/") { let name = p.trim().clone(); if name.ends_with(".git") { name = name[..name.len() - 4].clone() }; if !name.is_empty() { parts.push(name) } }
+    let low = ocb.lower(host)
+    if parts.is_empty() || low.starts_with("-") || !parts.all({ p => is_plain_name(p) }) || !low.split(":").all({ p => is_plain_name(p) }) { return .None }
+    .Some(Repository { host: low.clone(), path: parts, remote: if remote.is_empty() { "https://$low/${std.text.join(parts, "/")}.git" } else { remote.clone() } })
+}
+
+/// Whether a branch can be asked for.
+pub fn is_branch(name: str) -> bool {
+    for i in 0..name.len() { if !(std.text.is_ascii_alnum(name.byte(i)) || name.byte(i) is '/' | '_' | '.' | '-') { return false } }
+    !name.starts_with("-") && !name.contains("..")
+}
+
+/// Where a repository is kept, each branch apart.
+pub fn Repository.folder(r: Repository, data: str, branch: str) -> str {
+    "$data/repos/${r.host.replace(":", "/")}/${std.text.join(r.path, "/")}${if branch.is_empty() { "" } else { "@${ocb.encoded(branch).replace("/", "%2F")}" }}"
+}
+
+/// How long something that was fetched is not looked at again, also when that failed.
+priv const FETCH_AGAIN_NS: i64 = 86_400_000_000_000
+
+/// The note beside a folder of when it was fetched last.
+priv fn fetched_note(folder: str) -> str { "$folder.fetched" }
+
+/// Whether a folder is due to be fetched.
+priv fn is_due(folder: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let st = std.sys.Fs.stat(fetched_note(folder)) ?? return true
+    std.sys.Clock.wall().ns - st.modified.ns >= FETCH_AGAIN_NS
+}
+
+/// Runs git in a folder, and says what went wrong, or nothing. A clone can take minutes, so it is not `git_with`: when
+/// the person quits, nobody waits for it.
+fn Hub.git_beside(h: Hub, dir: str, args: Vec<str>, more: Vec<(str, str)> = []) -> str needs { Io } {
+    let words: Vec<str> = []
+    for name in GIT_STRAYS { words.push("-u"); words.push(name.clone()) }
+    for w in ["GIT_TERMINAL_PROMPT=0", "LC_ALL=C"] { words.push(w.clone()) }
+    words.append_move(whole_path(h.setup.env))
+    words.push("git")
+    words.append_cloned(args)
+    let done = h.run_beside("/usr/bin/env", words, dir, more) catch { e => return io_text(e) }
+    let .Some((end, said)) = done else { return "ocb is closing" }
+    if end == (std.sys.Exit.Code { code: 0 }) { "" } else if said.trim().is_empty() { "git failed" } else { said.trim().clone() }
+}
+
+/// An address without the name and password in it, and what gives these to git: everybody on this computer can read the
+/// command line of a program, but not its variables.
+fn bare_remote(remote: str, env: std.sys.EnvMap) -> (str, Vec<(str, str)>) {
+    let from: u64 = if remote.starts_with("https://") { 8 } else if remote.starts_with("http://") { 7 } else { return (remote.clone(), []) }
+    let end = remote.find_from("/", from) ?? remote.len()
+    let at = remote[from..end].rfind("@") ?? return (remote.clone(), [])
+    let who = remote[from..from + at].clone()
+    let colon = who.find(":") ?? who.len()
+    let word = if colon < who.len() { who[colon + 1..].clone() } else { "" }
+    let name = who[..colon].clone()
+    let login = ocb.basic_auth(decoded(name.replace("+", "%2B")), decoded(word.replace("+", "%2B")))
+    let bare = "${remote[..from]}${remote[from + at + 1..]}"
+    // Some may be there already.
+    let n = std.text.parse_u64(env.get("GIT_CONFIG_COUNT") ?? "0") ?? 0
+    let site = "${remote[..from]}${remote[from + at + 1..end]}/"
+    (bare, [("GIT_CONFIG_COUNT", "${n + 1}"), ("GIT_CONFIG_KEY_$n", "http.$site.extraHeader"), ("GIT_CONFIG_VALUE_$n", "Authorization: $login")])
+}
+
+/// Fetches a repository, or what is new in it. Says what went wrong, or nothing.
+fn Hub.fetch_repository(h: Hub, r: Repository, folder: str, branch: str) -> str needs { Io } {
+    let above = folder_of(folder)
+    try { make_log_dirs(above)? } catch { e => return io_text(e) }
+    let there = std.sys.Fs.exists("$folder/.git") ?? false
+    let (remote, more) = bare_remote(r.remote, h.setup.env)
+    if !there {
+        // Beside it first: half a clone must not pass for a whole one.
+        let part = "$folder.part"
+        std.sys.Fs.remove_tree(part) ?? ()
+        let words: Vec<str> = ["clone", "--quiet", "--depth", "100"]
+        if !branch.is_empty() { words.push("--branch"); words.push(branch.clone()) }
+        for w in ["--", remote.clone(), part.clone()] { words.push(w.clone()) }
+        let why = h.git_beside(above, words, more)
+        if !why.is_empty() { std.sys.Fs.remove_tree(part) ?? (); return why }
+        std.sys.Fs.rename(part, folder) catch { e => return io_text(e) }
+        return ""
+    }
+    // One that was fetched before that was hidden has it in its settings.
+    if !more.is_empty() { let _ = h.git_beside(folder, ["remote", "set-url", "origin", remote]) }
+    let why = h.git_beside(folder, ["fetch", "--quiet", "--prune", "origin"], more)
+    if why.is_empty() { h.git_beside(folder, ["reset", "--quiet", "--hard", if branch.is_empty() { "origin/HEAD" } else { "origin/$branch" }]) } else { why }
+}
+
+// --- Skills at an address ---
+
+/// Where the skills of an address are kept, each in a folder of its own.
+pub fn skills_folder(data: str, url: str) -> str { "$data/skills/${hash_of(with_slash(url))[..16]}" }
+
+priv fn with_slash(url: str) -> str { if url.ends_with("/") { url.clone() } else { "$url/" } }
+
+/// Whether a path in a list of files stays in the folder of its skill.
+priv fn is_safe_part(path: str) -> bool {
+    if path.contains("\\") || path.contains("?") || path.contains("#") || path.contains("\0") || path.contains("://") { return false }
+    path.split("/").all({ p => let name = decoded(p.replace("+", "%2B")); !name.is_empty() && !(name is "." | "..") && !name.contains("/") && !name.contains("\\") })
+}
+
+/// The largest file of a skill.
+priv const MOST_SKILL_FILE: u64 = 20_971_520
+
+/// Fetches the skills that an address lists in `index.json`: those that are not there, and those with another version
+/// than the one that is. Says what went wrong, or nothing.
+fn Hub.fetch_skills(h: Hub, url: str) -> str needs { Io } {
+    let (base, dir) = (with_slash(url), skills_folder(h.setup.place.data, url))
+    try { make_log_dirs(dir)? } catch { e => return io_text(e) }
+    let .Some(raw) = h.read_bytes("${base}index.json", MAX_RULES, PAGE_NS) else { return "there is no index.json" }
+    let index = std.json.Value.parse(std.text.from_utf8_lossy(raw.view_of())) ?? return "its index.json is not valid JSON"
+    let .Some(list) = index.get_view("skills") else { return "its index.json lists no skills" }
+    let why = ""
+    for i in 0..(if list.is_array() { list.len() } else { 0 }) {
+        let .Some(x) = list.at_view(i) else { continue }
+        let (name, version, files) = (ocb.text_at(x, "name"), ocb.text_at(x, "version"), ocb.texts_at(x, "files"))
+        if !is_plain_name(name) || !files.all({ f => is_safe_part(f) }) || !(files.contains("SKILL.md") || files.contains("$name.md")) { why = "it lists a skill that cannot be used: ${ocb.quote(name)}"; continue }
+        let folder = "$dir/$name"
+        let same = !version.is_empty() && read_small("$folder/.opencode-version") == .Some(version.clone())
+        if same || (version.is_empty() && files.all({ f => std.sys.Fs.exists("$folder/$f") ?? false })) { continue }
+        // All of them or none: a skill must not be half of one version and half of another.
+        let part = "$dir/.$name.part"
+        std.sys.Fs.remove_tree(part) ?? ()
+        let whole = true
+        for f in files {
+            let .Some(bytes) = h.read_bytes("$base${ocb.encoded(name).replace("/", "%2F")}/$f", MOST_SKILL_FILE, PAGE_NS * 6) else { whole = false; why = "$name/$f cannot be read"; break }
+            try { std.sys.Fs.make_dir_all(folder_of("$part/$f"))?; write_private("$part/$f", bytes.view_of())? } catch { e => { whole = false; why = io_text(e) } }
+        }
+        if whole { try { if !version.is_empty() { write_private("$part/.opencode-version", version)? }; std.sys.Fs.remove_tree(folder)?; std.sys.Fs.rename(part, folder)? } catch { e => why = io_text(e) } }
+        std.sys.Fs.remove_tree(part) ?? ()
+    }
+    why
+}
+
+// --- When ---
+
+/// Whether something that the settings of a folder name has to be fetched.
+fn Hub.is_missing(h: Hub, root: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let data = h.setup.place.data.clone()
+    if data.is_empty() { return false }
+    let s = h.small_for(root)
+    for x in s.references { if read_repository(x.repository) is .Some(r) { if is_branch(x.branch) && is_due(r.folder(data, x.branch)) { return true } } }
+    s.skills.any({ x => is_address(x.text) && is_due(skills_folder(data, x.text)) })
+}
+
+/// Has a task of its own fetch what is not there or a day old. For whoever is about to use it.
+pub fn Hub.fetch_missing(h: Hub, root: str) needs { std.sys.Fs, std.sys.Clock } {
+    if h.is_missing(root) { let _ = h.later(.Answer { call: Call { number: 0, method: "POST", path: "/api/reference/fetch?location%5Bdirectory%5D=${ocb.encoded(root)}", body: "" }, sid: "", turn: 0 }) }
+}
+
+/// Fetches one thing that is due, a reference or the skills at an address, and tells the person when it cannot be had.
+fn Hub.fetch_one(h: Hub, root: str, x: ReferenceDef, skills: str) needs { Io, Parts } {
+    let r = read_repository(x.repository) ?? Repository { host: "", path: [], remote: "" }
+    let folder = if skills.is_empty() { r.folder(h.setup.place.data, x.branch) } else { skills_folder(h.setup.place.data, skills) }
+    let (what, why) = if skills.is_empty() { ("reference ${x.name}", h.fetch_repository(r, folder, x.branch)) } else { ("skills at $skills", h.fetch_skills(skills)) }
+    // It was cut short, so the next start tries again.
+    if raised(h.quit) { remove_quiet(fetched_note(folder)); return }
+    if !skills.is_empty() {
+        h.state.with { mut s => s.settings.skills = .None; for e in mut s.elsewhere { e.settings.skills = .None } }
+        h.emit("skill.updated", root, "", "{}")
+    }
+    if !why.is_empty() { h.emit("reference.updated", root, "", "{\"error\":${ocb.quote("The $what cannot be fetched: ${ocb.fit(ocb.tidy(why), 200)}")}}") }
+}
+
+/// Fetches all that is due, four things at a time.
+fn Hub.fetch_due(h: Hub, root: str) needs { Io, Parts } {
+    let (data, s) = (h.setup.place.data.clone(), h.small_for(root))
+    let due: Vec<(ReferenceDef, str)> = []
+    for x in s.references { if read_repository(x.repository) is .Some(r) { if is_branch(x.branch) && is_due(r.folder(data, x.branch)) { due.push((x.clone(), "")) } } }
+    for x in s.skills { if is_address(x.text) && is_due(skills_folder(data, x.text)) { due.push((ReferenceDef { name: "", dir: "", voice: x.voice }, x.text.clone())) } }
+    // Noted at once, so that nobody else begins with them.
+    for (x, skills) in due { let folder = if skills.is_empty() { (read_repository(x.repository) ?? continue).folder(data, x.branch) } else { skills_folder(data, skills) }; make_log_dirs(folder_of(folder)) ?? (); write_private(fetched_note(folder), b"") ?? () }
+    let _ = std.tasks.for_n_bounded(due.len(), 4, { i => h.fetch_one(root, due[i].0, due[i].1) })
+}

@@ -1,0 +1,939 @@
+namespace engine
+
+// Plugins. They are JavaScript or TypeScript and run in a program of their own, which is started only
+// when `Settings.plugins` names one. The functions below are called at the places where OpenCode
+// calls its hooks. Without plugins each of them must return at once.
+//
+// That program is `host/host.mjs`, run by Bun or Node. It loads the plugins one after another and then
+// says what they want: hooks, tools and events. Nothing is sent there that no plugin asked for. A task
+// here looks after it. When it ends or hangs, the plugin that was running then is left out, and it is
+// started again with the others.
+
+/// The program that runs the plugins, and the task that looks after it, among `State.partners`. The task
+/// has a place there for its bell, and so that there is only one.
+priv const ADDON_HOST: str = "the plugins"
+priv const ADDON_KEEPER: str = "who looks after the plugins"
+
+/// How long to wait for a hook. The host gives up by itself after 5 seconds, so when nothing has come by
+/// then it hangs.
+priv const HOOK_MS: u64 = 7_000
+/// The same for loading a plugin, which may take 10 seconds, for installing one, and for a word from the host.
+priv const LOAD_MS: u64 = 12_000
+priv const INSTALL_MS: u64 = 180_000
+priv const PING_MS: u64 = 3_000
+/// How long a tool may take: until the person stops it.
+priv const TOOL_MS: u64 = 2_592_000_000
+/// How long a prompt waits for plugins that are still being loaded.
+priv const START_MS: u64 = 10_000
+/// How long the host may take to end. A little more than `PARTNER_GRACE_NS`.
+priv const END_MS: u64 = 3_500
+/// After this long, that the host ended has nothing to do with the last time it did.
+priv const LONG_NS: u64 = 600_000_000_000
+/// Events that wait to be sent. When the host does not take them, later ones are dropped.
+priv const EVENTS_MAX: u64 = 2_000
+
+/// The most that is told about one plugin.
+priv const NOTES_MAX: u64 = 20
+
+@derive(Copy, Eq, Show)
+pub enum HostStage {
+    Off
+    /// Plugins are being loaded, and prompts wait for them.
+    Starting
+    Up
+}
+
+@derive(Copy, Eq, Show)
+pub enum AddonState { Installing, Starting, Active, Failed, Off }
+
+/// What is known of a plugin.
+@derive(Eq, Show)
+pub struct Addon {
+    /// What the settings call it: a path or the name of a package.
+    pub target: str
+    /// What it calls itself, once it was loaded.
+    pub id: str = ""
+    pub version: str = ""
+    pub state: AddonState = .Starting
+    pub error: str = ""
+    /// What it wants and this program does not have.
+    pub missing: Vec<str> = []
+    /// What else the person should know, such as a hook that takes too long.
+    pub notes: Vec<str> = []
+}
+
+/// Why a plugin cannot be loaded, in words for the person.
+priv struct AddonFault { text: str }
+
+/// What is kept about the host while this runs. It lives in `State`, so look at it under the lock.
+pub struct HostState {
+    stage: HostStage = .Off
+    /// Whether the task that looks after it has begun.
+    kept: bool = false
+    /// The plugins it was started for, and whether these have changed since.
+    asked: str = ""
+    again: bool = false
+    all: Vec<Addon> = []
+    /// Hooks that something is registered for, `name` or `name:provider`, and events that are awaited.
+    hooks: Vec<str> = []
+    events: Vec<str> = []
+    /// Built-in tools that a plugin took away, and those that are described in another way now.
+    gone: Vec<str> = []
+    words: Vec<ToolSpec> = []
+    /// Its process, as it says itself before it loads anything, and only then.
+    pid: u64 = 0
+    up: bool = false
+    /// Whether it may hang, so that nothing is asked of it until that is clear, and whether it does.
+    suspect: bool = false
+    hangs: bool = false
+    /// The pieces of plugins that run now: a number, whose it is and what it does.
+    at: Vec<(u64, str, str)> = []
+    /// Calls of tools under way, and what these want the person to be asked: the question's ID and its JSON.
+    calls: Vec<HostCall> = []
+    asserts: Vec<(str, str)> = []
+    /// What the person was told, so that a new start does not say it again.
+    told: Vec<str> = []
+}
+
+priv struct HostCall { id: str, sid: str, message: str, root: str, agent: str, slot: u64 }
+
+// --- Which plugins there are ---
+
+/// Whether an entry of the settings is about plugins that are named elsewhere: `-acme`, `acme.*`, `*`.
+priv fn is_about_others(target: str) -> bool { target.starts_with("-") || target == "*" || target.ends_with(".*") }
+
+/// Whether a plugin was found in a `plugins` folder, and not named in the settings.
+priv fn is_found(target: str, folders: Vec<(str, Voice)>) -> bool {
+    let dir = std.path.parent(target) ?? ""
+    folders.any { f => dir == "${f.0}/plugin" || dir == "${f.0}/plugins" }
+}
+
+/// The plugins as OpenCode orders them: first those found in folders, then what the settings name.
+fn Hub.plugin_list(h: Hub) -> Vec<PluginDef> needs { std.sys.Fs } {
+    let all = h.state.with { mut s => s.settings.plugins.clone() }
+    if all.is_empty() { return all }
+    let folders = settings_folders(h.setup.place.root, h.setup.place.home, h.setup.env)
+    let out = [p.clone() for p in all if is_found(p.target, folders)]
+    for p in all { if !is_found(p.target, folders) { out.push(p.clone()) } }
+    out
+}
+
+/// Adds the job of the host when there are plugins and it does not run, and stops it when there are none.
+pub fn Hub.plugin_jobs(h: Hub, mut todo: Vec<Job>) needs { Io, Parts } {
+    let list = h.plugin_list()
+    let named = list.any { p => !is_about_others(p.target) }
+    if !named {
+        h.state.with { mut s =>
+            s.host.asked = ""
+            if !s.host.kept { s.host.all = [] }
+        }
+        h.stop_partner(ADDON_KEEPER)
+        return
+    }
+    let asked = std.text.join(["${p.target} ${p.options}" for p in list], "\n")
+    if h.state.with({ mut s => s.host.asked == asked }) { return }
+    h.state.with { mut s =>
+        s.host.asked = asked.clone()
+        s.host.stage = .Starting
+    }
+    if h.open_partner(ADDON_KEEPER).is_some() { todo.push(.Plugins); return }
+    if h.state.with({ mut s =>
+        s.host.again = s.partners.any { w => w.owner == ADDON_KEEPER }
+        s.host.again
+    }) { h.stop_partner(ADDON_HOST) } else { h.no_host("too many programs run already") }
+}
+
+/// Notes that no plugin runs, and why.
+fn Hub.no_host(h: Hub, why: str) needs { std.sys.Clock, Parts } {
+    h.state.with { mut s =>
+        s.host.stage = .Off
+        s.host.hangs = false
+        if s.host.all.is_empty() { s.host.all = [Addon { target: p.target.clone() } for p in s.settings.plugins if !is_about_others(p.target)] }
+        for a in mut s.host.all { if a.state is .Starting | .Installing | .Active { a.state = .Failed; a.error = why.clone() } }
+    }
+    h.tell_loaded()
+}
+
+// --- The host ---
+
+/// The host is spoken to over two channels of their own, 3 and 4. What a plugin prints is no message, and
+/// goes where the complaints go.
+priv const OWN_CHANNELS: str = r#"exec 3<&0 4>&1 0</dev/null 1>&2; exec "$0" "$@""#
+
+/// Bun, or else Node. OpenCode is a Bun program, so that is what plugins are written for.
+priv fn find_runtime(home: str, env: std.sys.EnvMap) -> Option<(str, bool)> needs { std.sys.Fs } {
+    if find_program("bun", "/", env) is .Some(p) { return .Some((p, true)) }
+    let own = "$home/.bun/bin/bun"
+    if std.sys.Fs.exists(own) ?? false { return .Some((own, true)) }
+    if find_program("node", "/", env) is .Some(p) { return .Some((p, false)) }
+    .None
+}
+
+/// The folder for the host's script, for packages, and for what plugins keep and print.
+pub fn plugin_data(data: str) -> str { "$data/plugins" }
+
+priv fn write_host(data: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${plugin_data(data)}/host.mjs"
+    if (std.sys.Fs.read_text(path) ?? "") == HOST_SCRIPT { return path }
+    write_private(path, HOST_SCRIPT)?
+    path
+}
+
+/// The command that starts the host. It starts in its own folder: Bun reads settings where it starts, and
+/// those of a project could have it run something.
+fn Hub.host_command(h: Hub, lock: str) -> std.sys.Command needs { std.sys.Fs } fails { AddonFault } {
+    let place = h.setup.place
+    let .Some((program, is_bun)) = find_runtime(place.home, h.setup.env) else { fail AddonFault { text: "neither Bun nor Node was found, and plugins need one of them" } }
+    let script = write_host(place.data) catch { e => fail AddonFault { text: "the program that runs them cannot be written: ${io_text(e)}" } }
+    let words: Vec<str> = if is_bun { [program, "--no-install", "--smol", script] } else { [program, "--no-warnings", "--optimize-for-size", script] }
+    let args: Vec<str> = ["-c", OWN_CHANNELS]
+    args.append_move(words)
+    let cmd = under_guard(lock, "/bin/sh", args)
+    cmd.cwd = plugin_data(place.data)
+    cmd.env = .Some(h.env_for([]))
+    cmd
+}
+
+/// The task of the host: starts it, looks after it, and starts it again when it ended by itself. While it
+/// does, more tasks of this kind each put one question of a plugin to the person.
+pub fn Hub.run_plugin_host(h: Hub) needs { Io, Parts } {
+    let (ask, first) = h.state.with { mut s =>
+        let ask: Option<(str, str)> = if s.host.asserts.is_empty() { .None } else { .Some(std.Vec.remove(mut s.host.asserts, 0) ?? ("", "")) }
+        let first = ask.is_none() && !s.host.kept
+        if first { s.host.kept = true }
+        (ask, first)
+    }
+    if ask is .Some(x) { h.assert_for_plugin(x.0, x.1) }
+    if first { h.keep_host() }
+}
+
+fn Hub.keep_host(h: Hub) needs { Io, Parts } {
+    let .Some(slot) = h.partner_slot(ADDON_KEEPER) else { return }
+    let lock = hold_lock(h.setup.place.data, ADDON_HOST)
+    h.keep_host_running(slot, if lock.is_some() { lock_path(h.setup.place.data, ADDON_HOST) } else { "" })
+    if move lock is .Some(fd) { std.sys.Fs.close_quiet(move fd); remove_quiet(lock_path(h.setup.place.data, ADDON_HOST)) }
+}
+
+fn Hub.keep_host_running(h: Hub, slot: u64, lock: str) needs { Io, Parts } {
+    // Plugins that are left out because the host ended while they ran, each with what is said about it, and
+    // those whose tool did that once.
+    let out: Vec<(str, str)> = []
+    let once: Vec<str> = []
+    let unknown: u64 = 0
+    while true {
+        // Told to stop before it began.
+        if h.slots[slot].stopped() && h.after_host(slot, "") == .Done { return }
+        h.state.with { mut s => s.host.again = false }
+        let list = h.plugin_list()
+        h.state.with { mut s =>
+            s.host = HostState {
+                stage: .Starting, kept: true, again: s.host.again, asked: s.host.asked.clone(), told: s.host.told.clone(),
+                all: [Addon { target: p.target.clone() } for p in list if !is_about_others(p.target)],
+            }
+        }
+        h.tell_addons([])
+        let began = std.sys.Clock.now()
+        let why = h.host_life(slot, lock, list, out)
+        h.drop_plugin_tools()
+        let next = h.after_host(slot, why)
+        if next == .Done { h.tell_addons([]); return }
+        if next == .Anew { out.clear(); unknown = 0; continue }
+        // It ended by itself, or did not answer any more.
+        let last: Option<(u64, str, str)> = h.state.with { mut s => if s.host.at.is_empty() { .None } else { .Some(s.host.at[s.host.at.len() - 1].clone()) } }
+        let hung = h.state.with { mut s => s.host.hangs }
+        if last is .Some(x) {
+            let did = "${if hung { "hung" } else { "ended the program that runs all plugins" }} (${x.2})"
+            // A tool can be busy with something long when the person stops it.
+            if x.2.starts_with("the tool ") && !once.contains(x.1) {
+                once.push(x.1.clone())
+                h.addon_said(x.1, "$did, so all plugins were loaded again")
+            } else if !out.any({ o => o.0 == x.1 }) { out.push((x.1.clone(), "it $did")) }
+        } else { unknown = if std.sys.Clock.now() - began > LONG_NS { 1 } else { unknown + 1 } }
+        if unknown == 2 {
+            h.no_host(if h.state.with({ mut s => s.host.hangs }) { "one of the plugins hangs, and it is not known which" } else { "the program that runs them ended twice: $why" })
+            if h.after_host(slot, "") == .Done { return }
+            out.clear()
+            unknown = 0
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum HostNext { Done, Anew, Repair }
+
+/// What to do now that the host has ended. When nothing is left to do, the task gives up its place in the
+/// same moment, so that new settings either find it here or start another.
+fn Hub.after_host(h: Hub, slot: u64, why: str) -> HostNext {
+    h.state.with { mut s =>
+        if s.host.again && !raised(h.quit) {
+            s.host.again = false
+            h.slots[slot].set(false)
+            return .Anew
+        }
+        if (s.host.hangs || !why.is_empty()) && !raised(h.quit) && !h.slots[slot].stopped() { return .Repair }
+        s.host.stage = .Off
+        s.host.kept = false
+        if s.host.asked.is_empty() { s.host.all = [] }
+        s.partners.retain { w => w.owner != ADDON_KEEPER }
+        .Done
+    }
+}
+
+/// The host from its start to its end. Returns why it ended, or nothing when that was meant.
+fn Hub.host_life(h: Hub, slot: u64, lock: str, list: Vec<PluginDef>, out: Vec<(str, str)>) -> str needs { Io, Parts } {
+    let cmd = h.host_command(lock) catch { AddonFault { text } => { h.no_host(text); return "" } }
+    if h.open_partner(ADDON_HOST).is_none() { h.no_host("too many programs run already"); return "" }
+    let why = ""
+    scope {
+        let work = fork {
+            let why = h.run_partner(ADDON_HOST, cmd, { line => h.host_said(line) })
+            h.slots[slot].ring()
+            why
+        }
+        if !h.load_plugins(slot, list, out) { h.end_host() }
+        h.watch_host(slot)
+        why = std.tasks.Task.join_ok(move work)
+    }
+    why
+}
+
+/// Ends the host the hard way, once. Its task notices, and ends what it started.
+fn Hub.end_host(h: Hub) needs { std.sys.Process } {
+    let pid = h.state.with { mut s => std.mem.replace(mut s.host.pid, 0) }
+    if pid > 1 { std.sys.Process.kill(pid, std.sys.SIGKILL) ?? () }
+    if h.partner_slot(ADDON_HOST) is .Some(i) { h.slots[i].ring() }
+}
+
+/// Waits until the host ends. Meanwhile finds out whether it hangs, when a hook had no answer.
+fn Hub.watch_host(h: Hub, slot: u64) needs { std.sys.Clock, std.sys.Process } {
+    while h.has_partner(ADDON_HOST) {
+        let (suspect, works, hangs, again) = h.state.with { mut s => (s.host.suspect, !s.host.calls.is_empty(), s.host.hangs, s.host.again) }
+        if raised(h.quit) || h.slots[slot].stopped() || again {
+            h.stop_partner(ADDON_HOST)
+            let until = std.sys.Clock.now() + END_MS * 1_000_000
+            while h.has_partner(ADDON_HOST) && std.sys.Clock.now() < until { h.slots[slot].wait(100) }
+            // It does not even read what it is sent, and its task waits for that.
+            if h.has_partner(ADDON_HOST) { h.end_host() }
+            while h.has_partner(ADDON_HOST) { h.slots[slot].wait(100) }
+            return
+        }
+        if suspect && !hangs {
+            let answer = h.partner_call(ADDON_HOST, "ping", "{}", slot, PING_MS)
+            // A tool may be at work all this time. Only the person ends that.
+            hangs = answer == .Err(.TooSlow) && !works
+            h.state.with { mut s =>
+                if answer.is_ok() { s.host.suspect = false }
+                if hangs { s.host.hangs = true; s.host.stage = .Starting }
+            }
+        }
+        if hangs { h.end_host() }
+        h.slots[slot].wait(if suspect || hangs { 1_000 } else { 60_000 })
+    }
+}
+
+// --- Loading the plugins ---
+
+/// Has the host load every plugin, one after another. False when it did not come back from one.
+fn Hub.load_plugins(h: Hub, slot: u64, list: Vec<PluginDef>, out: Vec<(str, str)>) -> bool needs { Io, Parts } {
+    let place = h.setup.place
+    let ops = std.text.join(["{\"target\":${ocb.quote(p.target)}}" for p in list], ",")
+    let tools = std.text.join([spec_json(t) for t in Parts.specs()], ",")
+    let top = repository_of(place.root)
+    let begin = "{\"data\":${ocb.quote(plugin_data(place.data))},\"app\":{\"name\":\"ocb\",\"version\":\"$PLUGIN_API\",\"channel\":\"latest\"},\"location\":{\"directory\":${ocb.quote(place.root)},\"project\":{\"id\":\"global\",\"directory\":${ocb.quote(top)},\"canonical\":${ocb.quote(top)}}},\"ops\":[$ops],\"tools\":[$tools]}"
+    match h.partner_call(ADDON_HOST, "begin", begin, slot, LOAD_MS) {
+        .Ok(_) => {},
+        // Such as a Node that is too old.
+        .Err(.Refused { message, .. }) => { h.no_host(message); h.stop_partner(ADDON_HOST); return true },
+        .Err(e) => return e != .TooSlow,
+    }
+    let folders = settings_folders(place.root, place.home, h.setup.env)
+    for i in 0..list.len() {
+        let p = list[i]
+        if is_about_others(p.target) { continue }
+        if out.find_index({ o => o.0 == p.target }) is .Some(k) { h.addon_failed(p.target, out[k].1); continue }
+        // The host may start again hours after the settings were read, with code that nobody has allowed.
+        if !p.print.is_empty() && code_print(p.target) != p.print {
+            h.addon_failed(p.target, "its code changed after this project was allowed to run it")
+            // Then nothing of the project is wanted any more, and the host is on its way out.
+            if h.asks_again() { return true }
+            continue
+        }
+        let where = ""
+        try {
+            where = if p.target.starts_with("/") { local_plugin(p.target, is_found(p.target, folders))? } else { h.package_plugin(slot, p.target)? }
+        } catch { AddonFault { text } => { h.addon_failed(p.target, text); continue } }
+        // It is the ID of one that is there already.
+        if where.is_empty() { h.state.with { mut s => s.host.all.retain { a => a.target != p.target } }; continue }
+        match h.partner_call(ADDON_HOST, "load", "{\"at\":$i,\"target\":${ocb.quote(p.target)},\"options\":${p.options},$where}", slot, LOAD_MS) {
+            .Ok(text) => h.addon_loaded(p.target, std.json.Value.parse(text) ?? std.json.Value.Null),
+            .Err(.Refused { message, .. }) => h.addon_failed(p.target, message),
+            .Err(e) => { h.state.with { mut s => s.host.hangs = e == .TooSlow }; return e != .TooSlow },
+        }
+    }
+    match h.partner_call(ADDON_HOST, "ready", "{}", slot, HOOK_MS) {
+        .Ok(text) => h.take_wants(std.json.Value.parse(text) ?? std.json.Value.Null),
+        .Err(e) => { h.state.with { mut s => s.host.hangs = e == .TooSlow }; return e != .TooSlow },
+    }
+    h.state.with { mut s => s.host.stage = .Up }
+    h.tell_loaded()
+    true
+}
+
+/// The version of OpenCode whose plugins this follows.
+priv const PLUGIN_API: str = "2.6.6"
+
+priv fn spec_json(t: ToolSpec) -> str { "{\"name\":${ocb.quote(t.name)},\"description\":${ocb.quote(t.about)},\"input\":${object_or_empty(t.schema)}}" }
+
+/// The repository a directory is in, or the directory itself.
+priv fn repository_of(root: str) -> str needs { std.sys.Fs } {
+    let (dirs, git) = instruction_dirs(root)
+    if git { dirs[dirs.len() - 1].clone() } else { root.clone() }
+}
+
+/// Where the host finds a plugin that is here already.
+priv fn local_plugin(target: str, found: bool) -> str needs { std.sys.Fs } fails { AddonFault } {
+    let real = std.sys.Fs.resolve(target) catch { _ => fail AddonFault { text: "it is not there" } }
+    let st = std.sys.Fs.stat(real) catch { _ => fail AddonFault { text: "it is not there" } }
+    if st.kind is .Dir { return "\"found\":$found,\"folder\":${ocb.quote(target)}" }
+    if !found { fail AddonFault { text: "the settings can only name a folder or a package. OpenCode does not take a single file there either: it belongs in a `plugins` folder" } }
+    "\"file\":${ocb.quote(target)}"
+}
+
+/// Installs a package unless it is there. Empty when the word is no package but the ID of a plugin.
+fn Hub.package_plugin(h: Hub, slot: u64, target: str) -> str needs { Io, Parts } fails { AddonFault } {
+    h.state.with { mut s => for a in mut s.host.all { if a.target == target { a.state = .Installing } } }
+    h.tell_addons([])
+    let got = h.partner_call(ADDON_HOST, "install", "{\"target\":${ocb.quote(target)}}", slot, INSTALL_MS)
+    h.state.with { mut s => for a in mut s.host.all { if a.target == target { a.state = .Starting } } }
+    match got {
+        .Ok(text) => {
+            let v = std.json.Value.parse(text) ?? std.json.Value.Null
+            if ocb.flag_at(v, "known") { "" } else { "\"isPackage\":true,\"folder\":${ocb.quote(ocb.text_at(v, "folder"))}" }
+        },
+        .Err(.Refused { message, .. }) => fail AddonFault { text: "it could not be installed: $message" },
+        .Err(_) => fail AddonFault { text: "it could not be installed" },
+    }
+}
+
+/// What a plugin says, such as an error, can be of any length and hold anything.
+priv fn brief_note(text: str) -> str { ocb.fit(ocb.tidy(text), 400) }
+
+/// Changes what is known of a plugin.
+fn Hub.addon(h: Hub, target: str, change: (mut Addon) -> ()) { h.state.with { mut s => for a in mut s.host.all { if a.target == target { change(mut a) } } } }
+
+fn Hub.addon_failed(h: Hub, target: str, why: str) {
+    h.addon(target) { mut a =>
+        a.state = .Failed
+        a.error = brief_note(why)
+    }
+}
+
+fn Hub.addon_loaded(h: Hub, target: str, v: std.json.Value) {
+    h.addon(target) { mut a =>
+        a.id = ocb.text_at(v, "id")
+        a.version = ocb.text_at(v, "version")
+        a.error = brief_note(ocb.text_at(v, "error"))
+        a.state = match ocb.text_at(v, "state") { "active" => .Active, "off" => .Off, _ => .Failed }
+        for part in ocb.texts_at(v, "missing") { if !a.missing.contains(part) { a.missing.push(part.clone()) } }
+    }
+}
+
+// --- Telling the person ---
+
+/// What it calls itself, or else its file, its folder or its package.
+fn Addon.name(a: Addon) -> str { if !a.id.is_empty() { a.id.clone() } else if a.target.starts_with("/") { leaf_of(a.target) } else { a.target.clone() } }
+
+/// A plugin as OpenCode lists it. `unsupported` and `notes` are only here, and so are two of the states.
+fn Addon.json(a: Addon) -> str {
+    let version = if a.version.is_empty() { "" } else { ",\"version\":${ocb.quote(a.version)}" }
+    let source = if a.target.starts_with("/") { "{\"type\":\"local\",\"path\":${ocb.quote(a.target)}}" } else { "{\"type\":\"package\",\"target\":${ocb.quote(a.target)}$version}" }
+    let state = match a.state {
+        .Active | .Off => "{\"status\":\"active\"}",
+        .Failed => "{\"status\":\"failed\",\"error\":${ocb.quote(a.error)}}",
+        .Installing => "{\"status\":\"installing\"}",
+        .Starting => "{\"status\":\"starting\"}",
+    }
+    let id = if a.id.is_empty() { "" } else { "\"id\":${ocb.quote(a.id)}," }
+    "{$id\"source\":$source,\"features\":{\"server\":true},\"state\":$state,\"unsupported\":${list_json(a.missing)},\"notes\":${list_json(a.notes)}}"
+}
+
+fn Hub.addons_json(h: Hub) -> str { h.state.with { mut s => "[${std.text.join([a.json() for a in s.host.all if a.state != .Off], ",")}]" } }
+
+/// Says that something about the plugins changed. `news` has the names of plugins and what to tell about each.
+fn Hub.tell_addons(h: Hub, news: Vec<(str, str)>) needs { std.sys.Clock, Parts } {
+    let fresh = h.state.with { mut s =>
+        let out = [n.clone() for n in news if !s.host.told.contains("${n.0}: ${n.1}")]
+        for n in out { s.host.told.push("${n.0}: ${n.1}") }
+        out
+    }
+    let said = std.text.join(["{\"plugin\":${ocb.quote(n.0)},\"text\":${ocb.quote(n.1)}}" for n in fresh], ",")
+    h.emit("plugin.updated", h.setup.place.root, "", "{\"plugins\":${h.addons_json()},\"news\":[$said]}")
+}
+
+/// Tells, once they were loaded, which plugins do not run and what others cannot do here.
+fn Hub.tell_loaded(h: Hub) needs { std.sys.Clock, Parts } {
+    let news = h.state.with { mut s =>
+        let out: Vec<(str, str)> = []
+        for a in s.host.all {
+            if a.state == .Failed { out.push((a.name(), "does not run: ${a.error}")) }
+            else if a.state == .Active {
+                if !a.missing.is_empty() { out.push((a.name(), lacks(a.missing))) }
+                for n in a.notes { out.push((a.name(), n.clone())) }
+            }
+        }
+        out
+    }
+    h.tell_addons(news)
+}
+
+/// What to say about parts that this program does not have.
+pub fn lacks(parts: Vec<str>) -> str { "works only in part here. Not supported: ${std.text.join(parts, ", ")}" }
+
+/// Tells something about one plugin.
+fn Hub.addon_said(h: Hub, target: str, text: str) needs { std.sys.Clock, Parts } {
+    let name = h.state.with { mut s =>
+        for a in s.host.all { if a.target == target { return a.name() } }
+        leaf_of(target)
+    }
+    h.tell_addons([(name, text.clone())])
+}
+
+/// The same while all are at work. What comes up before that is told once they are.
+fn Hub.addon_news(h: Hub, target: str, text: str) needs { std.sys.Clock, Parts } {
+    if h.state.with({ mut s => s.host.stage == .Up }) { h.addon_said(target, text) }
+}
+
+// --- What the host says ---
+
+/// Takes a message of the host that answers nothing. This runs in the task that listens to it, so nothing
+/// here may ask it anything.
+fn Hub.host_said(h: Hub, line: str) needs { Io, Parts } {
+    let v = std.json.Value.parse(line) ?? return
+    let .Some(p) = v.get_view("params") else { return }
+    let target = ocb.text_at(p, "target")
+    match ocb.text_at(v, "method") {
+        "up" => h.state.with { mut s => if !s.host.up { s.host.up = true; s.host.pid = ocb.num_at(p, "pid") } },
+        "at" => h.state.with { mut s => s.host.at.push((ocb.num_at(p, "n"), target.clone(), ocb.text_at(p, "what"))) },
+        "past" => h.state.with { mut s => s.host.at.retain { x => x.0 != ocb.num_at(p, "n") } },
+        "changed" => h.take_wants(p),
+        "missing" => {
+            let part = brief_note(ocb.text_at(p, "part"))
+            let new = false
+            h.addon(target) { mut a => if !a.missing.contains(part) && a.missing.len() < NOTES_MAX { a.missing.push(part.clone()); new = true } }
+            if new { h.addon_news(target, lacks([part])) }
+        },
+        "tell" => {
+            let text = brief_note(ocb.text_at(p, "text"))
+            let new = false
+            h.addon(target) { mut a => if !a.notes.contains(text) && a.notes.len() < NOTES_MAX { a.notes.push(text.clone()); new = true } }
+            if new { h.addon_news(target, text) }
+        },
+        "failed" => {
+            h.addon_failed(target, ocb.text_at(p, "error"))
+            h.addon_news(target, "does not run any more: ${brief_note(ocb.text_at(p, "error"))}")
+        },
+        "progress" => {
+            let (id, sid) = (ocb.text_at(p, "call"), ocb.text_at(p, "sessionID"))
+            let call: Option<HostCall> = h.state.with { mut s => if s.host.calls.find_index({ c => c.id == id && c.sid == sid }) is .Some(i) { .Some(s.host.calls[i].clone()) } else { .None } }
+            if call is .Some(c) && p.get_view("metadata") is .Some(m) {
+                h.emit("session.tool.progress", c.root, c.sid, step_json(c.sid, c.message, "\"id\":${ocb.quote(c.id)},\"metadata\":${object_or_empty(hide_keys(m.encode(), h.keys()))}"))
+            }
+        },
+        "assert" => {
+            h.state.with { mut s => s.host.asserts.push((ocb.text_at(v, "id"), p.encode())) }
+            let _ = h.later(.Plugins)
+        },
+        "api" => {
+            let (status, body) = h.plugin_asks(ocb.text_at(p, "method"), ocb.text_at(p, "path"), ocb.text_at(p, "body"))
+            h.answer_plugin(ocb.text_at(v, "id"), status, body)
+        },
+        _ => {},
+    }
+}
+
+/// Takes in what the plugins want: hooks, events and tools.
+fn Hub.take_wants(h: Hub, v: std.json.Value) needs { std.sys.Clock, Parts } {
+    let tools: Vec<(str, ExtraTool)> = []
+    let words: Vec<ToolSpec> = []
+    if v.get_view("tools") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(t) = list.at_view(i) else { continue }
+            let id = ocb.text_at(t, "plugin")
+            tools.push((id.clone(), ExtraTool {
+                name: ocb.text_at(t, "name"), own_name: ocb.text_at(t, "name"), maker: .Plugin { id }, about: ocb.text_at(t, "about"),
+                schema: schema_of(t), action: ocb.text_at(t, "action"), acts_on: subject_of(ocb.text_at(t, "name")),
+            }))
+        }
+    }
+    if v.get_view("words") is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(t) { words.push(ToolSpec { name: ocb.text_at(t, "name"), about: ocb.text_at(t, "about"), schema: schema_of(t) }) } }
+    }
+    h.state.with { mut s =>
+        s.host.hooks = ocb.texts_at(v, "hooks")
+        s.host.events = ocb.texts_at(v, "events")
+        s.host.gone = ocb.texts_at(v, "gone")
+        s.host.words = words.clone()
+    }
+    let before = h.state.with { mut s => [id.clone() for id in plugin_makers(s.tools)] }
+    for id in before { if !tools.any({ t => t.0 == id }) { h.drop_tools(.Plugin { id: id.clone() }) } }
+    let done: Vec<str> = []
+    for (id, _) in tools {
+        if done.contains(id) { continue }
+        done.push(id.clone())
+        let refused = h.set_tools(.Plugin { id: id.clone() }, [t.1.clone() for t in tools if t.0 == id])
+        if !refused.is_empty() { h.tell_addons([(id.clone(), "its tool $r") for r in refused]) }
+    }
+}
+
+priv fn schema_of(t: std.json.Value) -> str { if t.get_view("schema") is .Some(x) { x.encode() } else { "{\"type\":\"object\",\"properties\":{}}" } }
+
+/// What a plugin's tool that stands in for a built-in one acts on, so that rules about that still hold.
+priv fn subject_of(name: str) -> str { match name { "shell" => "command", "read" | "write" | "edit" => "path", "webfetch" => "url", _ => "" } }
+
+priv fn plugin_makers(tools: Vec<ExtraTool>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in tools { if t.maker is .Plugin { id } { if !out.contains(id) { out.push(id.clone()) } } }
+    out
+}
+
+fn Hub.drop_plugin_tools(h: Hub) { h.state.with { mut s => s.tools.retain { t => !(t.maker is .Plugin { .. }) } } }
+
+/// What plugins may ask the engine for: to look at things, and to work with sessions as a person does.
+/// Never to answer a permission question, to change logins, or to say that a project may do more.
+priv fn may_ask(method: str, parts: Vec<str>) -> bool {
+    let n = parts.len()
+    if n == 0 { return false }
+    match method {
+        "get" => parts[0] is "session" | "agent" | "command" | "mcp" | "model" | "plugin" | "provider",
+        "delete" => parts[0] == "session" && n == 2,
+        "post" => parts[0] == "session" && (n == 1 || (n == 3 && parts[2] is "agent" | "model" | "command" | "compact" | "interrupt" | "prompt" | "synthetic")),
+        _ => false,
+    }
+}
+
+/// Answers a plugin that uses the context as a client of the server.
+fn Hub.plugin_asks(h: Hub, method: str, path: str, body: str) -> (u16, str) needs { Io, Parts } {
+    let r = Route.parse(path)
+    let way = ocb.lower(method)
+    if !may_ask(way, r.parts) { return refused(Refusal { status: 403, tag: "ForbiddenError", message: "Plugins cannot do this in ocb: $method $path" }) }
+    let todo: Vec<Job> = []
+    let what = if r.parts.len() == 3 { r.parts[2].clone() } else { "" }
+    let answer = if way == "post" && what is "prompt" | "command" | "synthetic" { h.plugin_says(r.parts[1], what, body, mut todo) } else { h.answer(Call { number: 0, method: way, path: path.clone(), body: body.clone() }, mut todo) }
+    for j in todo { let _ = h.later(j.clone()) }
+    answer
+}
+
+/// Gives a session a prompt or a report from a plugin. It does not go the way of a person's prompt, because
+/// that asks the hooks, and the host that has them waits for this very answer.
+fn Hub.plugin_says(h: Hub, sid: str, what: str, body: str, mut todo: Vec<Job>) -> (u16, str) needs { Io, Parts } {
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    let text = ocb.text_at(v, "text")
+    try {
+        let .Some(info) = h.info(sid) else { fail missing("Session", "sessionID", sid) }
+        if what == "command" {
+            let name = ocb.text_at(v, "name")
+            text = command_prompt(name, text, info.directory) ?? fail missing("Command", "command", name)
+        }
+        if text.trim().is_empty() { fail invalid("The prompt is empty") }
+        let kind: SavedKind = if what == "synthetic" { .Report } else { .User }
+        let said = Saved { id: Parts.new_id("msg"), kind, text, about: ocb.text_at(v, "description"), created: now_ms() }
+        let taken = h.take_in(info, said, false, mut todo)?
+        if what == "command" { NOTHING } else { taken }
+    } catch { Refusal { status, tag, message, about } => refused(Refusal { status, tag, message, about }) }
+}
+
+fn Hub.answer_plugin(h: Hub, id: str, status: u16, body: str) {
+    let _ = h.partner_send(ADDON_HOST, "{\"jsonrpc\":\"2.0\",\"id\":${ocb.quote(id)},\"result\":{\"status\":$status,\"body\":${if body.is_empty() { "null" } else { body }}}}")
+}
+
+/// `ctx.permission.assert`: a tool of a plugin wants leave for something of its own. The rules decide, or
+/// else the person. "Allow always" is only offered for what no built-in tool does, or a plugin could have
+/// the person allow more than the box is about.
+fn Hub.assert_for_plugin(h: Hub, id: str, input: str) needs { Io, Parts } {
+    let v = std.json.Value.parse(input) ?? std.json.Value.Null
+    let sid = ocb.text_at(v, "sessionID")
+    let from = if v.get_view("source") is .Some(x) { ocb.text_at(x, "id") } else { "" }
+    let call: Option<HostCall> = h.state.with { mut s =>
+        for c in s.host.calls { if c.sid == sid && (from.is_empty() || from == c.id) { return .Some(c.clone()) } }
+        .None
+    }
+    let .Some(c) = call else { h.answer_plugin(id, 403, "{\"message\":\"In ocb a plugin can only ask for permission while its tool runs\"}"); return }
+    let action = action_named(ocb.text_at(v, "action"))
+    let on = ocb.texts_at(v, "resources")
+    if on.is_empty() { on.push("*") }
+    let own = Parts.specs().any({ t => action_named(t.name) == action }) || action is "external_directory" | "question" | "subagent"
+    let want = Want { action: action.clone(), on: [[x.clone()] for x in on], line: if action == "shell" { std.text.join(on, "\n") } else { "" } }
+    let gate = Gate {
+        action: action.clone(), resources: on.clone(), save: if own { [] } else { ocb.texts_at(v, "save") },
+        metadata: "{\"input\":${if v.get_view("metadata") is .Some(m) { object_or_empty(m.encode()) } else { "{}" }}${if v.get_view("metadata") is .Some(m) && ocb.flag_at(m, "required") { ",\"required\":true" } else { "" }}}",
+    }
+    let r = Run { sid: c.sid.clone(), slot: c.slot, place: Place { root: c.root.clone(), ..h.setup.place.clone() } }
+    let why = match judge(h.rules_for(c.root, c.agent), [want], { _ => gate.clone() }) {
+        .Free => "",
+        .Refused { why } => why.clone(),
+        .Asks { gate: asked } => match h.permit(r, c.message, c.id, asked) {
+            .Free | .Given => "",
+            .Refused { why } | .Stopped { why } => why.clone(),
+        },
+    }
+    if action.is_empty() { why = "The action is missing" }
+    if why.is_empty() { h.answer_plugin(id, 200, "{}") } else { h.answer_plugin(id, 403, "{\"message\":${ocb.quote(why)}}") }
+}
+
+/// Hands an event on to the plugins that wait for it. It looks at the state, so an event must not be made
+/// while that is locked.
+pub fn Hub.tell_plugins(h: Hub, kind: str, json: str) {
+    // Where to sign in is nobody else's business.
+    if kind.starts_with("integration.attempt") || kind.starts_with("project.") { return }
+    let slot: Option<u64> = h.state.with { mut s =>
+        if s.host.stage == .Off || s.host.events.is_empty() || !(s.host.events.contains(kind) || s.host.events.contains("*")) { return .None }
+        for w in mut s.partners {
+            if w.owner != ADDON_HOST { continue }
+            if w.outbox.len() < EVENTS_MAX { w.outbox.push("{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":$json}") }
+            return .Some(w.slot)
+        }
+        .None
+    }
+    if slot is .Some(i) { h.slots[i].ring() }
+}
+
+// --- Hooks ---
+
+/// Waits while plugins are being loaded, at most `ms`. Returns whether it had to. A run waits on its own
+/// bell, `slot`, so that the person can stop it.
+fn Hub.await_plugins(h: Hub, slot: u64, ms: u64) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    let waited = false
+    while h.state.with({ mut s => s.host.stage == .Starting }) && std.sys.Clock.now() < until && !raised(h.quit) {
+        waited = true
+        if h.slots[slot].stopped() { return true }
+        h.slots[slot].wait(20)
+    }
+    waited
+}
+
+/// Whether some plugin wants this hook, for this provider if it is about one.
+priv fn State.hooked(s: State, name: str, provider: str) -> bool {
+    s.host.stage == .Up && !s.host.suspect && s.host.hooks.any { x => x == name || (!provider.is_empty() && x == "$name:$provider") }
+}
+
+/// The host did not answer in time. While a tool is at work that may be why. Otherwise a plugin hangs: then
+/// the host is started again without it, and what comes next waits for that.
+fn Hub.host_is_deaf(h: Hub) needs { std.sys.Clock, Parts } {
+    let last: Option<(u64, str, str)> = h.state.with { mut s =>
+        if s.host.hangs || s.host.at.is_empty() { s.host.suspect = true; return .None }
+        .Some(s.host.at[s.host.at.len() - 1].clone())
+    }
+    let busy = h.state.with { mut s =>
+        if s.host.calls.is_empty() { return false }
+        s.host.suspect = true
+        true
+    }
+    if busy {
+        // Another one can have a hook that forbids things, and the person counts on it.
+        if last is .Some(x) { h.addon_news(x.1, "keeps all plugins from answering (${x.2}), so ocb goes on without their hooks until that is over") }
+    } else if last is .Some(x) {
+        h.addon_news(x.1, "hangs (${x.2}), so ocb went on without it")
+        h.state.with { mut s =>
+            s.host.hangs = true
+            s.host.stage = .Starting
+        }
+    }
+    if h.partner_slot(ADDON_KEEPER) is .Some(i) { h.slots[i].ring() }
+}
+
+/// Gives an event to the hooks for it. Nothing comes back when they changed nothing, took too long or are gone.
+fn Hub.ask_hooks(h: Hub, name: str, event: str, slot: u64) -> Option<std.json.Value> needs { std.sys.Clock, Parts } {
+    let answer = h.partner_call(ADDON_HOST, "hook", "{\"name\":\"$name\",\"event\":$event}", slot, HOOK_MS)
+    if answer == .Err(.TooSlow) { h.host_is_deaf() }
+    let .Ok(text) = answer else { return .None }
+    let v = std.json.Value.parse(text) ?? return .None
+    if v.is_object() { .Some(v) } else { .None }
+}
+
+priv fn model_ref_json(provider: str, model: str) -> str { "{\"providerID\":${ocb.quote(provider)},\"id\":${ocb.quote(model)}}" }
+
+/// Notes a prompt that the hooks are to see before it is delivered.
+pub fn Hub.show_hooks(h: Hub, id: str) { h.state.with { mut s => if s.host.stage != .Off { s.unseen.push(id.clone()) } } }
+
+/// Before a prompt is delivered: `session.prompt`. It is saved and on the screen by then, so that nobody waits
+/// for a slow plugin but its session. What the person stops here is delivered as they wrote it.
+pub fn Hub.before_prompt(h: Hub, r: Run, mut said: Saved) needs { Io, Parts } {
+    let new = h.state.with { mut s =>
+        let n = s.unseen.len()
+        s.unseen.retain { id => id != said.id }
+        s.unseen.len() < n
+    }
+    if !new { return }
+    let _ = h.await_plugins(r.slot, START_MS)
+    let late: Option<str> = h.state.with { mut s =>
+        if s.host.stage != .Starting { return .None }
+        for a in s.host.all { if a.state is .Starting | .Installing { return .Some(a.name()) } }
+        .None
+    }
+    if late is .Some(name) && !h.slots[r.slot].stopped() { h.tell_addons([(name, "is still being loaded, so it did not see this prompt")]) }
+    if !h.state.with({ mut s => s.hooked("session.prompt", "") }) { return }
+    let event = "{\"sessionID\":${ocb.quote(r.sid)},\"messageID\":${ocb.quote(said.id)},\"text\":${ocb.quote(said.text)},\"files\":[${std.text.join([f.json() for f in said.files], ",")}]}"
+    let .Some(v) = h.ask_hooks("session.prompt", event, r.slot) else { return }
+    if ocb.text_at(v, "text") == said.text { return }
+    said.text = ocb.text_at(v, "text")
+    // The screen has it as it was written.
+    h.emit("session.inbox.cancelled", r.place.root, r.sid, inbox_json(r.sid, said.id))
+    h.emit("session.inbox.enqueued", r.place.root, r.sid, "{\"inboxID\":${ocb.quote(said.id)},\"sessionID\":${ocb.quote(r.sid)},\"item\":{${payload_json(said)},\"delivery\":\"steer\"}}")
+}
+
+/// Whether a request is for a summary and not a step of the work.
+priv fn is_summary(call: ModelCall) -> bool {
+    let n = call.turns.len()
+    if n == 0 || call.turns[n - 1].blocks.is_empty() { return false }
+    let last = call.turns[n - 1].blocks[call.turns[n - 1].blocks.len() - 1]
+    if last is .Text { text } { asks_for_summary(text) } else { false }
+}
+
+/// Before a request goes out: `session.context` and `session.model.request`.
+pub fn Hub.before_request(h: Hub, r: Run, info: SessionInfo, mut call: ModelCall) needs { Io, Parts } {
+    if h.state.with({ mut s => s.host.stage == .Off }) { return }
+    if h.await_plugins(r.slot, INSTALL_MS) { call.tools = h.tools_of(r.place.root, info) }
+    let (gone, words, context, request) = h.state.with { mut s =>
+        (s.host.gone.clone(), s.host.words.clone(), s.hooked("session.context", info.provider), s.hooked("session.model.request", info.provider))
+    }
+    call.tools.retain { t => !gone.contains(t.name) }
+    describe_anew(mut call.tools, words)
+    let summary = is_summary(call)
+    let head = "\"sessionID\":${ocb.quote(info.id)},\"agent\":${ocb.quote(info.agent)},\"model\":${model_ref_json(info.provider, info.model)}"
+    if context && !summary {
+        let tools = std.text.join([spec_json(t) for t in call.tools], ",")
+        let event = "{$head,\"system\":${ocb.quote(call.system)},\"max\":${call.max_output},\"tools\":[$tools],\"messages\":${turns_json(call.turns)}}"
+        if h.ask_hooks("session.context", event, r.slot) is .Some(v) { call.follow(v) }
+    }
+    if request {
+        let base = if h.provider(info.provider) is .Some(p) { p.base } else { "" }
+        let event = "{$head,\"kind\":\"${if summary { "compaction" } else { "primary" }}\",\"baseURL\":${ocb.quote(base)}}"
+        if h.ask_hooks("session.model.request", event, r.slot) is .Some(v) { call.headers = header_pairs(v) }
+    }
+}
+
+priv fn describe_anew(mut tools: Vec<ToolSpec>, words: Vec<ToolSpec>) {
+    for t in mut tools { for w in words { if w.name == t.name { t = ToolSpec { name: w.name.clone(), about: w.about.clone(), schema: w.schema.clone() } } } }
+}
+
+/// Makes of a request what the hooks made of it.
+priv fn ModelCall.follow(mut call: ModelCall, v: std.json.Value) {
+    if v.get_view("system") is .Some(x) { call.system = x.as_str() ?? ""; call.head = 0 }
+    if ocb.num_at(v, "max") > 0 { call.max_output = ocb.num_at(v, "max") }
+    let gone = ocb.texts_at(v, "gone")
+    call.tools.retain { t => !gone.contains(t.name) }
+    let words: Vec<ToolSpec> = []
+    if v.get_view("tools") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(t) = list.at_view(i) else { continue }
+            if t.get_view("input") is .Some(x) && x.is_object() { words.push(ToolSpec { name: ocb.text_at(t, "name"), about: ocb.text_at(t, "description"), schema: x.encode() }) }
+        }
+    }
+    describe_anew(mut call.tools, words)
+    if v.get_view("messages") is .Some(list) && list.is_array() { call.turns = turns_of(list, call.turns) }
+}
+
+/// Headers a plugin adds to requests. Those that say who is asking, or how the body is sent, are not its
+/// own. The host tells the person which ones it left out. This only makes sure of it.
+priv fn header_pairs(v: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(list) = v.get_view("headers") else { return out }
+    for i in 0..list.len() {
+        let .Some(x) = list.at_view(i) else { continue }
+        let name = if x.at_view(0) is .Some(a) { a.as_str() ?? "" } else { "" }
+        let value = if x.at_view(1) is .Some(a) { a.as_str() ?? "" } else { "" }
+        let kept = ocb.lower(name) is "authorization" | "x-api-key" | "anthropic-version" | "content-type" | "content-length" | "transfer-encoding" | "host" | "expect" | "connection"
+        if !name.is_empty() && sent_name_of(name) == name && !kept && http_plain("$name: $value") { out.push((name, value)) }
+    }
+    out
+}
+
+/// Before a call is judged and run: `tool.execute.before`. It may change the arguments. A text refuses
+/// the call and is what the model reads.
+pub fn Hub.before_call(h: Hub, r: Run, m: Saved, c: Asked, mut args: std.json.Value) -> Option<str> needs { Io, Parts } {
+    if h.state.with({ mut s => s.host.stage == .Off }) { return .None }
+    let _ = h.await_plugins(r.slot, START_MS)
+    let (gone, hooked) = h.state.with { mut s => (s.host.gone.contains(c.name), s.hooked("tool.execute.before", "")) }
+    if gone { return .Some("No tool named \"${c.name}\" is currently available. Please use a tool from the available tool list.") }
+    if !hooked { return .None }
+    let .Some(v) = h.ask_hooks("tool.execute.before", "{${call_head(r, m, c)},\"input\":${args.encode()}}", r.slot) else { return .None }
+    let why = ocb.text_at(v, "refused")
+    if !why.is_empty() { return .Some(why) }
+    let .Some(input) = v.get_view("input") else { return .None }
+    if !input.is_object() { return .Some("A plugin changed the arguments of ${c.name} into something that is no object, so it was not run.") }
+    args = input.to_owned()
+    .None
+}
+
+priv fn call_head(r: Run, m: Saved, c: Asked) -> str { "\"tool\":${ocb.quote(c.name)},${call_place(r, m, c)}" }
+priv fn call_place(r: Run, m: Saved, c: Asked) -> str { "\"sessionID\":${ocb.quote(r.sid)},\"agent\":${ocb.quote(m.agent)},\"messageID\":${ocb.quote(m.id)},\"id\":${ocb.quote(c.id)}" }
+
+/// After a call has run: `tool.execute.after`.
+pub fn Hub.after_call(h: Hub, r: Run, m: Saved, c: Asked, args: std.json.Value, mut e: Ended) needs { Io, Parts } {
+    if e.stop || !h.state.with({ mut s => s.hooked("tool.execute.after", "") }) { return }
+    let keys = h.keys()
+    let files = std.text.join(["{\"hash\":\"${f.hash}\",\"mime\":${ocb.quote(f.mime)},\"name\":${ocb.quote(f.name)}}" for f in e.outcome.files], ",")
+    let event = "{${call_head(r, m, c)},\"input\":${args.encode()},\"text\":${ocb.quote(hide_keys(e.outcome.text, keys))},\"files\":[$files],\"metadata\":${object_or_empty(hide_keys(e.outcome.metadata, keys))},\"failed\":${e.outcome.failed}}"
+    if h.ask_hooks("tool.execute.after", event, r.slot) is .Some(v) { e.outcome = outcome_of(v, e.outcome.files, e.outcome.failed, r.place.data) }
+}
+
+/// What a tool or a hook came back with. Files it was given itself keep their place among those kept here.
+priv fn outcome_of(v: std.json.Value, had: Vec<Attached>, failed: bool, data: str) -> Outcome needs { Io } {
+    let files: Vec<Attached> = []
+    let text = ocb.text_at(v, "text")
+    if v.get_view("files") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(f) = list.at_view(i) else { continue }
+            let hash = ocb.text_at(f, "hash")
+            if !hash.is_empty() { for old in had { if old.hash == hash { files.push(old.clone()) } }; continue }
+            if attach_base64(data, ocb.text_at(f, "data"), ocb.text_at(f, "mime"), ocb.text_at(f, "name")) is .Some(new) { files.push(new) } else { text.push("\n[A file was left out: it is broken or too large]") }
+        }
+    }
+    Outcome { text, files, failed, metadata: if v.get_view("metadata") is .Some(x) { object_or_empty(x.encode()) } else { "{}" } }
+}
+
+// --- Tools ---
+
+/// Runs a call of a tool that a plugin added. It was allowed already.
+pub fn Hub.run_plugin_tool(h: Hub, r: Run, m: Saved, c: Asked, t: ExtraTool, id: str, args: std.json.Value) -> Ended needs { Io, Parts } {
+    let _ = h.await_plugins(r.slot, START_MS)
+    h.state.with { mut s => s.host.calls.push(HostCall { id: c.id.clone(), sid: r.sid.clone(), message: m.id.clone(), root: r.place.root.clone(), agent: m.agent.clone(), slot: r.slot }) }
+    let got = h.partner_call(ADDON_HOST, "tool", "{\"name\":${ocb.quote(t.own_name)},\"input\":${args.encode()},\"context\":{${call_place(r, m, c)}}}", r.slot, TOOL_MS)
+    h.state.with { mut s => s.host.calls.retain { x => x.id != c.id || x.sid != r.sid } }
+    h.end_asks(r.sid, c.id)
+    match got {
+        .Ok(text) => {
+            let o = outcome_of(std.json.Value.parse(text) ?? std.json.Value.Null, [], false, r.place.data)
+            o.text = fit_output(o.text, r.place.data, r.place.room)
+            Ended { outcome: o }
+        },
+        .Err(.Refused { message, .. }) => Ended.failed("tool.execution", message),
+        .Err(.Stopped) => {
+            // It may stop by itself. If it does not even hear this, it hangs.
+            let _ = h.partner_send(ADDON_HOST, "{\"jsonrpc\":\"2.0\",\"method\":\"cancel\",\"params\":{\"call\":${ocb.quote(c.id)},\"sessionID\":${ocb.quote(r.sid)}}}")
+            h.state.with { mut s => s.host.suspect = true }
+            if h.partner_slot(ADDON_KEEPER) is .Some(i) { h.slots[i].ring() }
+            Ended.stopped(INTERRUPTED)
+        },
+        .Err(_) => Ended.failed("tool.execution", "The plugin \"$id\" is not running"),
+    }
+}
+
+// --- Paths ---
+
+/// `/api/plugin…`. `parts` is what follows `plugin`.
+pub fn Hub.on_plugin(h: Hub, method: str, parts: Vec<str>, r: Route, body: std.json.Value, mut todo: Vec<Job>) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    if method == "get" && parts.is_empty() { return (200, "{\"location\":{\"directory\":${ocb.quote(h.setup.place.root)}},\"data\":${h.addons_json()}}") }
+    // Not in OpenCode, which loads a plugin again by itself when its file changes.
+    if method == "post" && parts.len() == 1 && parts[0] == "reload" {
+        h.state.with { mut s =>
+            s.host.asked = ""
+            s.host.told.clear()
+        }
+        // New code of a project's plugin needs leave of its own. Then this has loaded the others already.
+        if !h.asks_again() { h.plugin_jobs(mut todo) }
+        return NOTHING
+    }
+    fail no_such(method, r)
+}

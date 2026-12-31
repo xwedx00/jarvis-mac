@@ -1,0 +1,743 @@
+namespace engine
+
+// The providers there are, the keys for them, and the models each offers.
+
+/// ID, name, address and the environment variables that may hold the key, as OpenCode has them.
+const PROVIDERS: [(str, str, str, str); 12] = [
+    ("anthropic", "Anthropic", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"),
+    ("openai", "OpenAI", "https://api.openai.com/v1", "OPENAI_API_KEY"),
+    ("google", "Google", "https://generativelanguage.googleapis.com/v1beta/openai", "GOOGLE_API_KEY GOOGLE_GENERATIVE_AI_API_KEY GEMINI_API_KEY"),
+    ("opencode", "OpenCode Zen", "https://opencode.ai/inference/openai/v1", "OPENCODE_API_KEY"),
+    ("openrouter", "OpenRouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
+    ("zai", "Z.AI", "https://api.z.ai/api/paas/v4", "ZHIPU_API_KEY"),
+    ("zai-coding-plan", "Z.AI Coding Plan", "https://api.z.ai/api/coding/paas/v4", "ZHIPU_API_KEY"),
+    ("deepseek", "DeepSeek", "https://api.deepseek.com", "DEEPSEEK_API_KEY"),
+    ("groq", "Groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY"),
+    ("xai", "xAI", "https://api.x.ai/v1", "XAI_API_KEY"),
+    ("mistral", "Mistral", "https://api.mistral.ai/v1", "MISTRAL_API_KEY"),
+    ("moonshotai", "Moonshot AI", "https://api.moonshot.ai/v1", "MOONSHOT_API_KEY"),
+]
+
+/// The address of a stand-in for the providers, on this machine, for tests of the whole program.
+/// While it is set the real providers are gone, so that no test can reach one.
+const STAND_IN_URL: str = "OCB_TEST_PROVIDER_URL"
+const STAND_IN_KEY: str = "OCB_TEST_PROVIDER_KEY"
+
+/// Every environment variable that may hold a key, for commands to run without them.
+pub fn key_names() -> str {
+    let out = STAND_IN_KEY.clone()
+    for row in PROVIDERS { if !row.3.is_empty() { out.push(" ${row.3}") } }
+    each_row(CATALOGUE) { r => out.push(" ${CATALOGUE[r.two + 1..r.end]}"); true }
+    out
+}
+
+/// The stand-in under two APIs and, when there is one for accounts too, as the provider that takes one.
+priv fn stand_in_providers(env: std.sys.EnvMap, base: str, saved: std.json.Value, more: Extras) -> Vec<Provider> needs { std.sys.Fs } {
+    if !base.starts_with("http://") || !http_is_local(base) { return [] }
+    let key = env_key(env, [STAND_IN_KEY])
+    if key.is_empty() { key = "test-key" }
+    // To test connecting: there is no key until one is saved.
+    if key == "none" { key = if saved.get_view("test") is .Some(entry) { ocb.text_at(entry, "key") } else { "" } }
+    let out: Vec<Provider> = [
+        Provider { id: "test", name: "Test", base: base.clone(), wire: .OpenAi, env: [STAND_IN_KEY], key: key.clone(), more: more.clone() },
+        Provider { id: "test-anthropic", name: "Test (Anthropic)", base: base.clone(), wire: .Anthropic, env: [STAND_IN_KEY], key, more: more.clone() },
+    ]
+    if stand_in_login(env).is_empty() { return out }
+    let spare = if saved.get_view("openai") is .Some(entry) { ocb.text_at(entry, "key") } else { "" }
+    out.push(openai_provider(base, ["OPENAI_API_KEY"], spare, more))
+    out
+}
+
+/// OpenAI, which takes a key or a ChatGPT account.
+priv fn openai_provider(base: str, env: Vec<str>, spare: str, more: Extras) -> Provider needs { std.sys.Fs } {
+    let (account, key) = saved_account(more.data, spare)
+    // OpenAI wants people to see where they type that it is their plan that is used.
+    Provider { id: "openai", name: if account.is_on() { "Using ChatGPT plan" } else { "OpenAI" }, base: base.clone(), wire: .Responses, env: env.clone(), key, account, more: more.clone() }
+}
+
+/// What was saved for a provider, or the key that is in use when there are several.
+fn kept_key(entry: std.json.Value) -> str { ocb.text_at(entry, "key").trim().clone() }
+
+/// Providers of the catalogue that the person has a key for, by a variable or saved here. Where each is and what it has
+/// is looked up in the catalogue itself, by its ID, and its key goes nowhere else.
+priv fn catalogue_providers(env: std.sys.EnvMap, saved: std.json.Value, more: Extras) -> Vec<Provider> {
+    let out: Vec<Provider> = []
+    each_row(CATALOGUE) { r =>
+        let (id, names) = (CATALOGUE[r.from..r.one], CATALOGUE[r.two + 1..r.end])
+        let key = ""
+        for v in names.split(" ") { if key.is_empty() { key = (env.get(v) ?? "").trim().clone() } }
+        if key.is_empty() && saved.get_view(id) is .Some(entry) { key = kept_key(entry) }
+        if !key.is_empty() { out.push(Provider { id: id.clone(), name: CATALOGUE[r.one + 1..r.two].clone(), base: "", wire: .OpenAi, env: [v.clone() for v in names.split(" ")], key, more: Extras { own: true, ..more.clone() } }) }
+        true
+    }
+    out
+}
+
+/// Whether a provider of the catalogue can be connected with a key alone.
+pub fn in_catalogue(id: str) -> bool {
+    let found = false
+    each_row(CATALOGUE) { r => if CATALOGUE[r.from..r.one] == id { found = true }; !found }
+    found
+}
+
+/// A line of one of the texts in `catalogue.blood`: where it begins and ends, and its two bars.
+@derive(Copy)
+priv struct Row { from: u64, one: u64, two: u64, end: u64 }
+
+/// Goes through the lines of such a text. `on` says whether to go on.
+priv fn each_row(text: str, on: (Row) -> bool) {
+    let from: u64 = 0
+    while from < text.len() {
+        let end = text.find_from("\n", from) ?? text.len()
+        let one = text.find_from("|", from) ?? return
+        let two = text.find_from("|", one + 1) ?? return
+        if !on(Row { from, one, two, end }) { return }
+        from = end + 1
+    }
+}
+
+/// The providers of the catalogue that need only a key, and those that cannot be used here with the reason: ID, name and
+/// variables or reason.
+pub fn catalogue_rows() -> Vec<(str, str, str)> { rows_of(CATALOGUE) }
+pub fn not_here_rows() -> Vec<(str, str, str)> { rows_of(NOT_HERE) }
+
+priv fn rows_of(text: str) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    each_row(text) { r => out.push((text[r.from..r.one].clone(), text[r.one + 1..r.two].clone(), text[r.two + 1..r.end].clone())); true }
+    out
+}
+
+/// Keys that were saved for providers of the settings. They have no name here, and are gone unless the
+/// settings give them one.
+priv fn other_keys(saved: std.json.Value, more: Extras) -> Vec<Provider> {
+    let out: Vec<Provider> = []
+    for id in fields_of(saved) {
+        if PROVIDERS.any({ row => row.0 == id }) || is_local_server(id) || in_catalogue(id) || id.starts_with("test") { continue }
+        if saved.get_view(id) is .Some(entry) { out.push(Provider { id: id.clone(), name: "", base: "", wire: .OpenAi, env: [], key: kept_key(entry), more: more.clone() }) }
+    }
+    out
+}
+
+/// The known providers, with keys from the environment and then from the saved file.
+pub fn all_providers(env: std.sys.EnvMap, auth_file: str) -> Vec<Provider> needs { std.sys.Fs } {
+    let stand_in = env.get(STAND_IN_URL) ?? ""
+    let saved = std.json.Value.parse(std.sys.Fs.read_text(auth_file) ?? "") ?? .Null
+    let more = Extras { data: std.path.parent(auth_file) ?? "." }
+    if !stand_in.is_empty() {
+        let out = stand_in_providers(env, stand_in, saved, more)
+        if out.is_empty() { return out }
+        if outside(env, STAND_IN_LOCAL) is .StandIn { at } { out.append_move(local_servers(env, saved, more, at)) }
+        out.append_move(catalogue_providers(env, saved, Extras { catalogue: stand_in_catalogue(stand_in), ..more.clone() }))
+        out.append_move(other_keys(saved, more))
+        return out
+    }
+    let out: Vec<Provider> = []
+    for row in PROVIDERS {
+        let (id, name, base, names) = row
+        let vars: Vec<str> = []
+        for v in names.split(" ") { if !v.is_empty() { vars.push(v.clone()) } }
+        let key = env_key(env, vars)
+        if key.is_empty() && saved.get_view(id) is .Some(entry) { key = kept_key(entry) }
+        if id == "openai" { out.push(openai_provider(base, vars, key, more)); continue }
+        let wire: Wire = match id { "anthropic" => .Anthropic, "xai" => .Responses, _ => .OpenAi }
+        out.push(Provider { id: id.clone(), name: name.clone(), base: base.clone(), wire, env: vars, key, more: more.clone() })
+    }
+    out.append_move(local_servers(env, saved, more, ""))
+    out.append_move(catalogue_providers(env, saved, more))
+    out.append_move(other_keys(saved, more))
+    out
+}
+
+/// The catalogue of the stand-in, which stands beside its models.
+pub fn stand_in_catalogue(url: str) -> str { "${url[..url.rfind("/") ?? url.len()]}/api.json" }
+
+priv fn env_key(env: std.sys.EnvMap, vars: Vec<str>) -> str {
+    for v in vars {
+        let key = env.get(v) ?? ""
+        if !key.trim().is_empty() { return key.trim().clone() }
+    }
+    ""
+}
+
+/// Saves a key, readable by this user only. An empty key forgets the provider.
+pub fn save_key(auth_file: str, provider: str, key: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let clean = key.trim()
+    if !http_plain(clean) { fail std.sys.IoError { kind: .Invalid, path: "the API key" } }
+    write_entry(auth_file, provider, if clean.is_empty() { "" } else { "{\"key\":${ocb.quote(clean)}}" })?
+}
+
+/// Puts what is kept for a provider in the place of what was, or takes it away when it is empty.
+fn write_entry(auth_file: str, provider: str, entry: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = if std.sys.Fs.exists(auth_file)? { std.sys.Fs.read_text(auth_file) ?? "?" } else { "{}" }
+    // A file that cannot be read is left alone: writing over it would lose the other keys.
+    let old = std.json.Value.parse(text) ?? .Null
+    let .Object { keys, values } = old else { fail std.sys.IoError { kind: .Invalid, path: auth_file.clone() } }
+    let parts: Vec<str> = []
+    for i in 0..keys.len() { if keys[i] != provider { parts.push("${ocb.quote(keys[i])}:${values[i].encode()}") } }
+    if !entry.is_empty() { parts.push("${ocb.quote(provider)}:$entry") }
+    private_dir(std.path.parent(auth_file) ?? ".")?
+    write_private(auth_file, std.bytes.of_str("{${std.text.join(parts, ",")}}\n"))?
+}
+
+/// Makes a directory only this user can enter, or makes an older one so.
+priv fn private_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? {
+        std.sys.Fs.make_dir_all(std.path.parent(dir) ?? ".")?
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        return
+    }
+    let fd = std.sys.Fs.open(dir, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+// --- Models ---
+
+const CATALOGUE_URL: str = "https://models.dev/api.json"
+const DAY_S: u64 = 86_400
+const HOUR_S: u64 = 3_600
+const LIST_MAX: u64 = 33_554_432
+const LIST_IDLE_NS: u64 = 15_000_000_000
+
+
+/// What was saved of a provider's models, and until when it is fresh, in seconds since 1970.
+struct SavedList {
+    until: u64 = 0
+    models: Vec<ModelInfo> = []
+    /// Where the catalogue says the provider is, and the package OpenCode would load for it.
+    api: str = ""
+    package: str = ""
+}
+
+/// The models a connected provider offers, with their context sizes. Uses a saved copy under `data` when it is fresh or the network fails.
+pub fn list_models(p: Provider, data: str, stop: std.sync.Atomic<bool>) -> Vec<ModelInfo> needs { Io } {
+    list_models_from(if p.more.catalogue.is_empty() { CATALOGUE_URL } else { p.more.catalogue.clone() }, p, data, stop)
+}
+
+priv fn list_models_from(catalogue_url: str, p: Provider, data: str, stop: std.sync.Atomic<bool>) -> Vec<ModelInfo> needs { Io } {
+    // These may be off, and get models as the person adds them: nothing to save.
+    if is_local_server(p.id) { return with_own_models(p, local_models(p, stop)) }
+    with_own_models(p, if p.more.own { found_for_own(catalogue_url, p, data, stop) } else { found_models(catalogue_url, p, data, stop) })
+}
+
+/// The models of a provider that only the settings know. The catalogue may know it under its ID, and
+/// OpenCode then offers what stands there. Otherwise the settings name them or, when they do not, the
+/// provider itself.
+@cold
+priv fn found_for_own(catalogue_url: str, p: Provider, data: str, stop: std.sync.Atomic<bool>) -> Vec<ModelInfo> needs { Io } {
+    let file = std.path.join(data, "models/${p.id}.json")
+    let old = read_list(file, p)
+    let now = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    if old.until > now && old.until <= now + DAY_S { return old.models }
+    let here = p.is_only_here(catalogue_url)
+    let part: Option<std.bytes.Bytes> = if here { .Some(std.bytes.Bytes.new()) } else { fetch_part(catalogue_url, if p.more.like.is_empty() { p.id } else { p.more.like }, stop) }
+    let doc = if part is .Some(x) { std.json.Doc.parse_bytes(x.view_of()) ?? std.json.Doc.new() } else { std.json.Doc.new() }
+    let list = SavedList { until: now + DAY_S, api: node_text(doc.root(), "api"), package: node_text(doc.root(), "npm") }
+    if list.package.is_empty() { let (api, package) = usual_place(doc.root()); list.api = api; list.package = package }
+    let q = p.clone()
+    if q.base.is_empty() { q = p.at_place(list.api, list.package) ?? p.clone() }
+    let found = catalogue_models(doc, q, Set.new())
+    newest_first(mut found)
+    list.models = found
+    let silent = !q.base.is_empty() && (p.more.asks || (list.models.is_empty() && p.more.models.is_empty()))
+    if silent {
+        let told = listed_models(ask_models(q, stop).1, doc, q)
+        if !told.is_empty() { list.models = told }
+    }
+    if part.is_none() { return if list.models.is_empty() { old.models } else { list.models } }
+    // A server on this computer gets models as the person adds them.
+    if !stop.load(.Acquire) && !here && !(silent && list.models.is_empty()) { write_list(file, p, list) }
+    list.models
+}
+
+/// Whether a provider is a server on this computer that someone else's catalogue knows nothing of. One that it knows may
+/// have been given an address here all the same, such as that of a proxy.
+fn Provider.is_only_here(p: Provider, catalogue_url: str) -> bool {
+    let id = if p.more.like.is_empty() { p.id } else { p.more.like }
+    http_is_local(p.base) && !http_is_local(catalogue_url) && !in_catalogue(id) && !PROVIDERS.any({ row => row.0 == id })
+}
+
+/// Where a provider is, and its package, when only its models say so, as in the catalogue's newer form: what the first
+/// chat model says.
+priv fn usual_place(root: std.json.DocNode) -> (str, str) {
+    let .Some(models) = root.get("models") else { return ("", "") }
+    let at = models.fields()
+    while at.next(models) is .Some(f) {
+        let .Some(e) = models.get(f.key_str()) else { continue }
+        if !(node_text(e, "type") is "" | "chat") { continue }
+        let .Some(all) = e.get("api") else { continue }
+        for name in [node_text(e, "recommended_api"), "chat-completions", "messages", "responses"] {
+            let .Some(api) = all.get(name) else { continue }
+            let .Some(sdk) = api.get("sdk") else { continue }
+            if package_api(node_text(sdk, "aisdk")).is_some() { return (node_text(api, "base_url"), node_text(sdk, "aisdk")) }
+        }
+    }
+    ("", "")
+}
+
+/// The environment variables that the catalogue names for a provider's key.
+@cold
+pub fn catalogue_env(p: Provider, stop: std.sync.Atomic<bool>) -> Vec<str> needs { Io } {
+    let part = fetch_part(if p.more.catalogue.is_empty() { CATALOGUE_URL } else { p.more.catalogue }, if p.more.like.is_empty() { p.id } else { p.more.like }, stop) ?? return []
+    ocb.texts_at(std.json.Value.parse_bytes(part.view_of()) ?? .Null, "env")
+}
+
+/// The models of the plan of a ChatGPT account, in the order it gives them.
+@cold
+priv fn plan_models(catalogue_url: str, p: Provider, stop: std.sync.Atomic<bool>) -> Vec<ModelInfo> needs { Io } {
+    let (status, reply) = ask_models(p, stop)
+    if status != 200 { return [] }
+    let doc = std.json.Doc.parse_bytes(reply.view_of()) ?? return []
+    let .Some(list) = doc.root().get("models") else { return [] }
+    let part = std.json.Doc.parse_bytes((fetch_part(catalogue_url, p.id, stop) ?? std.bytes.Bytes.new()).view_of()) ?? std.json.Doc.new()
+    let known = part.root().get("models") ?? part.root()
+    let out: Vec<ModelInfo> = []
+    let at = list.elems()
+    while at.next(list) is .Some(m) {
+        let id = node_text(m, "slug")
+        let hidden = node_text(m, "visibility") != "list" || (if m.get("supported_in_api") is .Some(b) { b.as_bool() == .Some(false) } else { false })
+        if id.is_empty() || hidden { continue }
+        let info = ModelInfo { id: id.clone(), provider: p.id.clone(), name: id.clone() }
+        if known.get(id) is .Some(e) { info = from_entry(id, e, p) }
+        if !node_text(m, "display_name").is_empty() { info.name = node_text(m, "display_name") }
+        if node_num(m, ["context_window"]) > 0 { info.context = node_num(m, ["context_window"]) }
+        if m.get("input_modalities") is .Some(takes) { info.sees = node_has(takes, "image") }
+        out.push(info)
+    }
+    out
+}
+
+priv fn found_models(catalogue_url: str, p: Provider, data: str, stop: std.sync.Atomic<bool>) -> Vec<ModelInfo> needs { Io } {
+    // Neither a catalogue nor a saved list knows the stand-in.
+    if p.env == [STAND_IN_KEY] { return listed_models(ask_models(p, stop).1, std.json.Doc.new(), p) }
+    let file = std.path.join(data, "models/${p.id}.json")
+    let old = read_list(file, p)
+    let now = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    if old.until > now && old.until <= now + DAY_S { return old.models }
+    if p.account.is_on() {
+        let models = plan_models(catalogue_url, p, stop)
+        if models.is_empty() { return old.models }
+        // What a plan has changes with the plan.
+        if !stop.load(.Acquire) { write_list(file, p, SavedList { until: now + HOUR_S, models: models.clone() }) }
+        return models
+    }
+    let (status, reply) = ask_models(p, stop)
+    if !(status is 200 | 404 | 405) { return old.models }
+    let part = std.json.Doc.parse_bytes((fetch_part(catalogue_url, p.id, stop) ?? std.bytes.Bytes.new()).view_of()) ?? std.json.Doc.new()
+    // Some providers do not list their models, and many not all of them. The catalogue does, and OpenCode offers those.
+    let found = if status == 200 { listed_models(reply, part, p) } else { [] }
+    if status != 200 || !found.is_empty() { found.append_move(catalogue_models(part, p, listed_ids(found, part))) }
+    if found.is_empty() { return old.models }
+    newest_first(mut found)
+    let models = found
+    // Without the catalogue, names and sizes come from the older list, and it is tried again sooner.
+    if part.is_empty() {
+        for m in mut models { fill_from(mut m, old.models) }
+        for m in old.models { if !models.any({ x => x.id == m.id }) { models.push(m.clone()) } }
+    }
+    if !stop.load(.Acquire) { write_list(file, p, SavedList { until: now + (if part.is_empty() { HOUR_S } else { DAY_S }), models: models.clone() }) }
+    models
+}
+
+/// The newest first, and those of one day by their names.
+priv fn newest_first(mut list: Vec<ModelInfo>) { list.sort_by { a, b => if a.released == b.released { a.name.cmp(b.name) } else { b.released.cmp(a.released) } } }
+
+priv fn fill_from(mut m: ModelInfo, old: Vec<ModelInfo>) {
+    for o in old { if o.id == m.id { m = o.clone(); return } }
+}
+
+/// Tells keys and addresses apart, so a list is not shown for another account. Too short to say
+/// anything about the key. The number in it goes up when lists hold more than they did.
+priv fn list_owner(p: Provider) -> str {
+    // A token is another one every hour.
+    let hash = std.hash.blake3(std.bytes.of_str("4\n${p.base}\n${if p.account.is_on() { p.account.client.clone() } else { p.key.clone() }}"))
+    std.enc.hex_str(hash[0..4])
+}
+
+priv fn read_list(file: str, p: Provider) -> SavedList needs { std.sys.Fs } {
+    let v = std.json.Value.parse(std.sys.Fs.read_text(file) ?? "") ?? .Null
+    if ocb.text_at(v, "owner") != list_owner(p) { return SavedList {} }
+    let out = SavedList { until: ocb.num_at(v, "until"), api: ocb.text_at(v, "api"), package: ocb.text_at(v, "npm") }
+    let .Some(models) = v.get_view("models") else { return out }
+    for i in 0..models.len() {
+        let .Some(m) = models.at_view(i) else { break }
+        out.models.push(ModelInfo { id: ocb.text_at(m, "id"), provider: p.id.clone(), name: ocb.text_at(m, "name"), context: count_at(m, "context"), output: count_at(m, "output"), sees: ocb.flag_at(m, "sees"), reads_pdf: ocb.flag_at(m, "pdf"),
+            input_limit: count_at(m, "input"), released: ocb.num_at(m, "released"), family: ocb.text_at(m, "family"), request: ocb.text_at(m, "request"),
+            variants: [Variant { id: ocb.text_at(v, "id"), body: ocb.text_at(v, "body") } for v in objects_at(m, "levels")], prices: saved_prices(m),
+        })
+        out.models[out.models.len() - 1].free = is_free(out.models[out.models.len() - 1].prices)
+    }
+    out
+}
+
+/// Prices as they are kept: five numbers each, as in `Price`.
+priv fn saved_prices(m: std.json.Value) -> Vec<Price> {
+    let out: Vec<Price> = []
+    let .Some(all) = m.get_view("prices") else { return out }
+    let n: Vec<u64> = []
+    for i in 0..(if all.is_array() { all.len() } else { 0 }) { n.push(if all.at_view(i) is .Some(x) { std.num.min(x.as_u64() ?? 0, MAX_COUNT) } else { 0 }) }
+    let i: u64 = 0
+    while i + 5 <= n.len() { out.push(Price { above: n[i], input: n[i + 1], output: n[i + 2], read: n[i + 3], write: n[i + 4] }); i += 5 }
+    out
+}
+
+/// A list that cannot be saved is only asked for again next time.
+priv fn write_list(file: str, p: Provider, list: SavedList) needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"owner\":\"${list_owner(p)}\",\"until\":${list.until},")
+    if !list.package.is_empty() { out.push_str("\"api\":${ocb.quote(list.api)},\"npm\":${ocb.quote(list.package)},") }
+    out.push_str("\"models\":[")
+    for m in list.models {
+        put_comma(mut out)
+        out.push_byte('{')
+        put_field(mut out, "id", m.id)
+        out.push_byte(',')
+        put_field(mut out, "name", m.name)
+        out.push_str(",\"context\":${m.context},\"output\":${m.output},\"sees\":${m.sees},\"pdf\":${m.reads_pdf}")
+        if m.input_limit > 0 { out.push_str(",\"input\":${m.input_limit}") }
+        if m.released > 0 { out.push_str(",\"released\":${m.released}") }
+        for (k, text) in [("family", m.family.clone()), ("request", m.request.clone())] { if !text.is_empty() { out.push_byte(','); put_field(mut out, k, text) } }
+        if !m.variants.is_empty() { out.push_str(",\"levels\":[${std.text.join(["{\"id\":${ocb.quote(v.id)}${if v.body.is_empty() { "" } else { ",\"body\":${ocb.quote(v.body)}" }}}" for v in m.variants], ",")}]") }
+        if !m.prices.is_empty() { out.push_str(",\"prices\":[${std.text.join(["${x.above},${x.input},${x.output},${x.read},${x.write}" for x in m.prices], ",")}]") }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    std.sys.Fs.make_dir_all(std.path.parent(file) ?? ".") ?? ()
+    std.sys.Fs.write_atomic(file, out.view_of()) ?? ()
+}
+
+priv fn ask_models(p: Provider, stop: std.sync.Atomic<bool>) -> (u16, std.bytes.Bytes) needs { Io } {
+    let nothing = std.bytes.Bytes.new()
+    if !p.account.is_on() { return ask_models_with(p, stop) }
+    let good = p.signed_in("", stop) catch { e => return (e.status, nothing) }
+    let (status, reply) = ask_models_with(good, stop)
+    if status != 401 { return (status, reply) }
+    // The token ended before its time.
+    ask_models_with(p.signed_in(good.key, stop) catch { e => return (e.status, nothing) }, stop)
+}
+
+priv fn ask_models_with(p: Provider, stop: std.sync.Atomic<bool>) -> (u16, std.bytes.Bytes) needs { Io } {
+    // Anthropic gives 20 at a time unless asked for more.
+    let page = if p.wire is .Anthropic { "?limit=1000" } else { "" }
+    http_fetch(HttpAsk { url: "${p.base}/models$page", headers: provider_headers(p), squeeze: true, idle_ns: LIST_IDLE_NS, open: p.is_open() }, LIST_MAX, stop)
+}
+
+/// Whether the provider says that the key is wrong. Only worth asking when it gave no models.
+pub fn refuses_key(p: Provider, stop: std.sync.Atomic<bool>) -> bool needs { Io } {
+    ask_models(p, stop).0 is 400 | 401 | 403
+}
+
+/// The chat models in a provider's own list, with what the catalogue adds.
+priv fn listed_models(reply: std.bytes.Bytes, part: std.json.Doc, p: Provider) -> Vec<ModelInfo> {
+    let out: Vec<ModelInfo> = []
+    let doc = std.json.Doc.parse_bytes(reply.view_of()) ?? return out
+    let .Some(list) = doc.root().get("data") else { return out }
+    // An empty catalogue has no models: nothing is found in it.
+    let known = part.root().get("models") ?? part.root()
+    let all: Set<str> = Set.new()
+    let names = list.elems()
+    while names.next(list) is .Some(m) { all.insert(node_id(m)) }
+    let at = list.elems()
+    while at.next(list) is .Some(m) {
+        let id = node_id(m)
+        if id.is_empty() || !says_chat(m) { continue }
+        // OpenAI lists each model again under the day it was made.
+        if undated(id) != id && all.contains(undated(id)) { continue }
+        if known.get(if known.get(id).is_some() { id.clone() } else { undated(id) }) is .Some(e) {
+            if model_place(id, e, p, part.root()) is .Some(q) { out.append_move(with_modes(id, e, q)) }
+        } else if named_like_chat(id) && !needs_other_api(p, id) {
+            out.push(from_provider(id, m, p))
+        }
+    }
+    out
+}
+
+/// The models of the catalogue that stand in a provider's own list already: under their IDs, or under the day one was
+/// made when the catalogue has it without.
+priv fn listed_ids(listed: Vec<ModelInfo>, part: std.json.Doc) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let known = part.root().get("models") ?? part.root()
+    for m in listed { let _ = out.insert(if known.get(m.id).is_some() { m.id.clone() } else { undated(m.id) }) }
+    out
+}
+
+/// The chat models of the catalogue, but for those of `but`.
+priv fn catalogue_models(part: std.json.Doc, p: Provider, but: Set<str>) -> Vec<ModelInfo> {
+    let out: Vec<ModelInfo> = []
+    let .Some(models) = part.root().get("models") else { return out }
+    let at = models.fields()
+    while at.next(models) is .Some(f) {
+        let id = f.key_str()
+        if but.contains(id) { continue }
+        if models.get(id) is .Some(e) && node_text(e, "status") != "deprecated" && model_place(id, e, p, part.root()) is .Some(q) { out.append_move(with_modes(id, e, q)) }
+    }
+    out
+}
+
+priv fn node_text(n: std.json.DocNode, key: str) -> str {
+    if n.get(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+/// Google lists `models/gemini-…` and takes both forms.
+priv fn node_id(m: std.json.DocNode) -> str {
+    let id = node_text(m, "id")
+    if id.starts_with("models/") { id[7..].clone() } else { id }
+}
+
+/// The first of these numbers that is there.
+priv fn node_num(n: std.json.DocNode, keys: Vec<str>) -> u64 {
+    for key in keys {
+        if n.get(key) is .Some(x) && x.as_f64() is .Some(v) && v > 0.0 { return std.num.min(v.to_u64(), MAX_COUNT) }
+    }
+    0
+}
+
+/// `claude-haiku-4-5-20251001` or `gpt-5-2025-08-07` without its date, as the catalogue names it.
+priv fn undated(id: str) -> str {
+    let cut = id.len()
+    let digits: u64 = 0
+    while cut > 0 && digits < 8 && (std.text.is_ascii_digit(id.byte(cut - 1)) || id.byte(cut - 1) == '-') {
+        cut -= 1
+        if id.byte(cut) != '-' { digits += 1 }
+    }
+    if digits == 8 && cut > 1 && id.byte(cut - 1) == '-' { id[0..cut - 1].clone() } else { id.clone() }
+}
+
+priv fn from_entry(id: str, e: std.json.DocNode, p: Provider) -> ModelInfo {
+    let name = node_text(e, "name")
+    let info = ModelInfo { id: id.clone(), provider: p.id.clone(), name: if name.is_empty() { id.clone() } else { name }, family: node_text(e, "family"), released: day_ms(node_text(e, "release_date")) }
+    if e.get("limit") is .Some(l) {
+        info.context = node_num(l, ["context"])
+        info.output = node_num(l, ["output"])
+        info.input_limit = node_num(l, ["input"])
+    }
+    if e.get("modalities") is .Some(m) && m.get("input") is .Some(takes) {
+        info.sees = node_texts(takes).any({ t => t == "image" || t.starts_with("image/") })
+        info.reads_pdf = node_has(takes, "pdf") || node_has(takes, "application/pdf")
+    }
+    if e.get("cost") is .Some(c) { info.prices = prices_of(c.to_value()) }
+    info.free = is_free(info.prices)
+    let who = p.known_as()
+    info.variants = brief_levels(who, p.wire, id, info.output, levels_of(who, p.wire, id, info.output, controls_in(e)))
+    info
+}
+
+/// Whether nothing is paid for a model, when its prices are known.
+pub fn is_free(prices: Vec<Price>) -> bool { !prices.is_empty() && prices.all({ x => x.input == 0 }) }
+
+/// A model of the catalogue and the ways in which its provider also serves it, such as a faster one. Each of
+/// those is a model of its own, as in OpenCode.
+priv fn with_modes(id: str, e: std.json.DocNode, p: Provider) -> Vec<ModelInfo> {
+    let base = from_entry(id, e, p)
+    let place = std.json.object()
+    if p.more.moved { place.push("wire", .Str(p.wire.name())); place.push("base", .Str(p.base.clone())) }
+    let there = place.finish()
+    if p.more.moved { base.request = there.encode() }
+    let out: Vec<ModelInfo> = [base.clone()]
+    let .Some(more) = e.get("experimental") else { return out }
+    let .Some(modes) = more.get("modes") else { return out }
+    let at = modes.fields()
+    while at.next(modes) is .Some(f) {
+        let name = f.key_str()
+        let .Some(node) = modes.get(name) else { continue }
+        let mode = node.to_value()
+        if name.is_empty() || !mode.is_object() { continue }
+        let own = if mode.get_view("provider") is .Some(x) { x.to_owned() } else { mode.clone() }
+        let request = std.json.object()
+        request.push("model", .Str(id.clone()))
+        for k in ["headers", "body"] { if own.get_view(k) is .Some(x) && x.is_object() { request.push(k, x) } }
+        let prices = if mode.get_view("cost") is .Some(c) { mode_prices(prices_of(c), base.prices) } else { tier_prices(e, if ocb.text_at(mode, "service_tier").is_empty() { name } else { ocb.text_at(mode, "service_tier") }, base.prices) }
+        out.push(ModelInfo { id: "$id-$name", name: "${base.name} ${ocb.title_case(name)}", prices, free: is_free(prices), request: merged(there, request.finish()).encode(), ..base.clone() })
+    }
+    out
+}
+
+/// The own price of a mode, and the prices of its model for large requests.
+priv fn mode_prices(own: Vec<Price>, base: Vec<Price>) -> Vec<Price> {
+    let out: Vec<Price> = []
+    if !own.is_empty() { out.push(own[0]) }
+    for x in base { if x.above > 0 { out.push(x) } }
+    out
+}
+
+/// The prices of a model in one of its provider's service tiers, for a mode without prices of its own.
+priv fn tier_prices(e: std.json.DocNode, tier: str, base: Vec<Price>) -> Vec<Price> {
+    let .Some(cost) = e.get("cost") else { return base.clone() }
+    for x in objects_at(cost.to_value(), "multipliers") {
+        if x.get_view("when") is .Some(when) && fields_of(when) == ["service_tier"] && when.get_view("service_tier") is .Some(t) && ocb.text_at(t, "equals") == tier && x.get_view("factor") is .Some(f) { return scaled(base, f) }
+    }
+    base.clone()
+}
+
+/// A day such as `2026-09-22` in milliseconds since 1970, or 0. Of a month it is the first.
+pub fn day_ms(text: str) -> u64 {
+    let n = [std.num.parse_u64(x) ?? 0 for x in text.split("-")]
+    if n.len() < 2 || n[0] < 1970 || n[0] > 9999 || n[1] == 0 || n[1] > 12 { return 0 }
+    let day = if n.len() > 2 && n[2] > 0 && n[2] < 32 { n[2] } else { 1 }
+    let days = std.time.days_from_civil(std.time.date(n[0].to_i32(), std.time.Month.check(n[1].to_u8()) ?? return 0, std.time.Day.check(day.to_u8()) ?? return 0) ?? return 0)
+    if days < 0 { 0 } else { days.to_u64() * DAY_S * 1_000 }
+}
+
+/// A model the catalogue does not know. Many providers say something about it themselves.
+priv fn from_provider(id: str, m: std.json.DocNode, p: Provider) -> ModelInfo {
+    let name = node_text(m, "display_name")
+    if name.is_empty() { name = node_text(m, "name") }
+    ModelInfo {
+        id: id.clone(),
+        provider: p.id.clone(),
+        name: if name.is_empty() { id.clone() } else { name },
+        context: node_num(m, ["context_length", "context_window", "max_context_length", "max_input_tokens"]),
+        output: node_num(m, ["max_completion_tokens", "max_output_tokens"]),
+        sees: says_it_sees(m),
+    }
+}
+
+/// Whether the provider itself says a model takes pictures.
+priv fn says_it_sees(m: std.json.DocNode) -> bool {
+    if m.get("architecture") is .Some(a) && a.get("input_modalities") is .Some(kinds) { return node_has(kinds, "image") }
+    if m.get("capabilities") is .Some(c) && c.get("vision") is .Some(v) { return v.as_bool() == .Some(true) }
+    false
+}
+
+/// Whether the provider itself says a model writes text. Most say nothing.
+priv fn says_chat(m: std.json.DocNode) -> bool {
+    if m.get("architecture") is .Some(a) && a.get("output_modalities") is .Some(kinds) && !node_has(kinds, "text") { return false }
+    if m.get("capabilities") is .Some(c) && c.get("completion_chat") is .Some(b) && b.as_bool() == .Some(false) { return false }
+    true
+}
+
+priv fn node_has(list: std.json.DocNode, want: str) -> bool {
+    let at = list.elems()
+    while at.next(list) is .Some(x) { if x.as_str() == .Some(want.clone()) { return true } }
+    false
+}
+
+/// The provider as a chat model of the catalogue needs it, or `None` for one that cannot be used. Most answer to the API
+/// that is spoken with the provider's others. Some have another one, and its address when that is on the same site: a key
+/// goes nowhere else. The catalogue's newer form names each model's APIs, its older one the package that OpenCode would load.
+priv fn model_place(id: str, e: std.json.DocNode, p: Provider, whole: std.json.DocNode) -> Option<Provider> {
+    let kind = node_text(e, "type")
+    if !kind.is_empty() && kind != "chat" { return .None }
+    if e.get("modalities") is .Some(m) && m.get("output") is .Some(out) && !node_has(out, "text") { return .None }
+    let names = [("chat-completions", Wire.OpenAi), ("messages", .Anthropic), ("responses", .Responses)]
+    if e.get("api") is .Some(all) && all.is_object() {
+        for (name, wire) in names { if wire == p.wire && all.get(name).is_some() { return .Some(p.clone()) } }
+        for (name, wire) in names { if all.get(name) is .Some(api) && api.get("base_url").is_some() { return p.moved_to(node_text(api, "base_url"), wire) } }
+        return .None
+    }
+    if needs_other_api(p, id) { return .None }
+    let .Some(own) = e.get("provider") else { return .Some(p.clone()) }
+    let (npm, api) = (node_text(own, "npm"), node_text(own, "api"))
+    let wire = p.wire
+    if !npm.is_empty() { wire = package_api(npm)?.0 }
+    match node_text(own, "shape") { "responses" => { wire = .Responses }, "completions" => { wire = .OpenAi }, _ => {} }
+    if wire == p.wire && (api.is_empty() || same_address(api, p.base)) { return .Some(p.clone()) }
+    p.moved_to(if api.is_empty() { node_text(whole, "api") } else { api }, wire)
+}
+
+priv fn same_address(a: str, b: str) -> bool { a.ends_with("/") && a[..a.len() - 1] == b || a == b }
+
+/// The provider at another address of its own site, over this API. An address that the person gave it stays.
+priv fn Provider.moved_to(p: Provider, address: str, wire: Wire) -> Option<Provider> {
+    let base = if address.is_empty() { p.base.clone() } else { address.clone() }
+    while base.ends_with("/") { base = base[..base.len() - 1].clone() }
+    if p.more.fixed || p.account.is_on() || base.is_empty() || p.base.is_empty() || !same_site(http_host(base), http_host(p.base)) || !http_refusal(HttpAsk { url: base.clone() }).is_empty() { return .None }
+    .Some(Provider { base, wire, more: Extras { moved: true, ..p.more.clone() }, ..p.clone() })
+}
+
+fn Wire.name(w: Wire) -> str { match w { .OpenAi => "chat", .Anthropic => "messages", .Responses => "responses" } }
+
+/// Whether two hosts belong to the same owner, as far as the last two parts of their names say. With an ending of two
+/// parts, such as `com.cn`, three have to be the same.
+pub fn same_site(a: str, b: str) -> bool {
+    if a == b { return true }
+    let (x, y) = (a.split("."), b.split("."))
+    if x.len() < 2 || y.len() < 2 || a.contains(":") || b.contains(":") || std.text.is_ascii_digit(a.byte(a.len() - 1)) { return false }
+    let n = if x[x.len() - 1].len() == 2 && x[x.len() - 2].len() <= 3 { 3u64 } else { 2 }
+    if x.len() < n || y.len() < n { return false }
+    for i in 1..n + 1 { if x[x.len() - i] != y[y.len() - i] { return false } }
+    true
+}
+
+/// Parts of names that only models for other work have.
+const NOT_CHAT: [str; 21] = [
+    "embed", "whisper", "tts", "dall-e", "image", "imagen", "moderation", "transcri", "realtime", "audio", "speech",
+    "rerank", "guard", "veo", "sora", "video", "ocr", "babbage", "davinci", "aqa", "turbo-instruct",
+]
+
+priv fn named_like_chat(id: str) -> bool { !names_any(id, NOT_CHAT) }
+
+/// Models their makers serve only over another API than the one spoken with them. Nothing in a list says so.
+priv fn needs_other_api(p: Provider, id: str) -> bool {
+    match p.id {
+        // Two kinds need tools of OpenAI's own, and one is only there for Chat Completions.
+        "openai" => if p.wire is .Responses { names_any(id, ["deep-research", "computer-use", "search-preview", "search-api"]) }
+            else { id.ends_with("-pro") || names_any(id, ["-codex", "-healthcare", "-cyber", "-daybreak", "deep-research", "computer-use"]) },
+        "xai" => id.contains("multi-agent"),
+        "google" => id.contains("deep-research"),
+        _ => false,
+    }
+}
+
+priv fn names_any(id: str, parts: [str]) -> bool {
+    let low = std.text.ascii_lower_str(id)
+    for part in parts { if low.contains(part) { return true } }
+    false
+}
+
+// --- The catalogue ---
+
+/// Cuts one provider out of the catalogue while it arrives. The whole is over 10 MB, of which one
+/// provider is a small part, so nothing else is kept.
+struct PartCutter {
+    want: str
+    depth: u64 = 0
+    in_text: bool = false
+    escaped: bool = false
+    /// The last name seen at the top level.
+    key: std.bytes.Bytes = std.bytes.Bytes.new()
+    keeping: bool = false
+    done: bool = false
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn PartCutter.take(mut c: PartCutter, bytes: [u8]) {
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if c.in_text {
+            if c.escaped { c.escaped = false } else if b == '\\' { c.escaped = true } else if b == '"' { c.in_text = false }
+            if c.in_text && c.depth == 1 { c.key.push_byte(b) }
+            continue
+        }
+        match b {
+            '"' => { c.in_text = true; if c.depth == 1 { c.key.clear() } },
+            '{' | '[' => {
+                c.depth += 1
+                if c.depth == 2 && c.key.view_of() == std.bytes.of_str(c.want).view_of() { c.keeping = true; from = i }
+            },
+            '}' | ']' => {
+                c.depth = minus_or_zero(c.depth, 1)
+                if c.keeping && c.depth == 1 {
+                    c.out.push_bytes(bytes[from..i + 1])
+                    c.done = true
+                    return
+                }
+            },
+            _ => {},
+        }
+    }
+    if c.keeping { c.out.push_bytes(bytes[from..bytes.len()]) }
+}
+
+/// One provider's part of the catalogue, empty when it is not in there. `None` when it cannot be had.
+priv fn fetch_part(url: str, id: str, stop: std.sync.Atomic<bool>) -> Option<std.bytes.Bytes> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let cut = PartCutter { want: id.clone() }
+    let good = false
+    let end = http_run(HttpAsk { url: url.clone(), squeeze: true, idle_ns: LIST_IDLE_NS }, stop) { head, bytes =>
+        good = http_ok(head)
+        if good { cut.take(bytes) }
+        http_ok(head) && !cut.done && cut.out.len() < LIST_MAX
+    }
+    if cut.done { .Some(cut.out) } else if good && end is .Whole { .Some(std.bytes.Bytes.new()) } else { .None }
+}

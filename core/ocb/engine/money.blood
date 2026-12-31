@@ -1,0 +1,115 @@
+namespace engine
+
+// What replies cost: the prices of the catalogue, and what a reply comes to with them.
+
+/// The most that one reply can come to, 10,000 dollars. Counts and prices come from outside, and a sum that
+/// overflows would end the whole program.
+const MOST_MONEY: u64 = 10_000 * ocb.DOLLAR
+
+/// What some tokens cost.
+priv fn cost_of(tokens: u64, price: u64) -> u64 { if tokens == 0 || price == 0 { 0 } else if tokens > MOST_MONEY / price { MOST_MONEY } else { tokens * price } }
+
+/// The price that holds for a request with this many tokens: the one for the largest size that it is above.
+pub fn price_for(prices: Vec<Price>, context: u64) -> Option<Price> {
+    let best: Option<Price> = .None
+    for p in prices { if (p.above == 0 || context > p.above) && !(best is .Some(b) && b.above > p.above) { best = .Some(p) } }
+    best
+}
+
+/// What a reply cost. Thoughts cost as much as other output, and what the provider says it charged goes before
+/// the prices of the catalogue.
+pub fn reply_cost(prices: Vec<Price>, t: Tokens) -> u64 {
+    if t.charged is .Some(n) { return std.num.min(n, MOST_MONEY) }
+    let p = price_for(prices, t.prompt()) ?? return 0
+    std.num.min(cost_of(t.input, p.input) + cost_of(most_sum([t.output, t.reasoning]), p.output) + cost_of(t.cache_read, p.read) + cost_of(t.cache_write, p.write), MOST_MONEY)
+}
+
+/// Works out what a reply or a summary cost, from its tokens: sets `m.cost`.
+pub fn Hub.price(h: Hub, p: Provider, mut m: Saved) { m.cost = reply_cost(h.model(m.provider, m.model).prices, m.tokens) }
+
+/// What the provider says a reply cost, in its usage: a number of dollars that is not less than nothing.
+fn charged_in(u: std.json.Value) -> Option<u64> { if u.get_view("cost") is .Some(n) && n.is_number() && (n.as_f64() ?? -1.0) >= 0.0 { .Some(ocb.money_at(u, "cost")) } else { .None } }
+
+// --- The catalogue ---
+
+/// A price of the catalogue, dollars for a million tokens, as what one token costs.
+priv fn price_at(v: std.json.Value, key: str, usual: u64) -> u64 { if v.get_view(key) is .Some(n) && n.is_number() { ocb.money_at(v, key) / 1_000_000 } else { usual } }
+
+/// The prices in `cost` of the catalogue or the settings, the usual one first and then those for large requests.
+/// Nothing when it names none.
+pub fn prices_of(cost: std.json.Value) -> Vec<Price> {
+    if cost.is_array() { return [settings_price(p) for p in objects_in(cost)] }
+    if cost.get_view("text") is .Some(text) { return newer_prices(text) }
+    if cost.get_view("cache").is_some() || cost.get_view("tier").is_some() { return [settings_price(cost)] }
+    if cost.get_view("input").is_none() && cost.get_view("output").is_none() { return [] }
+    let usual = Price { input: price_at(cost, "input", 0), output: price_at(cost, "output", 0), read: price_at(cost, "cache_read", 0), write: price_at(cost, "cache_write", 0) }
+    let out = [usual]
+    for t in objects_at(cost, "tiers") {
+        let above = if t.get_view("tier") is .Some(x) { count_at(x, "size") } else { 0 }
+        if above > 0 { out.push(Price { above, input: price_at(t, "input", usual.input), output: price_at(t, "output", usual.output), read: price_at(t, "cache_read", usual.read), write: price_at(t, "cache_write", usual.write) }) }
+    }
+    out
+}
+
+/// A price as the newer settings have it.
+priv fn settings_price(v: std.json.Value) -> Price {
+    let p = Price { input: price_at(v, "input", 0), output: price_at(v, "output", 0) }
+    if v.get_view("tier") is .Some(t) { p.above = count_at(t, "size") }
+    if v.get_view("cache") is .Some(c) { p.read = price_at(c, "read", 0); p.write = price_at(c, "write", 0) }
+    p
+}
+
+priv fn objects_in(list: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) && x.is_object() { out.push(x.to_owned()) } }
+    out
+}
+
+/// The same in the catalogue's newer form, where a large request has a price of its own for each thing that then
+/// costs more.
+priv fn newer_prices(text: std.json.Value) -> Vec<Price> {
+    let .Some(input) = text.get_view("input") else { return [] }
+    let .Some(output) = text.get_view("output") else { return [] }
+    // Some are paid by the character or the second, which nobody counts here.
+    if !(ocb.text_at(input, "unit") is "" | "token") || !(ocb.text_at(output, "unit") is "" | "token") { return [] }
+    let usual = Price { input: price_at(input, "price", 0), output: price_at(output, "price", 0) }
+    usual.take_cache(input)
+    let out = [usual]
+    for o in objects_at(input, "overrides") { if tier_of(mut out, o, usual) is .Some(i) { out[i].input = price_at(o, "price", out[i].input); out[i].take_cache(o) } }
+    for o in objects_at(output, "overrides") { if tier_of(mut out, o, usual) is .Some(i) { out[i].output = price_at(o, "price", out[i].output) } }
+    out
+}
+
+/// The place of the price for large requests that `o` is about, made when it is new. `None` when it is about
+/// something else.
+priv fn tier_of(mut list: Vec<Price>, o: std.json.Value, usual: Price) -> Option<u64> {
+    let when = o.get_view("when")?
+    if fields_of(when) != ["context"] { return .None }
+    let c = when.get_view("context")?
+    let above = if c.get_view("gt").is_some() { count_at(c, "gt") } else { count_at(c, "gte") }
+    if above == 0 { return .None }
+    if list.find_index({ p => p.above == above }) is .Some(i) { return .Some(i) }
+    list.push(Price { above, ..usual })
+    .Some(list.len() - 1)
+}
+
+/// What cached tokens cost. Writing them can have a price for each time that they are kept, and the first one counts.
+priv fn Price.take_cache(mut p: Price, from: std.json.Value) {
+    let .Some(c) = from.get_view("cache") else { return }
+    p.read = price_at(c, "read", p.read)
+    for o in [c.to_owned(), if c.get_view("explicit") is .Some(x) { x.to_owned() } else { std.json.Value.Null }] {
+        let .Some(w) = o.get_view("write") else { continue }
+        if w.is_number() { p.write = price_at(o, "write", p.write); return }
+        if w.is_object() { for k in fields_of(w) { p.write = price_at(w, k, p.write); return } }
+    }
+}
+
+/// Prices times `factor`, which is a number, or an object with one for texts.
+fn scaled(list: Vec<Price>, factor: std.json.Value) -> Vec<Price> {
+    let f = if factor.is_number() { factor.as_f64() ?? 1.0 } else if factor.get_view("text") is .Some(t) && t.is_number() { t.as_f64() ?? 1.0 } else { 1.0 }
+    if f < 0.0 || f > 1000.0 { return list.clone() }
+    // Those for large requests stay as they are, as in OpenCode.
+    [if p.above > 0 { p } else { Price { above: 0, input: by_factor(p.input, f), output: by_factor(p.output, f), read: by_factor(p.read, f), write: by_factor(p.write, f) } } for p in list]
+}
+
+priv fn by_factor(n: u64, f: f64) -> u64 { (n.to_f64() * f + 0.5).to_u64() }

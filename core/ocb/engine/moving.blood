@@ -1,0 +1,88 @@
+namespace engine
+
+// Keys and sign-ins on their way to another computer, for `ocb auth export` and `ocb auth import`. The form is
+// OpenCode's, so that keys can also come from there and go there.
+
+/// How the sign-in with a ChatGPT plan is called here. Its tokens belong to ocb's own name at OpenAI.
+priv const OWN_METHOD: str = "ocb-chatgpt"
+
+priv fn credential_json(c: Credential, active: bool) -> str {
+    "{\"id\":${ocb.quote(c.id)},\"integrationID\":${ocb.quote(c.provider)},\"label\":${ocb.quote(c.label)},\"active\":$active,\"value\":{\"type\":\"key\",\"key\":${ocb.quote(c.key)}}}"
+}
+
+/// All that is saved, secrets included, as a JSON list, or only what belongs to one integration. What the environment
+/// has and sign-ins to MCP servers are not in it.
+@cold
+pub fn Hub.logins_out(h: Hub, only: str) -> str needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    // Those of the account go before a key.
+    let mine: Option<Login> = if only.is_empty() || only == CHATGPT_ID { load_login(h.setup.place.data, plan_login()) } else { .None }
+    let signed = mine is .Some(l) && !l.client_id.is_empty() && !l.refresh.is_empty()
+    if signed && mine is .Some(l) {
+        let kept = kept_of(l)
+        let more = "{\"client_id\":${ocb.quote(l.client_id)},\"scope\":${ocb.quote(l.scope)},\"sub\":${ocb.quote(kept.sub)},\"id_token\":${ocb.quote(kept.id_token)}}"
+        out.push("{\"id\":\"cred_$CHATGPT_ID-chatgpt\",\"integrationID\":\"$CHATGPT_ID\",\"label\":${ocb.quote(if l.account.is_empty() { CHATGPT } else { l.account })},\"active\":true,\"value\":{\"type\":\"oauth\",\"methodID\":\"$OWN_METHOD\",\"refresh\":${ocb.quote(l.refresh)},\"access\":${ocb.quote(l.access)},\"expires\":${l.until},\"metadata\":$more}}")
+    }
+    let kept = h.kept()
+    for id in fields_of(kept) {
+        if !only.is_empty() && id != only { continue }
+        let .Some(e) = kept.get_view(id) else { continue }
+        let list = credentials_in(id, e)
+        for i in 0..list.len() { out.push(credential_json(list[i], i == 0 && !(signed && id == CHATGPT_ID))) }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// Keeps what such a list holds and is not here yet: how many that were, and what was left out and why. When one of them
+/// makes no sense, nothing is kept.
+@cold
+pub fn Hub.logins_in(h: Hub, list: std.json.Value) -> Result<(u64, Vec<str>), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let keys: Vec<(Credential, bool)> = []
+    let account: Option<Login> = .None
+    let left: Vec<str> = []
+    for i in 0..list.len() {
+        let x = list.at(i) ?? std.json.Value.Null
+        let (id, value) = (ocb.text_at(x, "integrationID"), view_at(x, "value"))
+        let what = ocb.text_at(value, "type")
+        if id.is_empty() || ocb.text_at(x, "id").is_empty() || what.is_empty() { return .Err("Entry ${i + 1} is no credential, as auth export writes it") }
+        if what == "key" {
+            let key = ocb.text_at(value, "key").trim().clone()
+            if key.is_empty() || !http_plain(key) { return .Err("The key in entry ${i + 1} cannot be one") }
+            let label = ocb.text_at(x, "label")
+            keys.push((Credential { id: ocb.text_at(x, "id"), provider: id, label: if label.is_empty() { "default" } else { label }, key }, ocb.flag_at(x, "active")))
+        } else if what == "oauth" && id == CHATGPT_ID && ocb.text_at(value, "methodID") == OWN_METHOD {
+            let m = view_at(value, "metadata")
+            let l = Login {
+                access: ocb.text_at(value, "access"), refresh: ocb.text_at(value, "refresh"), until: ocb.num_at(value, "expires"), scope: ocb.text_at(m, "scope"), client_id: ocb.text_at(m, "client_id"),
+                // Never what the list says: the tokens go to nobody else.
+                token_url: account_place(h.setup.env).tokens, account: ocb.text_at(x, "label"), more: "{\"sub\":${ocb.quote(ocb.text_at(m, "sub"))},\"id_token\":${ocb.quote(ocb.text_at(m, "id_token"))}}",
+            }
+            if l.client_id.is_empty() || l.refresh.is_empty() { return .Err("Entry ${i + 1} is no credential, as auth export writes it") }
+            account = .Some(l)
+        } else { left.push("$id ${ocb.quote(ocb.text_at(x, "label"))}: ${if what == "oauth" { "this sign-in belongs to another app. Sign in here with ocb auth login" } else { "ocb has no use for this kind" }}") }
+    }
+    let data = h.setup.place.data
+    let n: u64 = 0
+    if account is .Some(l) && !(load_login(data, plan_login()) is .Some(old) && !old.client_id.is_empty()) {
+        save_login(data, plan_login(), l) catch { e => return .Err("The sign-in could not be saved: ${io_text(e)}") }
+        n += 1
+    }
+    let names: Vec<str> = []
+    for (c, _) in keys { if !names.contains(c.provider) { names.push(c.provider.clone()) } }
+    for name in names {
+        let had = h.credentials_of(name)
+        let all = [c.clone() for c in had]
+        for (c, active) in keys {
+            // One that never had a name of its own has the same ID everywhere.
+            let plain = c.id == "cred_$name"
+            if c.provider != name || all.any({ o => o.key == c.key || (o.id == c.id && !plain) }) { continue }
+            let new = c.clone()
+            if plain && !all.is_empty() { new.id = new_id("cred"); if all.any({ o => o.label == c.label }) { new.label = free_label(all) } }
+            if active && had.is_empty() { all.insert(0, new) ?? () } else { all.push(new) }
+        }
+        if all.len() == had.len() { continue }
+        keep_credentials(h.setup.auth_file, name, all) catch { e => return .Err("The keys of $name could not be saved: ${io_text(e)}") }
+        n += all.len() - had.len()
+    }
+    .Ok((n, left))
+}

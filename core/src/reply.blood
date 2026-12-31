@@ -1,0 +1,83 @@
+namespace jarvis
+
+// Reads the HTTP answer of a server that this program asked: the engine.
+
+@derive(Copy, Eq)
+priv enum ReplyPart { Head, Body, Size, Chunk, ChunkEnd, Trailer, Done }
+
+pub struct Reply {
+    pub status: u64 = 0
+    part: ReplyPart = .Head
+    line: std.bytes.Bytes = std.bytes.Bytes.new()
+    first: bool = true
+    chunked: bool = false
+    /// Bytes that are still to come, when that is known.
+    left: Option<u64> = .None
+}
+
+pub fn Reply.is_done(r: Reply) -> bool { r.part == .Done }
+
+/// Whether the end of the connection is also the end of the answer.
+pub fn Reply.may_end(r: Reply) -> bool { r.part == .Done || (r.part == .Body && r.left.is_none()) }
+
+/// Takes bytes in and puts those of the body into `body`.
+pub fn Reply.feed(mut r: Reply, bytes: [u8], mut body: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < bytes.len() && r.part != .Done {
+        if r.part == .Body || r.part == .Chunk {
+            let n = std.num.min(r.left ?? std.u64.MAX, bytes.len() - at)
+            body.push_bytes(bytes[at..at + n])
+            at += n
+            if r.left is .Some(l) {
+                r.left = .Some(l - n)
+                if l == n { r.part = if r.part == .Chunk { .ChunkEnd } else { .Done } }
+            }
+            continue
+        }
+        let c = bytes[at]
+        at += 1
+        if c != '\n' { if r.line.len() < 8192 { r.line.push_byte(c) }; continue }
+        let line = std.text.from_utf8_lossy(r.line).trim()
+        r.line.clear()
+        r.take_line(line)
+    }
+}
+
+priv fn Reply.take_line(mut r: Reply, line: str) {
+    match r.part {
+        .Head => {
+            if r.first {
+                let words = line.split(" ")
+                r.status = if words.len() > 1 { number_of(words[1]) } else { 0 }
+                r.first = false
+                return
+            }
+            if line.is_empty() {
+                if r.status >= 100 && r.status < 200 { r.first = true; return }
+                r.part = if r.chunked { .Size } else if r.left is .Some(0) || r.status == 204 { .Done } else { .Body }
+                return
+            }
+            let at = line.find(":") ?? return
+            let name = std.text.ascii_lower_str(line[..at].clone())
+            let value = line[at + 1..].trim()
+            if name == "content-length" { r.left = .Some(number_of(value)) }
+            if name == "transfer-encoding" && std.text.ascii_lower_str(value).contains("chunked") { r.chunked = true }
+        },
+        .Size => {
+            let n: u64 = 0
+            for i in 0..std.num.min(line.len(), 15) {
+                let c = std.text.ascii_lower(line.byte(i))
+                if c >= '0' && c <= '9' { n = n * 16 + (c - '0').to_u64() }
+                else if c >= 'a' && c <= 'f' { n = n * 16 + (c - 'a').to_u64() + 10 }
+                else { break }
+            }
+            if n == 0 { r.part = .Trailer } else { r.left = .Some(n); r.part = .Chunk }
+        },
+        .ChunkEnd => { r.part = .Size },
+        .Trailer => { if line.is_empty() { r.part = .Done } },
+        .Body | .Chunk | .Done => {},
+    }
+}
+
+/// A whole number, or 0.
+pub fn number_of(s: str) -> u64 { std.num.parse_u64(s.trim()) ?? 0 }

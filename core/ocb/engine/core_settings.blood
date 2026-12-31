@@ -1,0 +1,207 @@
+namespace engine
+
+// The settings at work: what they start, and the question for each project whose own settings want to run
+// programs, connect somewhere or use keys. OpenCode has no such question, so it is only asked by those who
+// want it: `{"project_question": true}` in `ocb.json` in the folder with this program's data.
+
+/// Whether the person wants to be asked before a project's settings do anything.
+pub fn asks_about_projects(data: str) -> bool needs { std.sys.Fs } {
+    let v = read_jsonc(read_small("$data/ocb.json") ?? return false) ?? return false
+    switched(v, "project_question") == .Some(true)
+}
+
+/// The settings for a directory, by what the person said about its own.
+pub fn settings_now(place: Place, env: std.sys.EnvMap) -> Settings needs { std.sys.Fs } {
+    let s = read_settings(place, env, if asks_about_projects(place.data) { saved_answer(place.data, place.root) } else { .Off })
+    note_providers(mut s)
+    s
+}
+
+/// The settings of a folder that this program was not started in, and when they were read.
+pub struct Elsewhere { root: str, settings: Settings, read_ns: u64 }
+
+/// How many of those are kept, and how long before they are read again.
+priv const MOST_ELSEWHERE: u64 = 4
+priv const FRESH_NS: u64 = 1_000_000_000
+
+/// The settings for a session in `root`. Those of the folder this program was started in were read at the start.
+/// Others are read when they are needed, and not again for each call of a step.
+pub fn Hub.settings_for(h: Hub, root: str) -> Settings needs { std.sys.Fs } {
+    let now = std.perf.now_ns()
+    let known: Option<Settings> = h.state.with { mut s =>
+        if root == h.setup.place.root { return .Some(s.settings.clone()) }
+        for e in s.elsewhere { if e.root == root && now < e.read_ns + FRESH_NS { return .Some(e.settings.clone()) } }
+        .None
+    }
+    if known is .Some(s) { return s.clone() }
+    let settings = settings_now(Place { root: root.clone(), ..h.setup.place.clone() }, h.setup.env)
+    h.state.with { mut s =>
+        s.elsewhere.retain { e => e.root != root }
+        if s.elsewhere.len() >= MOST_ELSEWHERE { let _ = std.Vec.remove(mut s.elsewhere, 0) ?? return }
+        s.elsewhere.push(Elsewhere { root: root.clone(), settings: settings.clone(), read_ns: now })
+    }
+    settings
+}
+
+/// The small settings for a session in `root`, for whoever needs no others: to copy all of them takes a while.
+pub fn Hub.small_for(h: Hub, root: str) -> Small needs { std.sys.Fs } {
+    if root == h.setup.place.root { return h.state.with { mut s => s.settings.small.clone() } }
+    h.settings_for(root).small.clone()
+}
+
+/// Everything that is started when the engine is: lists of models, and what the settings name.
+pub fn Hub.begin(h: Hub, mut todo: Vec<Job>) needs { Io, Parts } {
+    todo.append_move(h.missing_models())
+    h.start_configured(mut todo)
+    let (open, faulty) = h.state.with { mut s => (s.settings.trust == .Open, !s.settings.faults.is_empty()) }
+    if open || faulty { h.emit(if open { "project.settings.asked" } else { "project.settings.updated" }, h.setup.place.root, "", h.settings_json()) }
+}
+
+/// Starts what the settings name and what is not running yet, and stops what they no longer name.
+fn Hub.start_configured(h: Hub, mut todo: Vec<Job>) needs { Io, Parts } {
+    h.agent_tools()
+    h.skill_tool()
+    h.host_tools()
+    h.mcp_jobs(mut todo)
+    h.plugin_jobs(mut todo)
+}
+
+/// The providers with their keys, as files and settings have them now.
+pub fn Hub.read_providers(h: Hub) -> Vec<Provider> needs { Parts, std.sys.Fs } {
+    let settings = h.state.with { mut s => s.settings.clone() }
+    with_keys(with_custom(Parts.providers(h.setup.env, h.setup.auth_file), settings, h.setup.env), h.setup.auth_file)
+}
+
+/// Reads the settings again and puts them to work.
+pub fn Hub.reload_settings(h: Hub, mut todo: Vec<Job>) needs { Io, Parts } { h.put_to_work(settings_now(h.setup.place, h.setup.env), mut todo) }
+
+/// Asks the person again when the project wants something that they have not said yes to, and lets nothing
+/// of its settings run until then. For whoever is about to run something of the project once more. False
+/// when there is nothing to ask.
+pub fn Hub.asks_again(h: Hub) -> bool needs { Io, Parts } {
+    if h.state.with({ mut s => s.settings.trust != .Yes }) { return false }
+    let new = settings_now(h.setup.place, h.setup.env)
+    if new.trust != .Open { return false }
+    let todo: Vec<Job> = []
+    h.put_to_work(new, mut todo)
+    for j in todo { let _ = h.later(j.clone()) }
+    h.emit("project.settings.asked", h.setup.place.root, "", h.settings_json())
+    true
+}
+
+fn Hub.put_to_work(h: Hub, new: Settings, mut todo: Vec<Job>) needs { Io, Parts } {
+    let place = h.setup.place.clone()
+    h.state.with { mut s => s.settings = new.clone(); s.elsewhere.clear() }
+    let providers = h.read_providers()
+    h.state.with { mut s =>
+        s.providers = providers.clone()
+        s.models.retain { m => providers.any({ p => p.id == m.provider && !p.key.is_empty() }) }
+    }
+    for j in h.missing_models() { todo.push(j.clone()) }
+    h.start_configured(mut todo)
+    for kind in ["agent.updated", "provider.updated", "model.updated", "integration.updated"] { h.emit(kind, place.root, "", "{}") }
+}
+
+/// The settings as the screen shows them. Nothing in it is a value from a file: a key could stand there.
+fn Hub.settings_json(h: Hub) -> str {
+    let root = h.setup.place.root.clone()
+    h.state.with { mut s =>
+        let x = s.settings
+        let trust = match x.trust { .Off => "off", .Nothing => "nothing", .Open => "open", .Yes => "yes", .No => "no" }
+        "{\"directory\":${ocb.quote(root)},\"trust\":\"$trust\",\"wants\":${list_json(words_in(x.wants))},\"news\":${list_json(words_in(x.news))},\"print\":\"${print_of_all(x.wants)}\",\"files\":${list_json(x.files)},\"faults\":${list_json(x.faults)},\"unused\":${list_json(x.unused)}}"
+    }
+}
+
+/// The words for the person, each once.
+priv fn words_in(claims: Vec<Claim>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in claims { if !out.contains(c.words) { out.push(c.words.clone()) } }
+    out
+}
+
+/// `/api/project/settings`, which OpenCode does not have: it runs what a project names without asking.
+/// A yes names what was on the screen with `print`. When that is not what the settings want by now, it is
+/// no answer, and the question comes up anew.
+pub fn Hub.on_settings(h: Hub, method: str, r: Route, body: std.json.Value, mut todo: Vec<Job>) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    if method == "get" { return wrapped(h.settings_json()) }
+    if method != "post" { fail no_such(method, r) }
+    let allow = switched(body, "allow")
+    let .Some(yes) = allow else { fail invalid("`allow` must be true or false") }
+    let place = h.setup.place.clone()
+    let answer: Answer = .No
+    if yes {
+        let seen = settings_now(place, h.setup.env)
+        if print_of_all(seen.wants) != ocb.text_at(body, "print") {
+            h.put_to_work(seen, mut todo)
+            h.emit("project.settings.asked", place.root, "", h.settings_json())
+            fail Refusal { status: 409, tag: "ConflictError", message: "The settings of this project changed in the meantime. Look at them again" }
+        }
+        answer = .Yes { prints: [w.print.clone() for w in seen.wants] }
+    }
+    try { save_answer(place.data, place.root, answer)? } catch { e => fail unsaved(e) }
+    h.reload_settings(mut todo)
+    let now = h.settings_json()
+    h.emit("project.settings.updated", h.setup.place.root, "", now)
+    wrapped(now)
+}
+
+// --- Agents, as the lists give them ---
+
+/// Where the agent stands that new sessions get: the one the settings name, or the first there is.
+fn Settings.first(s: Settings, all: Vec<AgentInfo>) -> u64 {
+    if all.find_index({ a => a.id == s.first_agent && a.can_lead() }) is .Some(i) { return i }
+    all.find_index({ a => a.can_lead() }) ?? 0
+}
+
+/// Whether a person can talk to it.
+priv fn AgentInfo.can_lead(a: AgentInfo) -> bool { a.mode != .Subagent && !a.hidden && !lends_model(a.id) }
+
+/// The agents for the screen, the one that new sessions get first. OpenCode's list also has their
+/// rules and prompts, which nobody looks at and which would be most of it.
+pub fn Hub.agents_json(h: Hub) -> Vec<str> {
+    h.state.with { mut s =>
+        let all = s.settings.all_agents()
+        let first = s.settings.first(all)
+        let out = [agent_json(all[i]) for i in 0..all.len() if i == first]
+        for i in 0..all.len() { if i != first { out.push(agent_json(all[i])) } }
+        out
+    }
+}
+
+priv fn agent_json(a: AgentInfo) -> str {
+    let mode = match a.mode { .Primary => "primary", .Subagent => "subagent", .All => "all" }
+    let more = ""
+    if !a.model.is_empty() { more.push(",\"model\":${model_json_with(a.provider, a.model, a.variant)}") }
+    if !a.color.is_empty() { more.push(",\"color\":${ocb.quote(a.color)}") }
+    if a.steps > 0 { more.push(",\"steps\":${a.steps}") }
+    "{\"id\":${ocb.quote(a.id)},\"name\":${ocb.quote(a.name)},\"description\":${ocb.quote(a.about)},\"mode\":\"$mode\",\"hidden\":${a.hidden || lends_model(a.id)}$more}"
+}
+
+/// The agent that new sessions get.
+pub fn Hub.first_agent(h: Hub) -> str {
+    h.state.with { mut s =>
+        if s.settings.first_agent.is_empty() && s.settings.agent("build").is_some() { return "build" }
+        let all = s.settings.all_agents()
+        let i = s.settings.first(all)
+        if i < all.len() { all[i].id.clone() } else { "build" }
+    }
+}
+
+/// The ID of an agent that a session can be given. As in OpenCode that can be a subagent, which only the command line
+/// offers.
+pub fn Hub.known_agent(h: Hub, id: str) -> str fails { Refusal } {
+    let known = h.state.with { mut s => s.settings.agent(id).is_some() && !lends_model(id) }
+    if !known { fail invalid("Agent not found: ${ocb.quote(id)}") }
+    id.clone()
+}
+
+/// Every agent with its rules and prompt, for `ocb debug agents`.
+pub fn Hub.agents_in_full(h: Hub) -> str {
+    let rows: Vec<str> = []
+    for a in h.state.with({ mut s => s.settings.all_agents() }) {
+        let rules = ["{\"action\":${ocb.quote(r.action)},\"resource\":${ocb.quote(r.resource)},\"effect\":\"${match r.effect { .Allow => "allow", .Ask => "ask", .Deny => "deny" }}\"}" for r in a.rules]
+        let json = agent_json(a)
+        rows.push("${json[..json.len() - 1]}${if a.system.is_empty() { "" } else { ",\"system\":${ocb.quote(a.system)}" }},\"permissions\":[${std.text.join(rules, ",")}]}")
+    }
+    "[${std.text.join(rows, ",")}]"
+}

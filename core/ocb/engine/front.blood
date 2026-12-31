@@ -1,0 +1,130 @@
+namespace engine
+
+// Markdown files that start with some YAML between two lines of `---`, as agents are written.
+
+/// What stands on top of such a file, and the text below it. `None` when the top cannot be read. A file without one
+/// is all text. This is the reading of `gray-matter`, which OpenCode uses: a top that never ends is all there is, and
+/// what is there need not be an object.
+pub fn split_front(text: str) -> Option<(std.json.Value, str)> {
+    let all = if text.starts_with("\u{feff}") { text[3..].clone() } else { text.clone() }
+    let nothing = std.json.object().finish()
+    if !all.starts_with("---") || all.starts_with("----") { return .Some((nothing, all)) }
+    let line = all.find("\n") ?? all.len()
+    let sort = all[3..line].trim().clone()
+    let end = all.find_from("\n---", line) ?? all.len()
+    let head = "${all[line..end].clone().replace("\r\n", "\n")}\n"
+    let body = if end == all.len() { "" } else { all[end + 4..].clone() }
+    if body.starts_with("\r") { body = body[1..].clone() }
+    if body.starts_with("\n") { body = body[1..].clone() }
+    if says_nothing(head) { return .Some((nothing, body)) }
+    let v = match sort {
+        "" | "yaml" | "yml" => read_yaml(head) ?? read_yaml(forgiving(head)) ?? return .None,
+        "json" => std.json.Value.parse(head) ?? return .None,
+        _ => return .None,
+    }
+    .Some((if v.is_null() { nothing } else { v }, body))
+}
+
+/// Whether there are only comments and blanks.
+priv fn says_nothing(head: str) -> bool { head.split("\n").all({ l => l.trim().is_empty() || l.trim().starts_with("#") }) }
+
+/// YAML with the plain values of its outermost lines in quotes. Other programs allow a colon, or a sign that YAML
+/// keeps for itself such as `@` or `[Tag] text`, in them, so many of these files have that.
+priv fn forgiving(head: str) -> str {
+    let out: Vec<str> = []
+    let lines = head.split("\n")
+    // YAML knows no tabs at the beginning of a line, but some indent everything with one.
+    if lines.all({ l => l.trim().is_empty() || l.starts_with("\t") }) { lines = [if l.starts_with("\t") { l[1..].clone() } else { "" } for l in lines] }
+    for line in lines {
+        let at = line.find(":") ?? { out.push(line.clone()); continue }
+        let value = line[at + 1..].trim().clone()
+        let as_is = line.starts_with(" ") || line.starts_with("\t") || line.starts_with("#") || !is_field(line[..at].trim()) || value.is_empty()
+            || value.starts_with("\"") || value.starts_with("'") || value.starts_with("|") || value.starts_with(">") || read_yaml(line).is_some()
+        // What is open at the end of the line goes on in the next.
+        let open = (value.starts_with("{") && !value.contains("}")) || (value.starts_with("[") && !value.contains("]"))
+        out.push(if as_is || open { line.clone() } else { "${line[..at]}: ${ocb.quote(value)}" })
+    }
+    std.text.join(out, "\n")
+}
+
+/// Whether this can be the name of a field.
+priv fn is_field(name: str) -> bool {
+    for i in 0..name.len() { if !(std.text.is_ascii_alnum(name.byte(i)) || name.byte(i) is '_' | '.' | '-') { return false } }
+    !name.is_empty() && !std.text.is_ascii_digit(name.byte(0)) && name.byte(0) != '-' && name.byte(0) != '.'
+}
+
+priv fn read_yaml(text: str) -> Option<std.json.Value> {
+    let doc: Option<yaml.Doc> = (try yaml.Doc.parse(text)).ok()
+    let .Some(d) = doc else { return .None }
+    let .Some(root) = d.doc_root(0) else { return .Some(.Null) }
+    if says_twice(d, root) { return .None }
+    .Some(yaml_value(d, root, 0))
+}
+
+/// Whether an outermost field is there twice, which YAML forbids.
+priv fn says_twice(d: yaml.Doc, root: yaml.NodeId) -> bool {
+    if !(d.kind(root) is .Map) { return false }
+    let seen: Vec<str> = []
+    let at = d.first_child(root)
+    while at is .Some(key) {
+        let name = d.as_str(key) ?? ""
+        if seen.contains(name) { return true }
+        seen.push(name)
+        let .Some(value) = d.next_child(root, key) else { break }
+        at = d.next_child(root, value)
+    }
+    false
+}
+
+/// A YAML node as JSON. References to other places in the file become nothing: a small file could
+/// stand for a huge one with them.
+priv fn yaml_value(d: yaml.Doc, id: yaml.NodeId, deep: u64) -> std.json.Value {
+    if deep > 16 { return .Null }
+    match d.kind(id) {
+        .Map => {
+            let out = std.json.object()
+            let at = d.first_child(id)
+            while at is .Some(key) {
+                let .Some(value) = d.next_child(id, key) else { break }
+                out.push(d.as_str(key) ?? "", yaml_value(d, value, deep + 1))
+                at = d.next_child(id, value)
+            }
+            out.finish()
+        },
+        .Seq => {
+            let items: buf<std.json.Value> = std.buf.new()
+            let at = d.first_child(id)
+            while at is .Some(x) {
+                items.push(yaml_value(d, x, deep + 1))
+                at = d.next_child(id, x)
+            }
+            .List { items }
+        },
+        .Scalar => {
+            if d.is_null(id) { return .Null }
+            // How YAML 1.2 writes an octal number. For what OpenCode uses that is a text.
+            if d.scalar_style(id) == .Plain && (d.as_str(id) ?? "").starts_with("0o") { return .Str(d.as_str(id) ?? "") }
+            if d.as_bool(id) is .Some(b) { return .Bool(b) }
+            if d.as_i64(id) is .Some(n) { return std.json.Value.from_i64(n) }
+            if d.as_f64(id) is .Some(n) { return std.json.Value.from_f64(n) }
+            let text = d.as_str(id) ?? ""
+            // A date is no text in YAML, and none of what these files have is a date.
+            if d.scalar_style(id) == .Plain && is_date(text) { return .Null }
+            .Str(text)
+        },
+        _ => .Null,
+    }
+}
+
+/// Whether a text begins as `2024-01-31` does, and has nothing but a time behind it.
+priv fn is_date(text: str) -> bool {
+    let b: [u8] = text
+    if b.len() < 10 || b[4] != '-' || b[7] != '-' { return false }
+    for i in [0u64, 1, 2, 3, 5, 6, 8, 9] { if !std.text.is_ascii_digit(b[i]) { return false } }
+    for c in b[10..] { if !(std.text.is_ascii_digit(c) || c is 'T' | 't' | 'Z' | ' ' | ':' | '.' | '+' | '-') { return false } }
+    true
+}
+
+/// A text that a field must have when it is there at all. False when it is something else, such as a number: OpenCode
+/// then leaves the whole file out.
+pub fn is_text_or_none(v: std.json.Value, field: str) -> bool { if v.get_view(field) is .Some(x) { x.as_str().is_some() } else { true } }

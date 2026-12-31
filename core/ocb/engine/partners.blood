@@ -1,0 +1,331 @@
+namespace engine
+
+// Programs that run beside the engine and are spoken to in lines, one JSON-RPC message on each: MCP
+// servers that are started here, and the host of the plugins. Each has a task of its own, which owns
+// the program. Others leave their messages in the engine's state and ring for it, and wait for their
+// answers on the bell of their own run. While nobody waits, the task sleeps, so an idle one costs
+// next to nothing.
+
+/// Programs that can run at once, and sign-ins that can wait. They have their places among those of the
+/// sessions, from the last one down: a place takes over a kilobyte, so there are none to spare.
+priv const MAX_PARTNERS: u64 = 32
+
+/// What is known of a running program. It lives in `State`.
+pub struct Partner {
+    pub owner: str
+    /// Its place among `Hub.slots`.
+    pub slot: u64
+    outbox: Vec<str> = []
+    calls: Vec<PartnerCall> = []
+    next: u64 = 1
+}
+
+/// A question to a program, until the one who asked has taken the answer away.
+priv struct PartnerCall { id: u64, slot: u64, answer: Option<str> = .None }
+
+/// Why a question has no answer.
+@derive(Eq, Show)
+pub enum PartnerFault {
+    /// The program does not run, or ended before it answered.
+    Gone
+    TooSlow
+    /// The person stopped the run that asked.
+    Stopped
+    /// What the program said is wrong.
+    Refused { code: i64, message: str }
+}
+
+/// The longest message that is read, as in OpenCode.
+priv const LINE_MAX: u64 = 16_777_216
+/// The most room that is kept for messages to come.
+priv const ROOMY: u64 = 262_144
+/// How long to wait for more while an answer is awaited, and while none is.
+priv const PARTNER_BUSY_NS: u64 = 20_000_000
+priv const PARTNER_IDLE_MS: u64 = 3_000
+/// How long a program may take to end by itself once its input is closed.
+priv const PARTNER_GRACE_NS: u64 = 2_000_000_000
+/// How long one is listened to closely after it said or was told something: it may have more to say, or a
+/// question that it waits for the answer to.
+priv const PARTNER_LIVELY_NS: u64 = 3_000_000_000
+/// How much is kept for a program that does not take it. What comes after that waits in its outbox.
+priv const UNSENT_MAX: u64 = 1_048_576
+/// How long one that is told to end may take to read what it was told before that.
+priv const LAST_WORDS_NS: u64 = 500_000_000
+/// How much of what a program complains about is kept, for telling why it ended.
+priv const COMPLAINT_MAX: u64 = 1_000
+
+/// Makes room for a program. `None` when it has one already or too many run. Do this before starting its
+/// job, so that nobody starts it twice.
+pub fn Hub.open_partner(h: Hub, owner: str) -> Option<u64> {
+    h.state.with { mut s =>
+        if s.partners.len() >= MAX_PARTNERS || s.partners.any({ w => w.owner == owner }) { return .None }
+        for back in 1..MAX_RUNS + 1 {
+            let slot = MAX_RUNS - back
+            if s.uses(slot) { continue }
+            h.slots[slot].set(false)
+            s.partners.push(Partner { owner: owner.clone(), slot })
+            return .Some(slot)
+        }
+        .None
+    }
+}
+
+/// The place of a program among `Hub.slots`.
+pub fn Hub.partner_slot(h: Hub, owner: str) -> Option<u64> {
+    h.state.with { mut s =>
+        for w in s.partners { if w.owner == owner { return .Some(w.slot) } }
+        .None
+    }
+}
+
+/// Whether a program runs or is about to.
+pub fn Hub.has_partner(h: Hub, owner: str) -> bool { h.state.with { mut s => s.partners.any({ w => w.owner == owner }) } }
+
+/// Tells a program to end. Its task cleans up.
+pub fn Hub.stop_partner(h: Hub, owner: str) {
+    if h.partner_slot(owner) is .Some(i) { h.slots[i].set(true); h.slots[i].ring() }
+}
+
+/// Sends a message as it is. False when the program does not run.
+pub fn Hub.partner_send(h: Hub, owner: str, json: str) -> bool {
+    let slot: Option<u64> = h.state.with { mut s =>
+        for w in mut s.partners { if w.owner == owner { w.outbox.push(json.clone()); return .Some(w.slot) } }
+        .None
+    }
+    if slot is .Some(i) { h.slots[i].ring() }
+    slot.is_some()
+}
+
+/// Asks a program something and waits for the answer, which is the JSON of its `result`. `slot` is that
+/// of the run that asks. Never call it from the program's own task: that is the one that listens.
+pub fn Hub.partner_call(h: Hub, owner: str, method: str, params: str, slot: u64, ms: u64) -> Result<str, PartnerFault> needs { std.sys.Clock } {
+    let sent: Option<(u64, u64)> = h.state.with { mut s =>
+        for w in mut s.partners {
+            if w.owner != owner { continue }
+            let id = w.next
+            w.next += 1
+            w.calls.push(PartnerCall { id, slot })
+            w.outbox.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${ocb.quote(method)},\"params\":$params}")
+            return .Some((id, w.slot))
+        }
+        .None
+    }
+    let .Some((id, there)) = sent else { return .Err(.Gone) }
+    h.slots[there].ring()
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    while true {
+        let stopped = h.slots[slot].stopped()
+        let now = std.sys.Clock.now()
+        let late = now >= until
+        let got: Option<Result<str, PartnerFault>> = h.state.with { mut s => take_answer(mut s, owner, id, stopped || late) }
+        if got is .Some(x) {
+            if x is .Err(.TooSlow) && stopped { return .Err(.Stopped) }
+            return x.clone()
+        }
+        h.slots[slot].wait(std.num.min((until - now) / 1_000_000 + 1, 1_000))
+    }
+    .Err(.Gone)
+}
+
+/// The answer to a question once it is there, or nothing. With `give_up` it is not waited for any more.
+priv fn take_answer(mut s: State, owner: str, id: u64, give_up: bool) -> Option<Result<str, PartnerFault>> {
+    for w in mut s.partners {
+        if w.owner != owner { continue }
+        for i in 0..w.calls.len() {
+            if w.calls[i].id != id { continue }
+            let answer = w.calls[i].answer.clone()
+            if answer.is_none() && !give_up { return .None }
+            let _ = std.Vec.remove(mut w.calls, i) ?? return .Some(.Err(.Gone))
+            let .Some(text) = answer else { return .Some(.Err(.TooSlow)) }
+            return .Some(read_answer(text))
+        }
+    }
+    .Some(.Err(.Gone))
+}
+
+priv fn read_answer(text: str) -> Result<str, PartnerFault> {
+    let v = std.json.Value.parse(text) ?? std.json.Value.Null
+    if v.get_view("error") is .Some(e) {
+        let code = if e.get_view("code") is .Some(c) { c.as_i64() ?? 0 } else { 0 }
+        return .Err(.Refused { code, message: ocb.text_at(e, "message") })
+    }
+    .Ok(if v.get_view("result") is .Some(r) { r.encode() } else { "null" })
+}
+
+/// Runs a program until it ends or is told to, and gives the reason in words: empty when it was told to.
+/// `open_partner` must have made room for it. `heard` gets every message that is no answer to a
+/// `partner_call`, first of all an empty one, once the program runs. To say something from there, use
+/// `partner_send`.
+pub fn Hub.run_partner(h: Hub, owner: str, cmd: std.sys.Command, heard: (str) -> ()) -> str needs { std.sys.Process, std.sys.Clock } {
+    let .Some(slot) = h.partner_slot(owner) else { return "it has no place" }
+    defer h.partner_over(owner)
+    let options = std.sys.SpawnOptions.piped()
+    options.own_group = true
+    let child = std.sys.spawn_io(cmd, options) catch { e => return "it could not be started: ${io_text(std.sys.IoError { kind: e.kind, path: cmd.program.clone() })}" }
+    let why = h.talk(owner, slot, mut child, heard)
+    // It gets the time to put its things in order, unless it is gone already.
+    child.close_stdin()
+    let ended = (try child.wait_within(if why.is_empty() { PARTNER_GRACE_NS } else { 200_000_000 })).ok()
+    let gone = ended is .Some(.Some(_))
+    end_command(move child, gone)
+    why
+}
+
+/// Carries messages both ways. Returns why that ended, or nothing when it was told to.
+fn Hub.talk(h: Hub, owner: str, slot: u64, mut child: std.sys.IoChild, heard: (str) -> ()) -> str needs { std.sys.Clock } {
+    let raw = std.bytes.Bytes.new()
+    let complaint = std.bytes.Bytes.new()
+    // What the program has not taken yet. One that reads nothing must not hold up this task.
+    let unsent = std.bytes.Bytes.new()
+    // When it was last heard of, and until when it is waited for once it is told to end.
+    let alive = std.sys.Clock.now()
+    let lively = alive
+    let end_by: u64 = 0
+    heard("")
+    while true {
+        let told = h.slots[slot].stopped() || raised(h.quit)
+        let (out, waiting) = h.state.with { mut s =>
+            let Some(i) = s.partners.find_index({ w => w.owner == owner }) else { return (Vec.new<str>(), false) }
+            let waiting = s.partners[i].calls.any({ c => c.answer.is_none() })
+            (if unsent.len() < UNSENT_MAX { std.mem.take(mut s.partners[i].outbox) } else { [] }, waiting)
+        }
+        if !out.is_empty() { lively = std.sys.Clock.now() }
+        // What it is only to be told still goes out at the end, such as that the work is done.
+        for line in out { if !told || !is_question(line) { unsent.push_str("${line.replace("\n", " ")}\n") } }
+        while !unsent.is_empty() {
+            match try child.write_some(unsent.view_of()) {
+                .Ok(n) => unsent.consume(n),
+                .Err(e) => if e.kind is .WouldBlock { break } else { return ended_words(mut child, complaint) },
+            }
+        }
+        if told {
+            if end_by == 0 { end_by = std.sys.Clock.now() + LAST_WORDS_NS }
+            if unsent.is_empty() || std.sys.Clock.now() > end_by { return "" }
+            let _ = h.pause.acquire_timeout(1, std.time.millis(5))
+            continue
+        }
+        if !unsent.is_empty() { waiting = true }
+        let close = waiting || std.sys.Clock.now() < lively + PARTNER_LIVELY_NS
+        let got = try child.read_stdout_within(mut raw, if close { PARTNER_BUSY_NS } else { 1_000_000 })
+        let _ = (try child.read_stderr_within(mut complaint, 0)).ok()
+        if complaint.len() > COMPLAINT_MAX { complaint.consume(complaint.len() - COMPLAINT_MAX) }
+        match got {
+            .Ok(0) => return ended_words(mut child, complaint),
+            .Ok(_) => {
+                alive = std.sys.Clock.now()
+                lively = alive
+                h.hear_lines(owner, mut raw, heard)
+                if raw.len() > LINE_MAX { return "it sent a message of more than 16 MB" }
+            },
+            .Err(e) => {
+                if !(e.kind is .TimedOut) { return ended_words(mut child, complaint) }
+                // Something that it started can hold its output open after it ended.
+                let running = (try child.try_wait()).ok() is .Some(.None)
+                if running || !waiting { alive = std.sys.Clock.now() }
+                if std.sys.Clock.now() - alive > PARTNER_GRACE_NS { return ended_words(mut child, complaint) }
+                if !close { h.slots[slot].wait(PARTNER_IDLE_MS) }
+            },
+        }
+    }
+    ""
+}
+
+/// Whether a message wants an answer, or is one.
+priv fn is_question(line: str) -> bool { (std.json.Value.parse(line) ?? return true).get_view("id").is_some() }
+
+/// Hands on every whole line that has arrived.
+fn Hub.hear_lines(h: Hub, owner: str, mut raw: std.bytes.Bytes, heard: (str) -> ()) {
+    let from: u64 = 0
+    while true {
+        let end = std.bytes.find_byte(raw.view_of(), from, raw.len(), '\n')
+        if end == raw.len() { break }
+        let line = std.text.from_utf8_lossy(raw.view_of()[from..end]).trim().clone()
+        from = end + 1
+        if line.is_empty() || h.keep_answer(owner, line) { continue }
+        heard(line)
+    }
+    raw.consume(from)
+    // The room for a long message is not kept for the next one.
+    if raw.is_empty() && from > ROOMY { raw = std.bytes.Bytes.new() }
+}
+
+/// Keeps a line that answers a question. False for any other line.
+pub fn Hub.keep_answer(h: Hub, owner: str, line: str) -> bool {
+    let id = answer_id(line) ?? return false
+    let slot: Option<u64> = h.state.with { mut s =>
+        for w in mut s.partners {
+            if w.owner != owner { continue }
+            for c in mut w.calls { if c.id == id && c.answer.is_none() { c.answer = .Some(line.clone()); return .Some(c.slot) } }
+        }
+        .None
+    }
+    if slot is .Some(i) { h.slots[i].ring() }
+    slot.is_some()
+}
+
+/// The number of the question a message answers. A question of the program's own has a `method`.
+priv fn answer_id(line: str) -> Option<u64> {
+    let v = (try std.json.Value.parse(line)).ok()?
+    if v.get_view("method").is_some() || (v.get_view("result").is_none() && v.get_view("error").is_none()) { return .None }
+    v.get_view("id")?.as_u64()
+}
+
+/// Why a program ended, with the last thing it complained about.
+priv fn ended_words(mut child: std.sys.IoChild, complaint: std.bytes.Bytes) -> str {
+    let how = (try child.wait_within(300_000_000)).ok()
+    let last = ""
+    for l in std.text.from_utf8_lossy(complaint.view_of()).split("\n") { if !l.trim().is_empty() { last = l.trim().clone() } }
+    let code = if how is .Some(.Some(.Code { code })) { "it ended with exit code $code" } else { "it ended" }
+    if last.is_empty() { code } else { "$code: ${ocb.fit(ocb.tidy(last), 300)}" }
+}
+
+/// The program is gone: whoever still waits for an answer gets none.
+pub fn Hub.partner_over(h: Hub, owner: str) {
+    let waiting = h.state.with { mut s =>
+        let out: Vec<u64> = []
+        for w in s.partners { if w.owner == owner { for c in w.calls { out.push(c.slot) } } }
+        s.partners.retain { w => w.owner != owner }
+        out
+    }
+    for slot in waiting { h.slots[slot].ring() }
+}
+
+// --- Starting them ---
+
+/// The environment for a program of somebody else's: the person's own, without the keys of the
+/// providers and what the settings name, and with `add`, which the settings give to this very program.
+pub fn Hub.env_for(h: Hub, add: Vec<(str, str)>) -> Vec<str> {
+    let hidden = h.state.with { mut s => s.settings.hidden.clone() }
+    let keys = key_names().split(" ")
+    let out: Vec<str> = []
+    for (name, value) in env_pairs(h.setup.env) {
+        if hidden.contains(name) || keys.any({ k => k == name }) || add.any({ x => x.0 == name }) { continue }
+        out.push("$name=$value")
+    }
+    for (name, value) in add { if is_variable(name) && !value.contains("\0") { out.push("$name=$value") } }
+    out
+}
+
+/// The variables that are there and that `env_for` leaves out.
+pub fn Hub.kept_back(h: Hub, add: Vec<(str, str)>) -> Vec<str> {
+    let left = [e[..e.find("=") ?? e.len()].clone() for e in h.env_for(add)]
+    [e.0.clone() for e in env_pairs(h.setup.env) if !left.contains(e.0)]
+}
+
+priv fn env_pairs(env: std.sys.EnvMap) -> Vec<(str, str)> {
+    [(std.text.from_utf8_lossy(e.key.view_of()), std.text.from_utf8_lossy(e.value.view_of())) for e in env.entries_bytes()]
+}
+
+/// Where a program is, as a shell finds it. One with a `/` in its name starts from `dir`.
+pub fn find_program(name: str, dir: str, env: std.sys.EnvMap) -> Option<str> needs { std.sys.Fs } {
+    if name.is_empty() { return .None }
+    if name.contains("/") { return .Some(if name.starts_with("/") { name.clone() } else { std.path.normalize("$dir/$name") }) }
+    for folder in (env.get("PATH") ?? "/usr/bin:/bin").split(":") {
+        // A folder that is not a whole path would be looked for in the project.
+        if !folder.starts_with("/") { continue }
+        // Many are links, such as those of Homebrew and npm.
+        let st = std.sys.Fs.stat(std.sys.Fs.resolve("$folder/$name") ?? continue) ?? continue
+        if st.kind is .File && st.mode & 0o111 != 0 { return .Some("$folder/$name") }
+    }
+    .None
+}

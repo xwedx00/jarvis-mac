@@ -1,0 +1,173 @@
+namespace engine
+
+// The question tool: the model asks, the screen shows a form, and the answers go back.
+
+@derive(Eq, Show)
+pub enum FormEnd {
+    /// A JSON object from field to answer.
+    Answered { answer: str }
+    /// With a message the model goes on; without, the person dismissed it and the turn stops.
+    Cancelled { message: str }
+}
+
+/// A form waiting for the person.
+pub struct Form {
+    pub id: str
+    pub sid: str
+    pub slot: u64
+    pub directory: str
+    /// The form as the screen gets it.
+    pub json: str
+    /// For each field, `q0` onwards, whether it takes several answers.
+    pub several: Vec<bool>
+    /// Whether an MCP server asks. Then dismissing it stops nothing, and the server hears of it. `call` is
+    /// the call that it asks for.
+    pub by_server: bool = false
+    pub call: str = ""
+    pub end: Option<FormEnd> = .None
+}
+
+/// Turns the tool's questions into a form's fields. `None` when they are not questions.
+priv fn question_fields(args: std.json.Value) -> Option<(Vec<str>, Vec<bool>)> {
+    let qs = args.get_view("questions")?
+    let fields: Vec<str> = []
+    let several: Vec<bool> = []
+    for i in 0..qs.len() {
+        let q = qs.at_view(i)?
+        let options: Vec<str> = []
+        if q.get_view("options") is .Some(os) {
+            for j in 0..os.len() {
+                let o = os.at_view(j)?
+                let label = ocb.quote(ocb.text_at(o, "label"))
+                options.push("{\"value\":$label,\"label\":$label,\"description\":${ocb.quote(ocb.text_at(o, "description"))}}")
+            }
+        }
+        let text = ocb.text_at(q, "question")
+        if text.is_empty() { return .None }
+        let many = ocb.flag_at(q, "multiple")
+        let kind = if many { "multiselect" } else { "string" }
+        fields.push("{\"key\":\"q$i\",\"title\":${ocb.quote(ocb.text_at(q, "header"))},\"description\":${ocb.quote(text)},\"type\":\"$kind\",\"options\":[${std.text.join(options, ",")}],\"custom\":true}")
+        several.push(many)
+    }
+    if fields.is_empty() { return .None }
+    .Some((fields, several))
+}
+
+/// What is wrong with an answer, or `""`.
+pub fn answer_fault(several: Vec<bool>, answer: std.json.Value) -> str {
+    let .Object { keys, .. } = answer else { return "The answer must be an object" }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let known = false
+        for n in 0..several.len() {
+            if key != "q$n" { continue }
+            known = true
+            let .Some(v) = answer.get_view(key) else { continue }
+            if !several[n] {
+                if !v.is_str() { return "Expected string for form field: $key" }
+                continue
+            }
+            if !v.is_array() { return "Expected string array for form field: $key" }
+            for j in 0..v.len() { if v.at_view(j) is .Some(x) { if !x.is_str() { return "Expected string array for form field: $key" } } }
+        }
+        if !known { return "Unknown form field: $key" }
+    }
+    ""
+}
+
+/// The answers to question `i`: none, one, or several.
+priv fn answers_to(answer: std.json.Value, i: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if answer.get_view("q$i") is .Some(v) {
+        if v.as_str() is .Some(one) { out.push(one) }
+        for j in 0..v.len() { if v.at_view(j) is .Some(x) { out.push(x.as_str() ?? "") } }
+    }
+    out
+}
+
+/// What the model reads, in OpenCode's words.
+pub fn answers_outcome(args: std.json.Value, answer: std.json.Value) -> Outcome {
+    let said: Vec<str> = []
+    let lists: Vec<str> = []
+    if args.get_view("questions") is .Some(qs) {
+        for i in 0..qs.len() {
+            let given = answers_to(answer, i)
+            let text = if qs.at_view(i) is .Some(q) { ocb.text_at(q, "question") } else { "" }
+            said.push("\"$text\"=\"${if given.is_empty() { "Unanswered" } else { std.text.join(given, ", ") }}\"")
+            lists.push(list_json(given))
+        }
+    }
+    Outcome {
+        text: "User has answered your questions: ${std.text.join(said, ", ")}. You can now continue with the user's answers in mind.",
+        metadata: "{\"answers\":[${std.text.join(lists, ",")}]}",
+    }
+}
+
+/// Shows the questions and waits for the answers.
+pub fn Hub.question(h: Hub, r: Run, message: str, call: str, args: std.json.Value) -> Ended needs { std.sys.Clock, Parts } {
+    let .Some((fields, several)) = question_fields(args) else {
+        return Ended.failed("tool.execution", "The questions are missing or malformed. Send `questions`, each with `question`, `header` and `options`.")
+    }
+    let id = Parts.new_id("frm")
+    let tool = "{\"messageID\":${ocb.quote(message)},\"id\":${ocb.quote(call)}}"
+    let json = "{\"id\":${ocb.quote(id)},\"sessionID\":${ocb.quote(r.sid)},\"title\":\"Questions\",\"metadata\":{\"kind\":\"question\",\"tool\":$tool},\"fields\":[${std.text.join(fields, ",")}]}"
+    let dir = r.place.root.clone()
+    h.state.with { mut s => s.forms.push(Form { id: id.clone(), sid: r.sid.clone(), slot: r.slot, directory: dir.clone(), json: json.clone(), several: several.clone() }) }
+    h.emit("form.created", dir, r.sid, "{\"form\":$json}")
+    while true {
+        let stopped = h.slots[r.slot].stopped()
+        let end = h.state.with { mut s => take_form(mut s, id, stopped) }
+        if end is .Some(e) {
+            return match e {
+                .Answered { answer } => Ended { outcome: answers_outcome(args, std.json.Value.parse(answer) ?? std.json.Value.Null) },
+                .Cancelled { message: why } => if why.is_empty() { Ended.stopped("The user dismissed this question") } else { Ended.failed("tool.execution", why) },
+            }
+        }
+        if stopped {
+            h.emit("form.cancelled", dir, r.sid, "{\"id\":${ocb.quote(id)},\"sessionID\":${ocb.quote(r.sid)}}")
+            return Ended.stopped(INTERRUPTED)
+        }
+        h.slots[r.slot].wait(1_000)
+    }
+    Ended.stopped(INTERRUPTED)
+}
+
+/// Takes the form away once it is settled, or when nobody waits for it any more.
+priv fn take_form(mut s: State, id: str, give_up: bool) -> Option<FormEnd> {
+    for i in 0..s.forms.len() {
+        if s.forms[i].id != id { continue }
+        let end = s.forms[i].end.clone()
+        if end.is_some() || give_up { let _ = std.Vec.remove(mut s.forms, i) ?? return .None }
+        return end
+    }
+    .None
+}
+
+/// Settles a form. Returns what is wrong with the answer, `""` when it was taken, or `None` when
+/// no such form is waiting.
+pub fn Hub.settle_form(h: Hub, sid: str, id: str, end: FormEnd) -> Option<str> needs { std.sys.Clock, Parts } {
+    let answer = if end is .Answered { answer } { std.json.Value.parse(answer) ?? std.json.Value.Null } else { std.json.Value.Null }
+    let found: Option<(str, u64)> = .None
+    let by_server = false
+    let fault = ""
+    h.state.with { mut s =>
+        for f in mut s.forms {
+            if f.id != id || f.sid != sid || f.end.is_some() { continue }
+            found = .Some((f.directory.clone(), f.slot))
+            by_server = f.by_server
+            if end is .Answered { .. } { fault = if by_server { asked_fault(f.json, answer) } else { answer_fault(f.several, answer) } }
+            if fault.is_empty() { f.end = .Some(end.clone()) }
+        }
+    }
+    let .Some((dir, slot)) = found else { return .None }
+    if !fault.is_empty() { return .Some(fault) }
+    let head = "{\"id\":${ocb.quote(id)},\"sessionID\":${ocb.quote(sid)}"
+    match end {
+        .Answered { answer } => h.emit("form.replied", dir, sid, "$head,\"answer\":$answer}"),
+        .Cancelled { .. } => h.emit("form.cancelled", dir, sid, "$head}"),
+    }
+    // After the news, because the stop wakes the call, which then says that it failed.
+    if !by_server && end == (FormEnd.Cancelled { message: "" }) { let _ = h.state.with { mut s => h.stop(mut s, sid, false) } }
+    h.slots[slot].ring()
+    .Some("")
+}

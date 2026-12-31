@@ -1,0 +1,128 @@
+namespace engine
+
+// The tools a model can call: what it is told about them, and how a call is run.
+// Names, arguments and wording follow OpenCode, which models have been trained on.
+
+const READ_SCHEMA: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"File or directory to read"},"offset":{"type":"integer","description":"The line or directory entry to start reading from (1-based)"},"limit":{"type":"integer","minimum":0,"description":"The maximum number of lines or directory entries to read (defaults to and capped at 2000)"}},"required":["path"],"additionalProperties":false}"#
+const READ_ABOUT: str = "Read the contents of a file or directory. Supports text files, images, and PDFs. Each text line is prefixed by its 1-based line number as <line>: <content>. The prefix is for reference and is not part of the file content. Directory entries are returned one per line. Use offset and limit to read large files or directories in sections. Prefer one larger read over many small slices, and use grep to find specific content in large files."
+
+const WRITE_SCHEMA: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"Path to the file to write to"},"content":{"type":"string","description":"Content to write to the file"}},"required":["path","content"],"additionalProperties":false}"#
+const WRITE_ABOUT: str = "Writes a file to the local filesystem, overwriting if one exists.\n\nMissing parent directories are created automatically.\n\nUse this tool to create new files or overwrite existing files. For partial changes, use the edit tool instead."
+
+const EDIT_SCHEMA: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"File to edit"},"oldString":{"type":"string","description":"Exact text to find and replace"},"newString":{"type":"string","description":"Text to replace oldString with (must differ from oldString)"},"replaceAll":{"type":"boolean","description":"Whether to replace every occurrence of oldString. When false, oldString must match exactly once. Defaults to false."}},"required":["path","oldString","newString"],"additionalProperties":false}"#
+const EDIT_ABOUT: str = "Edit the contents of a file by finding and replacing exact text. When editing text from Read output, preserve the exact indentation (tabs or spaces) and omit the line-number prefix, such as `1: `. Never include the prefix in oldString or newString. Write line breaks as \\n; the file's existing CRLF or LF line endings are matched and preserved. To change line endings themselves, make oldString and newString differ only in \\r; that edit applies to the exact bytes. If there is no exact match, the edit retries while ignoring typographic quote, dash, and space variants, then trailing whitespace on each line. The edit fails if oldString is not found. By default, oldString must identify a UNIQUE location. Multiple matches FAIL unless replaceAll is true. Add more surrounding context to disambiguate, or set replaceAll to true to replace every occurrence. Use replaceAll when the change should apply to every occurrence, such as renaming a variable."
+
+const SHELL_SCHEMA: str = r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command string to execute"},"workdir":{"type":"string","description":"Working directory to execute the command in. Defaults to the current working directory. When possible, avoid changing directories in the command and set the working directory here instead."},"timeout":{"type":"integer","minimum":0,"description":"Optional timeout in milliseconds. The foreground wait defaults to 120000 and is capped at 600000 (10 minutes). After that, the command moves to the background and you will be notified when it finishes. With background: true, an explicit timeout stops the command."},"background":{"type":"boolean","description":"Run the command in the background and return immediately (useful for dev servers and long-running builds). You do not need to use '&' at the end of the command when using this parameter. You will be notified when it completes. DO NOT poll for completion."}},"required":["command"],"additionalProperties":false}"#
+/// Where `SHELL_USED` stands, the system and the name of the shell are put.
+const SHELL_ABOUT: str = "Execute a shell command and return its output. Commands run SHELL_USED. Quote file paths containing spaces or special characters. Prefer dedicated tools over shell commands when possible. When output is large, the full result is saved to a file and a truncated preview is returned. Rely on automatic truncation unless filtering the output is more useful. Commands still running after their timeout move to the background. Background commands return immediately, and you will be notified when they complete. The current session ID is available in the OPENCODE_SESSION_ID environment variable."
+
+const GLOB_SCHEMA: str = r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern to match files against"},"path":{"type":"string","description":"Directory to search. Defaults to the current working directory."},"hidden":{"type":"boolean","description":"Include hidden files and directories (default: false)."},"limit":{"type":"integer","exclusiveMinimum":0,"description":"Maximum number of matching files to return (default: 100)"}},"required":["pattern"],"additionalProperties":false}"#
+const GLOB_ABOUT: str = "Search file paths using a glob pattern (examples: \"**/*.ts\", \"src/**/*.tsx\")."
+
+const GREP_SCHEMA: str = r#"{"type":"object","properties":{"pattern":{"type":"string","minLength":1,"description":"Regular expression or literal text to match in file contents."},"path":{"type":"string","description":"File or directory to search. Defaults to the current working directory."},"include":{"type":"string","description":"Glob pattern to filter files (for example, \"*.js\" or \"*.{ts,tsx}\")"},"literal":{"type":"boolean","description":"Treat `pattern` as exact text instead of a regular expression (default: false). When true, alternation (`|`) and other regex operators are matched literally; omit `literal` for regex searches."},"caseSensitive":{"type":"boolean","description":"Use case-sensitive matching (default: true)."},"limit":{"type":"integer","exclusiveMinimum":0,"description":"Maximum number of matching lines to return (default: 100)"}},"required":["pattern"],"additionalProperties":false}"#
+const GREP_ABOUT: str = "Search file contents using ripgrep's regular expression syntax or literal text matching. Use it to locate specific code, symbols, or text patterns, and narrow searches with `path` or `include`. Returns matching file paths, line numbers, and line previews."
+
+const TODO_SCHEMA: str = r#"{"type":"object","properties":{"todos":{"type":"array","description":"The updated todo list","items":{"type":"object","properties":{"content":{"type":"string","description":"Brief description of the task"},"status":{"type":"string","enum":["pending","in_progress","completed","cancelled"],"description":"Current status of the task: pending, in_progress, completed, cancelled"}},"required":["content","status"],"additionalProperties":false}}},"required":["todos"],"additionalProperties":false}"#
+const TODO_ABOUT: str = "Create and update a todo list for the current session. The user sees it as your working plan.\n\nUse it proactively when a task has 3 or more distinct steps, or when the user gives several tasks or asks for a todo list. Skip it for a single simple task or a purely conversational request. When in doubt, use it.\n\n- Send the full list on every call; it replaces the previous one.\n- Mark items `in_progress` when you start them and `completed` as soon as they're actually done.\n- Only call it when the list changes."
+
+/// What the tool for commands says of itself, with the name of the shell.
+pub fn shell_about(name: str) -> str { SHELL_ABOUT.replace("SHELL_USED", "${if std.os.target() is .MacOs { "on macOS" } else { "on Linux" }} using $name") }
+
+pub fn tool_specs() -> Vec<ToolSpec> {
+    [
+        ToolSpec { name: "read", about: READ_ABOUT, schema: READ_SCHEMA },
+        ToolSpec { name: "write", about: WRITE_ABOUT, schema: WRITE_SCHEMA },
+        ToolSpec { name: "edit", about: EDIT_ABOUT, schema: EDIT_SCHEMA },
+        ToolSpec { name: "shell", about: shell_about(if std.os.target() is .MacOs { "zsh" } else { "bash" }), schema: SHELL_SCHEMA },
+        ToolSpec { name: "glob", about: GLOB_ABOUT, schema: GLOB_SCHEMA },
+        ToolSpec { name: "grep", about: GREP_ABOUT, schema: GREP_SCHEMA },
+        ToolSpec { name: "todowrite", about: TODO_ABOUT, schema: TODO_SCHEMA },
+    ]
+}
+
+// --- arguments ---
+// Models sometimes send a number or a flag as text, so those are read leniently.
+
+pub fn arg_text(args: std.json.Value, key: str) -> Option<str> {
+    if args.get_view(key) is .Some(v) { v.as_str() } else { .None }
+}
+
+/// Beyond any line, size or time a call can mean, and still safe to calculate with.
+const MAX_ARG: i64 = 1_000_000_000_000_000
+
+pub fn arg_int(args: std.json.Value, key: str) -> Option<i64> {
+    let .Some(v) = args.get_view(key) else { return .None }
+    let n: Option<i64> = if v.as_i64() is .Some(whole) { .Some(whole) } else if v.as_f64() is .Some(f) { .Some(f.to_i64()) } else { try std.num.parse_i64((v.as_str() ?? "").trim()) }
+    .Some(std.num.clamp(n?, 0 - MAX_ARG, MAX_ARG))
+}
+
+pub fn arg_flag(args: std.json.Value, key: str) -> bool {
+    let .Some(v) = args.get_view(key) else { return false }
+    v.as_bool() ?? ((v.as_str() ?? "") == "true")
+}
+
+pub fn need_text(args: std.json.Value, tool: str, key: str) -> str fails { ToolFault } {
+    if arg_text(args, key) is .Some(s) { return s }
+    fail ToolFault { text: "Invalid arguments for $tool: \"$key\" must be a string" }
+}
+
+// --- todowrite ---
+
+priv fn count_text(n: u64, status: str) -> str { if n == 0 { "" } else { ", $n $status" } }
+
+/// The plan is kept in the call's metadata, where the screen finds it.
+priv fn run_todowrite(args: std.json.Value) -> Outcome fails { ToolFault } {
+    let bad = "Invalid arguments for todowrite: \"todos\" must be a list of { content, status }"
+    let .Some(todos) = args.get_view("todos") else { fail ToolFault { text: bad } }
+    if !todos.is_array() { fail ToolFault { text: bad } }
+    let items = ""
+    let active = ""
+    let (done, doing, pending, cancelled): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for i in 0..todos.len() {
+        let .Some(todo) = todos.at_view(i) else { fail ToolFault { text: bad } }
+        let content = arg_text(todo, "content") ?? fail ToolFault { text: bad }
+        let status = arg_text(todo, "status") ?? ""
+        match status {
+            "completed" => { done += 1 },
+            "in_progress" => {
+                doing += 1
+                active.push("${if active.is_empty() { "" } else { ", " }}${ocb.quote(content)}")
+            },
+            "pending" => { pending += 1 },
+            "cancelled" => { cancelled += 1 },
+            _ => fail ToolFault { text: "Invalid arguments for todowrite: \"status\" must be pending, in_progress, completed or cancelled" },
+        }
+        items.push("${if i == 0 { "" } else { "," }}{\"content\":${ocb.quote(content)},\"status\":\"$status\"}")
+    }
+    let text = "Todos updated: $done/${todos.len()} completed${count_text(doing, "in progress")}${count_text(pending, "pending")}${count_text(cancelled, "cancelled")}"
+    if !active.is_empty() { text.push(". In progress: $active") }
+    if todos.len() == 0 { text = "Todos cleared" }
+    Outcome { text, metadata: "{\"todos\":[$items],\"truncated\":false}" }
+}
+
+// --- running a call ---
+
+priv fn dispatch(name: str, args: std.json.Value, place: Place, given: Option<Gate>, stop: std.sync.Atomic<bool>, progress: (str) -> ()) -> Outcome needs { Io } {
+    if !args.is_object() { return Outcome { text: "Invalid arguments for $name: expected a JSON object", failed: true } }
+    try {
+        match name {
+            "read" => run_read(args, place, given, stop)?,
+            "write" => run_write(args, place, given)?,
+            "edit" => run_edit(args, place, given)?,
+            "glob" => run_glob(args, place, given, stop)?,
+            "grep" => run_grep(args, place, given, stop)?,
+            "todowrite" => run_todowrite(args)?,
+            _ => Outcome { text: "Unknown tool: $name", failed: true },
+        }
+    } catch {
+        ToolFault { text, metadata } => Outcome { text, metadata, failed: true },
+    }
+}
+
+/// Runs a call that was allowed what `given`, its gate, asked for. `progress` gets output so far, for
+/// long commands. While a person thinks, a symlink can change where a path leads and a file can
+/// change what an edit would do. This looks again when the tool opens the path, and refuses a call
+/// that needs something else by then.
+pub fn run_allowed(name: str, args: std.json.Value, place: Place, given: Gate, stop: std.sync.Atomic<bool>, progress: (str) -> ()) -> Outcome needs { Io } {
+    dispatch(name, args, place, .Some(given.clone()), stop, progress)
+}

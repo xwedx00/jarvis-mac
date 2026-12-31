@@ -1,0 +1,93 @@
+namespace engine
+
+// What happened, for finding out later why something did not work: `log/ocb.log` in the folder with this program's
+// data. It has what turns, tools and servers did and how that ended. Nothing from prompts, answers, commands, files
+// or keys is in it, and no words of a provider or a server, because these can repeat any of that.
+
+/// From the most that can be told to nothing at all.
+priv const LEVEL_WORDS: str = " all trace debug info warn error fatal none "
+/// A log that is larger when the program starts is put aside, and the one before it goes.
+priv const LOG_MOST: u64 = 4_194_304
+
+@derive(Copy)
+pub enum Weight { Debug, Info, Warn, Error }
+
+pub struct Logbook {
+    file: str = ""
+    /// The place of the least level in `LEVEL_WORDS` that is written.
+    least: u64 = 0
+    /// Whether it goes to standard error, too.
+    pub aloud: bool = false
+}
+
+priv fn level_at(word: str) -> u64 {
+    let w = if word == "warning" { "warn" } else { std.text.ascii_lower_str(word) }
+    if w.is_empty() || w.contains(" ") { return level_at("info") }
+    LEVEL_WORDS.find(" $w ") ?? level_at("info")
+}
+
+/// The variables that say how much is written, with what the command line says about it.
+pub fn log_as(move env: std.sys.EnvMap, level: str, aloud: bool) -> std.sys.EnvMap {
+    let out = if level.is_empty() { env } else { env.set("OPENCODE_LOG_LEVEL", level) ?? std.sys.EnvMap.empty() }
+    if aloud { out.set("OPENCODE_PRINT_LOGS", "1") ?? std.sys.EnvMap.empty() } else { out }
+}
+
+pub fn Logbook.open(env: std.sys.EnvMap, data: str) -> Logbook needs { std.sys.Fs } {
+    let l = Logbook { file: "$data/log/ocb.log", least: level_at(env.get("OPENCODE_LOG_LEVEL") ?? ""), aloud: (env.get("OPENCODE_PRINT_LOGS") ?? "") is "1" | "true" }
+    if (try std.sys.Fs.stat(l.file)).ok() is .Some(st) && st.len > LOG_MOST { std.sys.Fs.rename(l.file, "$data/log/ocb.old.log") ?? () }
+    l
+}
+
+priv fn Weight.word(w: Weight) -> str { match w { .Debug => "debug", .Info => "info", .Warn => "warn", .Error => "error" } }
+
+/// Whether something of this weight is written at all.
+priv fn Logbook.takes(l: Logbook, w: Weight) -> bool { !l.file.is_empty() && level_at(w.word()) >= l.least }
+
+/// Writes a line, and gives it back when it is to be printed as well. What cannot be written is left.
+pub fn Logbook.write(l: Logbook, w: Weight, what: str, more: Vec<(str, str)>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if !l.takes(w) { return "" }
+    let line = "timestamp=${std.time.format_rfc3339(std.sys.Clock.wall())} level=${std.text.upper(w.word())} message=${ocb.quote(what)}"
+    for (k, x) in more { if !x.is_empty() { line.push(" $k=${if x.contains(" ") || x.contains("\"") || x.contains("\n") { ocb.quote(x) } else { x }}") } }
+    line.push("\n")
+    append_plain(l.file, line) ?? ()
+    if l.aloud { line } else { "" }
+}
+
+/// Adds a line in one go, which needs no lock: the system puts it after what others have added.
+priv fn append_plain(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let named = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(named, .Append, 0o600) catch { _ => {
+        make_log_dirs(folder_of(path))?
+        std.sys.Fs.open_mode_os(named, .Append, 0o600)?
+    } }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
+}
+
+/// The events that are worth a line, and how much each matters.
+priv fn log_weight(kind: str) -> Option<Weight> {
+    match kind {
+        "session.execution.failed" | "session.step.failed" => .Some(.Error),
+        "session.tool.failed" | "session.retry.scheduled" => .Some(.Warn),
+        "session.created" | "session.deleted" | "session.execution.started" | "session.execution.succeeded" | "session.execution.interrupted" | "session.compaction.started" | "session.compaction.ended" | "permission.asked" | "permission.replied" | "mcp.status.changed" => .Some(.Info),
+        "session.step.started" | "session.step.ended" | "session.tool.called" | "session.tool.success" => .Some(.Debug),
+        _ => .None,
+    }
+}
+
+/// Writes what an event says about how things go: which session, model, tool or server, and the kind of an error.
+pub fn Logbook.event(l: Logbook, kind: str, json: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(w) = log_weight(kind) else { return "" }
+    // Reading a long event for nothing would be felt while an answer comes.
+    if !l.takes(w) { return "" }
+    let v = std.json.Value.parse(json) ?? return ""
+    let .Some(d) = v.get_view("data") else { return "" }
+    let more: Vec<(str, str)> = []
+    for name in ["sessionID", "assistantMessageID", "requestID", "action", "reply", "reason", "server", "status", "attempt", "finish"] {
+        if d.get_view(name) is .Some(x) { more.push((name.clone(), x.as_str() ?? (if x.is_number() { x.encode() } else { "" }))) }
+    }
+    if d.get_view("model") is .Some(m) { more.push(("model", "${ocb.text_at(m, "providerID")}/${ocb.text_at(m, "id")}")) }
+    // The kind, and not the words: a provider can repeat what it was sent.
+    if d.get_view("error") is .Some(e) { more.push(("error", ocb.text_at(e, "type"))) }
+    l.write(w, kind, more)
+}

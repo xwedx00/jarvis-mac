@@ -1,0 +1,18 @@
+namespace jarvis
+
+test "readings of this computer" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, Kernel } {
+        let child = start(Start { argv: ["/bin/sh", "-c", "sleep 9 & while :; do :; done"] })?
+        let s = Sensor {}
+        let _ = s.read([child.pid], "/")
+        std.sys.Clock.sleep(std.time.millis(600))
+        let r = s.read([child.pid, 999_999], "/")
+        let born = birth_of(child.pid)
+        let _ = signal_group(child.pid, KILL)
+        std.sys.close_raw(child.out)
+        assert r.total_mb > 1000 && r.available_mb > 0 && r.available_mb < r.total_mb && r.cores >= 1 && r.cpu <= 100
+        assert r.disk_free_mb > 0 && r.disk_free_mb < 1_000_000_000
+        assert r.groups.len() == 2 && r.groups[0].processes == 2 && r.groups[0].cpu > 5 && r.groups[0].cpu < 200 && r.groups[1].processes == 0
+        assert born > 0 && birth_of(999_999) == 0
+    }
+}

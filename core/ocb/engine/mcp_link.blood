@@ -1,0 +1,634 @@
+namespace engine
+
+// How messages get to an MCP server and back: as lines to a program that runs here, as HTTP requests,
+// or, for older servers, as requests whose answers come on a stream of their own. Whatever comes that is
+// no answer goes to `Hub.hear_message`.
+
+/// The revisions of the protocol that are spoken here, the newest first.
+priv const MCP_VERSIONS: [str; 5] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
+
+priv fn is_known_version(version: str) -> bool {
+    for v in MCP_VERSIONS { if v == version { return true } }
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub enum McpTrouble {
+    /// The program ended, or the connection did.
+    Gone
+    /// There is no such program or address.
+    Missing
+    TooSlow
+    Stopped
+    /// It understood the request and says no.
+    Refused
+    /// It does not know the session any more, and did nothing.
+    Forgotten
+    SignIn
+    /// It took the request, and its answer never came.
+    Lost
+    /// It may work in a moment.
+    Passing
+    /// It would go wrong again.
+    Broken
+}
+
+/// Why something with a server did not work, in words for the person.
+@derive(Eq, Show)
+pub struct McpFault {
+    pub kind: McpTrouble
+    pub text: str
+    /// The status of the reply that said so, and the session that was asked for.
+    pub status: u16 = 0
+    pub session: str = ""
+}
+
+priv fn seconds(ms: u64) -> str { if ms % 1_000 == 0 { "${ms / 1_000} seconds" } else { "$ms ms" } }
+priv fn too_slow(ms: u64) -> McpFault { McpFault { kind: .TooSlow, text: "It did not answer within ${seconds(ms)}" } }
+priv const GIVEN_UP: McpFault = McpFault { kind: .Stopped, text: "It was stopped" }
+
+/// How messages get to a server and back.
+@derive(Copy, Eq, Show)
+pub enum McpWay {
+    /// Lines, to and from a program that runs here.
+    Lines
+    /// A request for each, with the answer in its reply.
+    Posts
+    /// A request for each, and all answers on one stream: HTTP as it was before 2025.
+    Stream
+}
+
+/// What is needed to reach a server.
+pub struct McpLink {
+    def: McpDef = McpDef { name: "", voice: .Own }
+    way: McpWay = .Lines
+    /// Where requests go. A server of the older sort says that itself, and until then this is empty.
+    url: str = ""
+    session: str = ""
+    version: str = ""
+    /// The file whose lock says that this program lives.
+    lock: str = ""
+}
+
+pub fn Hub.link(h: Hub, name: str) -> Option<McpLink> {
+    let link: Option<McpLink> = .None
+    h.on_server(name) { mut x => link = .Some(x.now.link.clone()) }
+    link
+}
+
+priv fn message_json(id: u64, method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${ocb.quote(method)},\"params\":$params}" }
+
+/// Asks a server something and waits for the answer, which is the JSON of its `result`. `slot` is that
+/// of the one who asks. `by` is the call that this is for.
+pub fn Hub.ask_server(h: Hub, name: str, method: str, params: str, slot: u64, ms: u64, by: Option<McpCaller>) -> Result<str, McpFault> needs { Io, Parts } {
+    let owner = mcp_owner(name)
+    let x = h.link(name)
+    let .Some(link) = x else { return .Err(McpFault { kind: .Gone, text: "It is not there any more" }) }
+    let begun: Option<(u64, u64)> = h.state.with { mut s =>
+        for w in mut s.partners {
+            if w.owner != owner { continue }
+            let id = w.next
+            w.next += 1
+            if link.way != .Posts { w.calls.push(PartnerCall { id, slot }) }
+            if link.way == .Lines { w.outbox.push(message_json(id, method, params)) }
+            return .Some((id, w.slot))
+        }
+        .None
+    }
+    let .Some((id, there)) = begun else { return .Err(McpFault { kind: .Gone, text: "It does not run any more" }) }
+    let got = if link.way == .Posts { h.exchange(link, message_json(id, method, params), id, slot, ms, by) } else {
+        // Whoever listens there looks more often while an answer is awaited.
+        h.slots[there].ring()
+        if link.way == .Stream && h.exchange(link, message_json(id, method, params), 0, slot, ms, by) is .Err(e) {
+            let _ = h.state.with { mut s => take_answer(mut s, owner, id, true) }
+            return .Err(e.clone())
+        }
+        h.await_answer(owner, id, slot, ms, slot == there)
+    }
+    // Whoever is not waited for any more should not go on working. A greeting cannot be taken back.
+    if got is .Err(e) && e.kind is .Stopped | .TooSlow && method != "initialize" {
+        h.say(name, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id,\"reason\":\"${if e.kind == .Stopped { "The user stopped this" } else { "It took too long" }}\"}}")
+    }
+    got
+}
+
+/// The same for what can be asked twice: when a server is busy or cannot be reached for a moment it is
+/// asked again after 250 ms and after a second.
+pub fn Hub.ask_patiently(h: Hub, name: str, method: str, params: str, slot: u64, ms: u64) -> Result<str, McpFault> needs { Io, Parts } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    for gap in [250u64, 1_000] {
+        let got = h.ask_server(name, method, params, slot, ms, .None)
+        let passing = got is .Err(e) && e.kind == .Passing
+        if !passing || h.slots[slot].stopped() || std.sys.Clock.now() + gap * 1_000_000 >= until { return got }
+        h.nap(slot, gap)
+    }
+    h.ask_server(name, method, params, slot, ms, .None)
+}
+
+/// Sleeps without touching the bell of a place, which wakes the one that listens to the server there: whoever
+/// else waits for it could take all its rings.
+pub fn Hub.nap(h: Hub, slot: u64, ms: u64) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    while !h.slots[slot].stopped() && std.sys.Clock.now() < until { let _ = h.pause.acquire_timeout(1, std.time.millis(std.num.min(ms, 20).to_i64())) }
+}
+
+/// Waits for the answer to a question that a program or a stream will give. `apart` is for a task that
+/// shares its place with the one that listens.
+fn Hub.await_answer(h: Hub, owner: str, id: u64, slot: u64, ms: u64, apart: bool) -> Result<str, McpFault> needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    while true {
+        let stopped = h.slots[slot].stopped()
+        let now = std.sys.Clock.now()
+        let got = h.state.with { mut s => take_answer(mut s, owner, id, stopped || now >= until) }
+        match got {
+            .None => {},
+            .Some(.Ok(text)) => return .Ok(text.clone()),
+            .Some(.Err(.TooSlow)) | .Some(.Err(.Stopped)) => return .Err(if stopped { GIVEN_UP } else { too_slow(ms) }),
+            .Some(.Err(.Gone)) => return .Err(McpFault { kind: .Gone, text: "It does not run any more" }),
+            .Some(.Err(.Refused { code, message })) => return .Err(refused_words(code, message)),
+        }
+        // Not for long: several calls of one step wait for the same bell, and one can miss it.
+        if apart { h.nap(slot, 5) } else { h.slots[slot].wait(std.num.min((until - now) / 1_000_000 + 1, 100)) }
+    }
+    .Err(GIVEN_UP)
+}
+
+priv fn refused_words(code: i64, message: str) -> McpFault { McpFault { kind: .Refused, text: if message.trim().is_empty() { "It answered with error $code" } else { message.trim().clone() } } }
+
+/// Sends a server something that it does not answer.
+pub fn Hub.say(h: Hub, name: str, json: str) needs { Io, Parts } {
+    let .Some(link) = h.link(name) else { return }
+    if link.way == .Lines { let _ = h.partner_send(mcp_owner(name), json); return }
+    let .Some(there) = h.partner_slot(mcp_owner(name)) else { return }
+    // Nothing depends on it: when the server is in trouble, the next question finds out.
+    let _ = h.exchange(link, json, 0, there, 10_000, .None)
+}
+
+// --- A program that runs here ---
+
+/// Starts a program with a guard beside it that ends it, with all it started, once this program is gone
+/// without having done that: after a crash, or when it was killed. The guard waits for the lock on a file
+/// that this program holds, which costs nothing, and is in the same process group.
+priv const UNDER_GUARD: str = r#"l=$1; shift
+if [ -e "$l" ]; then
+  if [ -x /usr/bin/lockf ]; then /usr/bin/lockf -k -n "$l" /bin/sh -c '/bin/sleep 2; kill -KILL 0' </dev/null >/dev/null 2>&1 &
+  elif [ -x /usr/bin/flock ]; then /usr/bin/flock "$l" /bin/sh -c '/bin/sleep 2; kill -KILL 0' </dev/null >/dev/null 2>&1 &
+  fi
+fi
+exec "$@""#
+
+/// A program with these arguments, under guard when there is a lock to go by.
+priv fn under_guard(lock: str, program: str, args: Vec<str>) -> std.sys.Command {
+    if lock.is_empty() {
+        let plain = std.sys.command(program)
+        plain.args = args.clone()
+        return plain
+    }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", UNDER_GUARD, "sh", lock.clone(), program.clone()]
+    cmd.args.append_cloned(args)
+    cmd
+}
+
+priv const LOCKS: str = "running"
+
+priv fn lock_path(data: str, name: str) -> str needs { std.sys.Process } { "$data/$LOCKS/${std.sys.Process.pid()}-${hash_of(name)[..12]}.lock" }
+
+/// Holds the lock that says this program lives, for one of the programs beside it. It is let go of when the program ends, however it does.
+priv fn hold_lock(data: str, name: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Process } {
+    make_log_dirs("$data/$LOCKS") ?? return .None
+    for e in std.sys.Fs.list("$data/$LOCKS") ?? [] {
+        // Left behind by one that was killed.
+        let pid = std.num.parse_u64(e.name[..e.name.find("-") ?? 0]) ?? continue
+        if is_ended(pid) { remove_quiet("$data/$LOCKS/${e.name}") }
+    }
+    lock_file(lock_path(data, name))
+}
+
+/// Makes a file and locks it, unless somebody else has done that.
+priv fn lock_file(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o600) ?? return .None
+    let got: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+    if got.is_err() { std.sys.Fs.close_quiet(move fd); return .None }
+    .Some(move fd)
+}
+
+/// An empty folder in the data folder, for servers that would run what is in the project. See `planted`.
+priv const APART: str = "apart"
+
+/// The folder that a server starts in.
+pub fn McpDef.start_dir(d: McpDef, root: str, home: str) -> str {
+    if d.cwd == "~" || d.cwd.starts_with("~/") { "$home${d.cwd[1..]}" } else if d.cwd.starts_with("/") { d.cwd.clone() } else if d.cwd.is_empty() { root.clone() } else { std.path.normalize("$root/${d.cwd}") }
+}
+
+/// The command that starts a server, or why there is none.
+fn Hub.server_command(h: Hub, d: McpDef, lock: str) -> Result<std.sys.Command, McpFault> needs { std.sys.Fs } {
+    let place = h.setup.place
+    let dir = d.start_dir(place.root, place.home)
+    if d.apart {
+        dir = "${place.data}/$APART"
+        if make_private_dir(dir) is .Err(e) { return .Err(McpFault { kind: .Broken, text: "The folder to start it in could not be made: ${io_text(e)}" }) }
+    }
+    let st: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(dir)
+    if !(st is .Ok(x) && x.kind is .Dir) { return .Err(McpFault { kind: .Missing, text: "There is no folder ${h.unfilled(dir)} to start it in" }) }
+    let env = h.env_for(d.env)
+    let own_path = [e.1.clone() for e in d.env if e.0 == "PATH"]
+    let paths: std.sys.EnvMap = std.sys.EnvMap.from([("PATH", if own_path.is_empty() { h.setup.env.get("PATH") ?? "/usr/bin:/bin" } else { own_path[0].clone() })]) ?? h.setup.env.clone()
+    let .Some(program) = find_program(d.command[0], dir, paths) else { return .Err(McpFault { kind: .Missing, text: "There is no program ${ocb.tidy(d.command[0])}" }) }
+    if !(std.sys.Fs.exists(program) ?? false) { return .Err(McpFault { kind: .Missing, text: "There is no program ${ocb.tidy(program)}" }) }
+    let cmd = under_guard(lock, program, d.command.slice(1, d.command.len()))
+    cmd.cwd = dir
+    cmd.env = .Some(env)
+    .Ok(cmd)
+}
+
+/// Runs a server on this computer until it ends or is told to.
+pub fn Hub.serve_here(h: Hub, d: McpDef, slot: u64, lock: str) -> McpFault needs { Io, Parts } {
+    let place = h.setup.place
+    // It can start again hours after the person said yes, with files that nobody has looked at.
+    if d.voice == .Project && server_print(d, place.root, place.home, repository_of(place.root)) != d.print {
+        let _ = h.asks_again()
+        return McpFault { kind: .Broken, text: "Its files changed after this project was allowed to start it" }
+    }
+    let cmd = match h.server_command(d, lock) { .Err(e) => return e.clone(), .Ok(c) => c.clone() }
+    let why = ""
+    scope {
+        let hello = fork { h.greet_or_leave(d, slot) }
+        why = h.run_partner(mcp_owner(d.name), cmd, { line => if !line.is_empty() { h.hear_line(d.name, line, .None) } })
+        std.tasks.Task.join_ok(move hello)
+    }
+    if why.is_empty() { return GIVEN_UP }
+    // It may have ended because of that, and would hardly say so.
+    let kept = h.kept_back(d.env)
+    McpFault { kind: .Gone, text: "I${why[1..]}${if kept.is_empty() { "" } else { ". ocb keeps ${std.text.join(kept, ", ")} from it: name what it needs in its `environment`" }}" }
+}
+
+/// Says hello, and ends the connection when that goes wrong.
+fn Hub.greet_or_leave(h: Hub, d: McpDef, slot: u64) needs { Io, Parts } {
+    let .Err(e) = h.greet(d, slot) else { return }
+    // Why a program ended is told best by itself.
+    if e.kind is .Gone | .Stopped { return }
+    let stray = ""
+    h.on_server(d.name) { mut x => stray = x.now.stray.clone() }
+    h.break_link(d.name, McpFault { text: if stray.is_empty() || e.kind != .TooSlow { e.text.clone() } else { "${e.text}. It printed: $stray" }, ..e.clone() })
+}
+
+// --- A server that is reached over HTTP ---
+
+/// The scheme, host and port of an address, or nothing when it is none.
+priv fn origin_of(url: str) -> str {
+    let scheme = if url.starts_with("https://") { "https" } else if url.starts_with("http://") { "http" } else { return "" }
+    let host = std.text.ascii_lower_str(http_host(url).clone())
+    if host.is_empty() || host.contains("@") { return "" }
+    let usual = if scheme == "https" { ":443" } else { ":80" }
+    "$scheme://${if host.ends_with(usual) { host[..host.len() - usual.len()].clone() } else { host }}"
+}
+
+/// The path of an address, from its first `/` on, without what follows a `?` or `#`.
+priv fn path_of(url: str) -> str {
+    let from = (url.find("://") ?? return "") + 3
+    let end = from
+    while end < url.len() && !(url.byte(end) is '?' | '#') { end += 1 }
+    let slash = url.find_from("/", from) ?? return "/"
+    if slash >= end { "/" } else { url[slash..end].clone() }
+}
+
+/// Where an address leads that was found at `base`.
+priv fn address_from(base: str, found: str) -> str {
+    if found.contains("://") { return found.clone() }
+    let origin = origin_of(base)
+    if found.starts_with("//") || origin.is_empty() { return "" }
+    if found.starts_with("/") { return "$origin$found" }
+    let path = path_of(base)
+    if found.starts_with("?") { return "$origin$path$found" }
+    let last = path.rfind("/") ?? 0
+    "$origin${path[..last]}/$found"
+}
+
+/// Reads a stream of events. The parser in the `http` package takes no line over 1 MB, and a picture that
+/// a tool comes back with is longer.
+pub struct McpEvents {
+    raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How much of `raw` was looked at for the end of a line.
+    seen: u64 = 0
+    kind: str = ""
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    has_data: bool = false
+    last_id: str = ""
+    retry_ms: u64 = 0
+}
+
+/// Takes the next piece and calls `on` with the kind and text of every event that ends in it. False when an
+/// event is too long to read.
+pub fn McpEvents.feed(mut e: McpEvents, piece: [u8], on: (str, str) -> ()) -> bool {
+    e.raw.push_bytes(piece)
+    let from: u64 = 0
+    while true {
+        let end = std.bytes.find_byte(e.raw.view_of(), std.num.max(from, e.seen), e.raw.len(), '\n')
+        if end == e.raw.len() { break }
+        let stop = if end > from && e.raw.byte(end - 1) == '\r' { end - 1 } else { end }
+        if stop == from {
+            if e.has_data {
+                let text = std.text.from_utf8_lossy(e.data.view_of())
+                if e.data.len() > ROOMY { e.data = std.bytes.Bytes.new() } else { e.data.clear() }
+                on(if e.kind.is_empty() { "message" } else { e.kind }, text)
+            }
+            e.has_data = false
+            e.kind = ""
+        } else { e.field(from, stop) }
+        from = end + 1
+    }
+    e.raw.consume(from)
+    if e.raw.is_empty() && from > ROOMY { e.raw = std.bytes.Bytes.new() }
+    e.seen = e.raw.len()
+    e.raw.len() + e.data.len() <= LINE_MAX
+}
+
+/// Reads the line of an event that is in `raw`.
+priv fn McpEvents.field(mut e: McpEvents, from: u64, end: u64) {
+    let line = e.raw.view_of()[from..end]
+    let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+    let name = std.text.from_utf8_lossy(line[..colon])
+    let at = if colon + 1 < line.len() && line[colon + 1] == ' ' { colon + 2 } else { std.num.min(colon + 1, line.len()) }
+    if name == "data" {
+        if e.has_data { e.data.push_byte('\n') }
+        e.data.push_bytes(line[at..])
+        e.has_data = true
+        return
+    }
+    let value = std.text.from_utf8_lossy(line[at..])
+    match name {
+        "event" => { e.kind = value },
+        "id" => if http_plain(value) { e.last_id = value },
+        "retry" => { e.retry_ms = std.num.min(std.num.parse_u64(value) ?? e.retry_ms, 60_000) },
+        _ => {},
+    }
+}
+
+/// How long a stream that nothing comes on is kept, before a new one takes its place. After a crash of this
+/// program it is also how long its `curl` can stay.
+priv const MCP_QUIET_NS: u64 = 300_000_000_000
+
+/// A request to a server, with all headers but those for its answer.
+pub fn McpLink.request(x: McpLink, token: str, idle_ns: u64) -> HttpAsk {
+    let headers: Vec<str> = []
+    if !x.session.is_empty() { headers.push("Mcp-Session-Id: ${x.session}") }
+    if !x.version.is_empty() { headers.push("MCP-Protocol-Version: ${x.version}") }
+    if !token.is_empty() { headers.push("Authorization: Bearer $token") }
+    for f in x.def.headers { headers.push("${f.0}: ${f.1}") }
+    HttpAsk { url: x.url.clone(), headers, who: "The server", idle_ns, lock: x.lock.clone(), open: token.is_empty() && x.def.headers.is_empty() }
+}
+
+/// A reply to one request while it comes.
+priv struct McpReply {
+    head: HttpHead = HttpHead {}
+    plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    events: McpEvents = McpEvents {}
+    answer: Option<Result<str, McpFault>> = .None
+    late: bool = false
+    long: bool = false
+}
+
+priv fn HttpHead.is_stream(h: HttpHead) -> bool { http_ok(h) && h.get("content-type").contains("text/event-stream") }
+
+/// Takes a message that came in reply to question `id`: its answer, or something else.
+fn Hub.hear_reply(h: Hub, name: str, text: str, id: u64, by: Option<McpCaller>, mut r: McpReply) needs { Io, Parts } {
+    if answer_id(text) is .Some(n) {
+        if n == id && r.answer.is_none() {
+            r.answer = .Some(match read_answer(text) { .Ok(x) => .Ok(x.clone()), .Err(.Refused { code, message }) => .Err(refused_words(code, message)), .Err(_) => .Err(GIVEN_UP) })
+        }
+        return
+    }
+    h.hear_line(name, text, by)
+}
+
+/// Sends a message and waits for the answer to question `id`, or with 0 only for the server to take it.
+fn Hub.exchange(h: Hub, move x: McpLink, line: str, id: u64, slot: u64, ms: u64, by: Option<McpCaller>) -> Result<str, McpFault> needs { Io, Parts } {
+    let name = x.def.name.clone()
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    let worn = ""
+    let hops: u64 = 0
+    // Where to go on with an answer whose stream was closed, and how often that led nowhere.
+    let after = ""
+    let misses: u64 = 0
+    while !h.slots[slot].stopped() {
+        let now = std.sys.Clock.now()
+        if now >= until { return .Err(too_slow(ms)) }
+        let token = match h.server_token(x.def, worn, h.slots[slot].stop) { .Ok(t) => t.clone(), .Err(e) => return .Err(e.clone()) }
+        let ask = x.request(token, until - now)
+        if after.is_empty() {
+            ask.headers.push("Accept: application/json, text/event-stream")
+            ask.body.push_str(line)
+        } else {
+            ask.headers.push("Accept: text/event-stream")
+            ask.headers.push("Last-Event-ID: $after")
+        }
+        let r = McpReply { events: McpEvents { last_id: after.clone() } }
+        let end = http_run(move ask, h.slots[slot].stop) { head, bytes =>
+            if r.head.status == 0 { r.head = head.clone() }
+            if std.sys.Clock.now() > until { r.late = true; return false }
+            if r.head.is_stream() {
+                let heard: Vec<str> = []
+                r.long = !r.events.feed(bytes) { kind, text => if kind == "message" { heard.push(text.clone()) } }
+                for text in heard { h.hear_reply(name, text, id, by, mut r) }
+                return id != 0 && r.answer.is_none() && !r.long
+            }
+            r.plain.push_bytes(bytes)
+            r.long = r.plain.len() > LINE_MAX
+            !r.long
+        }
+        if r.answer is .Some(a) { h.met(name, r.head); return a.clone() }
+        if end is .Stopped { return .Err(GIVEN_UP) }
+        if r.late { return .Err(too_slow(ms)) }
+        if r.long { return .Err(McpFault { kind: .Broken, text: "It sent a message of more than 16 MB" }) }
+        let status = r.head.status
+        if status == 0 {
+            if !after.is_empty() && misses < 2 { misses += 1; h.nap(slot, 1_000); continue }
+            if std.sys.Clock.now() >= until { return .Err(too_slow(ms)) }
+            let why = if end is .Broken { why } { why.clone() } else { ModelError { message: "It did not answer" } }
+            return .Err(McpFault { kind: if !after.is_empty() { .Lost } else if why.again { .Passing } else { .Broken }, text: why.message })
+        }
+        if r.head.is_stream() {
+            if id == 0 { return .Ok("") }
+            // The server may close the connection and have the rest fetched later.
+            let moved = r.events.last_id != after
+            misses = if moved { 0 } else { misses + 1 }
+            if r.events.last_id.is_empty() || misses > 2 { return .Err(McpFault { kind: .Lost, text: "Its reply ended too early" }) }
+            after = r.events.last_id.clone()
+            h.nap(slot, if r.events.retry_ms == 0 { 1_000 } else { r.events.retry_ms })
+            continue
+        }
+        if http_ok(r.head) {
+            h.met(name, r.head)
+            if id == 0 { return .Ok("") }
+            for m in messages_in(std.text.from_utf8_lossy(r.plain.view_of())) { h.hear_reply(name, m, id, by, mut r) }
+            if r.answer is .Some(a) { return a.clone() }
+            return .Err(if end is .Broken { .. } { McpFault { kind: .Lost, text: "Its reply ended too early" } } else { McpFault { kind: .Broken, text: "It gave no answer. Is this the address of an MCP server?" } })
+        }
+        if status == 401 && !token.is_empty() && worn.is_empty() { worn = token; continue }
+        let to = address_from(x.url, r.head.get("location"))
+        if status is 301 | 302 | 303 | 307 | 308 && !to.is_empty() && hops < 3 {
+            if origin_of(to) != origin_of(x.url) { return .Err(McpFault { kind: .Broken, text: "It has moved to ${ocb.fit(ocb.tidy(to), 200)}. Put that address in the settings", status }) }
+            hops += 1
+            x.url = to.clone()
+            if x.way == .Posts { h.on_server(name) { mut y => y.now.link.url = to.clone() } }
+            continue
+        }
+        return .Err(status_fault(x, r))
+    }
+    .Err(GIVEN_UP)
+}
+
+/// Keeps the session that a server gave with its first answer.
+fn Hub.met(h: Hub, name: str, head: HttpHead) {
+    let session = head.get("mcp-session-id")
+    if session.is_empty() || !http_plain(session) || session.contains(" ") { return }
+    let _ = h.on_server(name) { mut x => if x.now.link.session.is_empty() { x.now.link.session = session.clone() } }
+}
+
+/// The messages in a body: one, or a list of them.
+priv fn messages_in(text: str) -> Vec<str> {
+    if !text.trim().starts_with("[") { return [text.clone()] }
+    let v = std.json.Value.parse(text) ?? return []
+    let out: Vec<str> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(m) { out.push(m.encode()) } }
+    out
+}
+
+/// What a reply means whose status is an error.
+priv fn status_fault(x: McpLink, r: McpReply) -> McpFault {
+    let status = r.head.status
+    let body = std.text.from_utf8_lossy(r.plain.view_of())
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    let said = ocb.text_at(v, "error_description")
+    let code: i64 = 0
+    if v.get_view("error") is .Some(e) {
+        if !ocb.text_at(e, "message").is_empty() { said = ocb.text_at(e, "message") } else if said.is_empty() { said = e.as_str() ?? "" }
+        code = if e.get_view("code") is .Some(c) { c.as_i64() ?? 0 } else { 0 }
+    }
+    if said.is_empty() && !body.contains("<") { said = body.trim().clone() }
+    let more = if said.is_empty() { "" } else { ": ${ocb.fit(ocb.tidy(said), 300)}" }
+    if status == 401 { return McpFault { kind: .SignIn, text: if x.def.can_sign_in() { "It wants a sign-in" } else if x.def.headers.is_empty() { "It wants a sign-in, which the settings switch off" } else { "It refused the key in the settings$more" }, status } }
+    // A server that does not know a method may say so with this status, too.
+    let forgot = (status == 404 && code != 0 - 32601) || (status == 400 && (body.contains("Server not initialized") || body.contains("No valid session ID provided")))
+    if !x.session.is_empty() && forgot { return McpFault { kind: .Forgotten, text: "It does not know this session any more", status, session: x.session.clone() } }
+    let kind: McpTrouble = if status is 404 | 410 { .Missing } else if status is 408 | 429 || (status >= 500 && status != 501) { .Passing } else { .Broken }
+    McpFault { kind, text: "It answered with status $status$more", status }
+}
+
+/// Connects to a server over HTTP and stays with it until told to end.
+pub fn Hub.serve_there(h: Hub, d: McpDef, slot: u64) -> McpFault needs { Io, Parts } {
+    if origin_of(d.url).is_empty() { return McpFault { kind: .Broken, text: "Its address is not a valid URL: ${ocb.fit(ocb.tidy(h.unfilled(d.url)), 200)}" } }
+    for f in d.headers { if !http_plain("${f.0}${f.1}") || f.0.contains(" ") || f.0.contains(":") || f.0.is_empty() { return McpFault { kind: .Broken, text: "The settings give it a header that cannot be sent: ${ocb.fit(ocb.tidy(f.0), 60)}" } } }
+    if h.greet(d, slot) is .Err(e) {
+        // What an older server says to a request that it does not know.
+        return if e.status is 400 | 404 | 405 { h.serve_stream(d, slot, e) } else { e.clone() }
+    }
+    h.hear_news(d, slot)
+    h.leave_session(d.name)
+    GIVEN_UP
+}
+
+/// Listens to what a server says by itself. Many never do, or say that they will not. Returns once the
+/// connection is to end.
+fn Hub.hear_news(h: Hub, d: McpDef, slot: u64) needs { Io, Parts } {
+    let last = ""
+    let gap: u64 = 1_000
+    let misses: u64 = 0
+    let news = false
+    h.on_server(d.name) { mut x => news = x.now.news }
+    while news && misses < 3 && !h.slots[slot].stopped() && !raised(h.quit) {
+        let .Some(x) = h.link(d.name) else { return }
+        let began = std.sys.Clock.now()
+        let (status, stream, e) = h.listen_to(x, slot, last)
+        if e.last_id != "" { last = e.last_id.clone() }
+        if h.slots[slot].stopped() || raised(h.quit) { return }
+        if status == 404 && !x.session.is_empty() { h.link_fault(d.name, McpFault { kind: .Forgotten, text: "", session: x.session.clone() }); return }
+        if status != 0 && !stream { break }
+        misses = if status == 0 { misses + 1 } else { 0 }
+        gap = if std.sys.Clock.now() - began > 30_000_000_000 { 1_000 } else { std.num.min(gap * 3 / 2, 30_000) }
+        h.nap(slot, std.num.max(e.retry_ms, gap))
+    }
+    while !h.slots[slot].stopped() && !raised(h.quit) { h.slots[slot].wait(3_600_000) }
+}
+
+/// Reads one stream to its end. While nobody waits for an answer on it, it is looked at every 3 s only.
+/// Gives the status, whether it was a stream, and what is known for going on with it.
+fn Hub.listen_to(h: Hub, x: McpLink, slot: u64, last: str) -> (u16, bool, McpEvents) needs { Io, Parts } {
+    let name = x.def.name.clone()
+    let owner = mcp_owner(name)
+    let e = McpEvents { last_id: last.clone() }
+    let token = h.server_token(x.def, "", h.slots[slot].stop)
+    let ask = x.request(if token is .Ok(t) { t.clone() } else { "" }, if x.way == .Stream { MCP_CALL_MS * 1_000_000 } else { MCP_QUIET_NS })
+    ask.headers.push("Accept: text/event-stream")
+    if !last.is_empty() { ask.headers.push("Last-Event-ID: $last") }
+    let head = HttpHead {}
+    let begun = std.sync.Atomic.new(false)
+    let _ = http_follow(move ask, { => h.slots[slot].stopped() || raised(h.quit) }, { =>
+        if !raised(begun) || h.expects_news(name) { return PARTNER_BUSY_NS }
+        h.slots[slot].wait(PARTNER_IDLE_MS)
+        1_000_000
+    }) { now, bytes =>
+        if head.status == 0 { head = now.clone(); begun.store(true, .Release) }
+        if !head.is_stream() { return false }
+        let heard: Vec<(str, str)> = []
+        let fits = e.feed(bytes) { kind, text => heard.push((kind.clone(), text.clone())) }
+        for (kind, text) in heard {
+            if kind == "endpoint" && x.way == .Stream { h.found_endpoint(x, text) }
+            else if kind == "message" && !h.keep_answer(owner, text) { h.hear_line(name, text, .None) }
+        }
+        fits
+    }
+    (head.status, head.is_stream(), e)
+}
+
+/// Whether something may come on the stream of a server any moment.
+fn Hub.expects_news(h: Hub, name: str) -> bool {
+    let owner = mcp_owner(name)
+    let may = h.state.with { mut s => s.partners.any({ w => w.owner == owner && w.calls.any({ c => c.answer.is_none() }) }) }
+    h.on_server(name) { mut x => may = may || !x.callers.is_empty() || (x.now.link.way == .Stream && x.now.link.url.is_empty()) }
+    may
+}
+
+/// An older server says where to send requests. It must be the same server, or it could have them, and the
+/// keys in them, sent anywhere.
+fn Hub.found_endpoint(h: Hub, x: McpLink, text: str) {
+    let to = address_from(x.def.url, text.trim().clone())
+    if to.is_empty() || origin_of(to) != origin_of(x.def.url) { return }
+    let _ = h.on_server(x.def.name) { mut y => if y.now.link.url.is_empty() { y.now.link.url = to.clone() } }
+}
+
+/// The same with a server of the older sort, which answers on a stream. `first` is what it said to a request.
+fn Hub.serve_stream(h: Hub, d: McpDef, slot: u64, first: McpFault) -> McpFault needs { Io, Parts } {
+    h.on_server(d.name) { mut x => x.now.link = McpLink { way: .Stream, url: "", session: "", ..x.now.link.clone() } }
+    let .Some(x) = h.link(d.name) else { return GIVEN_UP }
+    x.url = d.url.clone()
+    let until = std.sys.Clock.now() + or_else(d.start_ms, MCP_START_MS) * 1_000_000
+    scope {
+        let reader = fork {
+            let _ = h.listen_to(x, slot, "")
+            // The stream is the connection.
+            let known = h.link(d.name) is .Some(now) && !now.url.is_empty()
+            if !h.slots[slot].stopped() { h.break_link(d.name, if known { McpFault { kind: .Gone, text: "It closed the connection" } } else { first.clone() }) }
+        }
+        while !h.slots[slot].stopped() && h.link(d.name) is .Some(now) && now.url.is_empty() {
+            if std.sys.Clock.now() > until { h.break_link(d.name, first) }
+            h.nap(slot, 20)
+        }
+        if !h.slots[slot].stopped() { h.greet_or_leave(d, slot) }
+        std.tasks.Task.join_ok(move reader)
+    }
+    GIVEN_UP
+}
+
+/// Tells a server that its session is over, and does not wait long for it.
+fn Hub.leave_session(h: Hub, name: str) needs { Io } {
+    let .Some(x) = h.link(name) else { return }
+    if x.session.is_empty() || x.way != .Posts { return }
+    let never = std.sync.Atomic.new(false)
+    // Only a token that is good as it is: renewing one takes time, and must not be cut short.
+    let l: Option<Login> = if x.def.can_sign_in() { load_login(h.setup.place.data, login_name("mcp", x.def.url)) } else { .None }
+    let ask = x.request(if l is .Some(k) { k.access.clone() } else { "" }, 1_000_000_000)
+    ask.method = "DELETE"
+    let _ = http_fetch(move ask, 65_536, never)
+}

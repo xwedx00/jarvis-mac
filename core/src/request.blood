@@ -1,0 +1,113 @@
+namespace jarvis
+
+// Reads the requests of the screen and the app.
+
+pub struct Request {
+    pub method: str = ""
+    pub path: str = ""
+    pub query: str = ""
+    pub host: str = ""
+    pub origin: Option<str> = .None
+    pub token: str = ""
+    pub last_event: str = ""
+    pub body: str = ""
+    pub stays: bool = true
+}
+
+pub enum Read { More, Bad(u64), Whole { request: Request, used: u64 } }
+
+const MOST_HEAD: u64 = 32_768
+const MOST_BODY: u64 = 1_048_576
+
+/// The first request in `bytes`, once all of it is there. `Bad` holds the status to answer with.
+pub fn read_request(bytes: [u8]) -> Read {
+    let end = bytes.find(0, bytes.len(), b"\r\n\r\n")
+    if std.num.min(end, bytes.len()) > MOST_HEAD { return .Bad(431) }
+    if end == bytes.len() { return .More }
+    let head = std.text.from_utf8_slice(bytes[..end]) ?? return .Bad(400)
+    let lines = head.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() != 3 || !words[2].starts_with("HTTP/1.") || !words[1].starts_with("/") { return .Bad(400) }
+    let r = Request { method: words[0].clone(), stays: words[2] == "HTTP/1.1" }
+    let mark = words[1].find("?") ?? words[1].len()
+    r.path = words[1][..mark].clone()
+    if mark < words[1].len() { r.query = words[1][mark + 1..].clone() }
+    let length: u64 = 0
+    let hosts: u64 = 0
+    for line in lines.view_of()[1..] {
+        let at = line.find(":") ?? return .Bad(400)
+        let name = std.text.ascii_lower_str(line[..at].clone())
+        let value = line[at + 1..].trim()
+        match name {
+            "host" => { r.host = std.text.ascii_lower_str(value); hosts += 1 },
+            "origin" => { r.origin = .Some(value) },
+            "x-jarvis-token" => { r.token = value },
+            "last-event-id" => { r.last_event = value },
+            "connection" => { if std.text.ascii_lower_str(value) == "close" { r.stays = false } },
+            "transfer-encoding" => { return .Bad(501) },
+            "content-length" => { length = std.num.parse_u64(value) catch { _ => return .Bad(400) } },
+            _ => {},
+        }
+    }
+    if hosts != 1 { return .Bad(400) }
+    if length > MOST_BODY { return .Bad(413) }
+    if bytes.len() < end + 4 + length { return .More }
+    r.body = std.text.from_utf8_slice(bytes[end + 4..end + 4 + length]) ?? return .Bad(400)
+    .Whole { request: r, used: end + 4 + length }
+}
+
+/// A value of the query. Only the signs that a token, a number or a name has need no decoding, and others are decoded.
+pub fn Request.asked(r: Request, key: str) -> str {
+    for part in r.query.split("&") {
+        if part.starts_with("$key=") { return percent_decoded(part[key.len() + 1..]) }
+    }
+    ""
+}
+
+pub fn percent_decoded(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' && i + 2 < s.len() + 0 && std.text.is_ascii_hexdigit(s.byte(i + 1)) && std.text.is_ascii_hexdigit(s.byte(i + 2)) {
+            out.push_byte(hex_value(s.byte(i + 1)) * 16 + hex_value(s.byte(i + 2)))
+            i += 3
+        } else { out.push_byte(if c == '+' { ' ' } else { c }); i += 1 }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn hex_value(c: u8) -> u8 { let l = std.text.ascii_lower(c); if l >= 'a' { l - 'a' + 10 } else { l - '0' } }
+
+/// Whether a request comes from this computer's own page and not from a foreign one.
+pub fn Request.is_ours(r: Request, port: u64) -> bool {
+    if r.host != "127.0.0.1:$port" && r.host != "localhost:$port" { return false }
+    if r.origin is .Some(o) { o == "http://127.0.0.1:$port" || o == "http://localhost:$port" } else { true }
+}
+
+/// Compares all of both, so that the time says nothing about where they differ.
+pub fn same_secret(a: str, b: str) -> bool {
+    if a.len() != b.len() || b.is_empty() { return false }
+    let odd: u8 = 0
+    for i in 0..a.len() { odd |= a.byte(i) ^ b.byte(i) }
+    odd == 0
+}
+
+pub fn reason_of(status: u64) -> str {
+    match status {
+        200 => "OK", 204 => "No Content", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found",
+        405 => "Method Not Allowed", 409 => "Conflict", 413 => "Content Too Large", 431 => "Request Header Fields Too Large", 501 => "Not Implemented",
+        _ => "Error",
+    }
+}
+
+pub fn type_of(path: str) -> str {
+    let name = std.text.ascii_lower_str(leaf(path))
+    match (if (try name.rfind(".")).ok() is .Some(i) { name[i..].clone() } else { "" }) {
+        ".html" => "text/html; charset=utf-8", ".css" => "text/css; charset=utf-8", ".js" | ".mjs" => "text/javascript; charset=utf-8",
+        ".json" | ".map" => "application/json", ".svg" => "image/svg+xml", ".png" => "image/png", ".jpg" | ".jpeg" => "image/jpeg", ".webp" => "image/webp",
+        ".gif" => "image/gif", ".ico" => "image/x-icon", ".woff2" => "font/woff2", ".woff" => "font/woff", ".ttf" => "font/ttf", ".wasm" => "application/wasm",
+        ".mp3" => "audio/mpeg", ".wav" => "audio/wav", ".mp4" => "video/mp4", ".pdf" => "application/pdf", ".txt" | ".md" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}

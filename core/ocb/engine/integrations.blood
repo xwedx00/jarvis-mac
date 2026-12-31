@@ -1,0 +1,64 @@
+namespace engine
+
+// Providers as the API lists them, and connecting them.
+
+priv fn provider_json(p: Provider) -> str {
+    let id = ocb.quote(p.id)
+    let package = match p.wire { .OpenAi => "openai-compatible", .Anthropic => "anthropic", .Responses => "openai" }
+    "{\"id\":$id,\"integrationID\":$id,\"name\":${ocb.quote(p.name)},\"activation\":\"auto\",\"package\":\"$package\"}"
+}
+
+/// Whether a provider is connected. One that needs no key, such as Ollama, is there only when it
+/// answered with models.
+priv fn is_usable(p: Provider, models: Vec<ModelInfo>) -> bool {
+    if p.key.is_empty() { return false }
+    if !p.env.is_empty() { return true }
+    for m in models { if m.provider == p.id { return true } }
+    false
+}
+
+/// How a provider can be connected and whether it is. The key itself never leaves the engine: only
+/// where it came from is told. `models` is not in OpenCode's API: it says how loading them went.
+pub fn integration_json(p: Provider, connected: bool, env: std.sys.EnvMap, models: str) -> str {
+    let connection = if connected { p.connection_json(env) } else { "" }
+    "{\"id\":${ocb.quote(p.id)},\"name\":${ocb.quote(p.name)},\"methods\":[${p.account.method_json()}{\"type\":\"key\",\"label\":\"API key\"},{\"type\":\"env\",\"names\":${list_json(p.env)}}],\"connections\":[$connection],\"models\":\"$models\"${p.notes_json()}}"
+}
+
+fn Hub.on_integration(h: Hub, method: str, r: Route, body: std.json.Value, mut todo: Vec<Job>) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    let id = r.parts[1].clone()
+    if r.parts.len() > 3 && r.parts[2] == "connect" && r.parts[3] == "oauth" { return h.on_attempt(method, id, r.parts.slice(4, r.parts.len()), r, body, mut todo)? }
+    // Servers on this computer may have been started since. Only this program's screen asks for that.
+    if id == "local" && method == "post" && r.parts.len() == 3 && r.parts[2] == "refresh" {
+        for j in h.local_jobs() { todo.push(j.clone()) }
+        return NOTHING
+    }
+    if h.provider(id).is_none() && !in_catalogue(id) { fail missing("Integration", "integrationID", id) }
+    if r.parts.len() != 4 || r.parts[2] != "connect" || r.parts[3] != "key" { fail no_such(method, r) }
+    let key = match method {
+        "post" => ocb.text_at(body, "key").trim().clone(),
+        "delete" => "",
+        _ => fail no_such(method, r),
+    }
+    if method == "post" && key.is_empty() { fail invalid("The key is empty") }
+    if key.is_empty() {
+        // The key in use goes, and the next one takes its place.
+        let left = h.credentials_of(id)
+        if left.len() > 1 { let _ = std.Vec.remove(mut left, 0) ?? fail invalid("There is no key"); keep_credentials(h.setup.auth_file, id, left) catch { e => fail unsaved(e) } }
+        else { try { Parts.save_key(h.setup.auth_file, id, "")? } catch { e => fail unsaved(e) } }
+    } else { let _ = h.add_credential(id, key, ocb.text_at(body, "label").trim(), ocb.flag_at(body, "instead"), true) catch { e => fail unsaved(e) } }
+    h.keys_changed(id, mut todo)
+    NOTHING
+}
+
+/// Jobs that look at the servers on this computer again.
+fn Hub.local_jobs(h: Hub) -> Vec<Job> {
+    h.state.with { mut s =>
+        let out: Vec<Job> = []
+        for p in s.providers {
+            if !is_local_server(p.id) || s.loading.contains(p.id) { continue }
+            s.loading.push(p.id.clone())
+            out.push(.Models { provider: p.id.clone() })
+        }
+        out
+    }
+}

@@ -1,0 +1,29 @@
+namespace jarvis
+
+priv fn said(text: str, size: u64) -> Vec<str> {
+    let s = Speech {}
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let to = std.num.min(from + size, text.len())
+        while !text.is_char_boundary(to) { to += 1 }
+        for t in s.feed(text[from..to]) { out.push(t.clone()) }
+        from = to
+    }
+    for t in s.finish() { out.push(t.clone()) }
+    out
+}
+
+test "sentences, whatever the pieces are" {
+    let text = "I found **two** things, e.g. a bug. Version 3.5 is out!\n\n```sh\nrm. x. y\n```\n| a | b |\n1. First one\n- See `/home/me/app/main.py`. Done? Yes"
+    for size in 1..40u64 {
+        assert said(text, size) == ["I found two things, e.g. a bug.", "Version 3.5 is out!", "1. First one", "See main.py.", "Done?", "Yes"]
+    }
+}
+
+test "marks, links and paths" {
+    assert spoken("# Title") == "Title"
+    assert spoken("see [the page](https://a.b/c) and https://x.y/z.") == "see the page and the link."
+    assert spoken("wrote ~/a/b.txt, and/or c") == "wrote b.txt, and/or c"
+    assert spoken("---") == ""
+}

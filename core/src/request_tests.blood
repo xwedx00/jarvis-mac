@@ -1,0 +1,29 @@
+namespace jarvis
+
+priv fn one(text: str) -> Option<Request> { match move read_request(std.bytes.of_str(text)) { .Whole { request, .. } => .Some(request), _ => .None } }
+priv fn status(text: str) -> u64 { match read_request(std.bytes.of_str(text)) { .Bad(s) => s, .More => 0, .Whole { .. } => 200 } }
+
+test "a request with everything" {
+    let text = "POST /say?t=a%2Fb&since=4 HTTP/1.1\r\nHost: 127.0.0.1:4747\r\nOrigin: http://127.0.0.1:4747\r\nX-Jarvis-Token: abc\r\nContent-Length: 4\r\n\r\nh€GET"
+    let .Some(r) = one(text) else { assert false; return }
+    assert r.method == "POST" && r.path == "/say" && r.body == "h€" && r.token == "abc"
+    assert r.asked("t") == "a/b" && r.asked("since") == "4" && r.asked("x") == ""
+    assert r.is_ours(4747) && !r.is_ours(4748)
+    for i in 0..text.len() - 3 { if text.is_char_boundary(i) { assert status(text[..i]) == 0 } }
+}
+
+test "foreign pages and broken requests" {
+    let .Some(a) = one("GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n") else { assert false; return }
+    assert !a.is_ours(4747)
+    let .Some(b) = one("GET / HTTP/1.1\r\nHost: localhost:4747\r\nOrigin: null\r\n\r\n") else { assert false; return }
+    assert !b.is_ours(4747)
+    let .Some(c) = one("GET / HTTP/1.1\r\nHost: localhost:4747\r\n\r\n") else { assert false; return }
+    assert c.is_ours(4747)
+    assert status("GET / HTTP/1.1\r\n\r\n") == 400
+    assert status("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n") == 400
+    assert status("GET x HTTP/1.1\r\nHost: a\r\n\r\n") == 400
+    assert status("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9999999\r\n\r\n") == 413
+    assert status("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n") == 501
+    assert status(std.text.repeat("x", 40_000)) == 431
+    assert same_secret("ab", "ab") && !same_secret("ab", "ac") && !same_secret("", "") && !same_secret("a", "ab")
+}

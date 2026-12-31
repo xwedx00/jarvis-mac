@@ -1,0 +1,536 @@
+namespace engine
+
+// The lines of the logs: what each kind holds, and how it is written and read.
+
+@derive(std.Json)
+priv struct LogFile {
+    hash: str = ""
+    mime: str = ""
+    name: str = ""
+    size: u64 = 0
+    from: str = ""
+    mention: str = ""
+    start: u64 = 0
+    end: u64 = 0
+}
+
+@derive(std.Json)
+priv struct LogPiece {
+    @std.Json(rename: "type")
+    kind: str
+    text: str = ""
+    signature: str = ""
+    id: str = ""
+    name: str = ""
+    args: str = ""
+    state: str = ""
+    metadata: str = ""
+    error: str = ""
+    files: Vec<LogFile> = []
+    ran: u64 = 0
+    began: u64 = 0
+    fault: str = ""
+    ended: u64 = 0
+}
+
+@derive(Copy, std.Json)
+priv struct LogTokens {
+    input: u64 = 0
+    output: u64 = 0
+    reasoning: u64 = 0
+    cache_read: u64 = 0
+    cache_write: u64 = 0
+}
+
+/// Any line of any log. The fields its type has no use for are empty.
+@derive(std.Json)
+priv struct LogLine {
+    @std.Json(rename: "type")
+    kind: str
+    id: str = ""
+    directory: str = ""
+    title: str = ""
+    agent: str = ""
+    provider: str = ""
+    model: str = ""
+    created: u64 = 0
+    updated: u64 = 0
+    completed: u64 = 0
+    parent: str = ""
+    text: str = ""
+    about: str = ""
+    files: Vec<LogFile> = []
+    finish: str = ""
+    error: str = ""
+    tokens: LogTokens = LogTokens {}
+    pieces: Vec<LogPiece> = []
+    action: str = ""
+    pattern: str = ""
+    state: str = ""
+    pid: u64 = 0
+    prints: Vec<str> = []
+    variant: str = ""
+    cost: u64 = 0
+    first_token: u64 = 0
+    streamed: u64 = 0
+    tree_before: str = ""
+    tree_after: str = ""
+    changed: Vec<str> = []
+    note: str = ""
+    before: str = ""
+    shell: str = ""
+    command: str = ""
+    status: str = ""
+    exit: Option<u64> = .None
+    path: str = ""
+    delivery: str = ""
+    project: str = ""
+    archived: u64 = 0
+    fork: str = ""
+    origin: str = ""
+    revert: str = ""
+    goal: str = ""
+    less_cost: u64 = 0
+    less_tokens: LogTokens = LogTokens {}
+}
+
+/// A prompt that was accepted and is not part of the conversation yet, and the process that has it.
+@derive(Eq, Show)
+pub struct Queued {
+    pub prompt: Saved
+    pub pid: u64
+    /// Whether it waits until all the work is done, and not only for the next step.
+    pub later: bool = false
+}
+
+/// What "Always allow" saved. Those of an earlier version have no ID, and `root` is a folder instead of a project.
+pub struct SavedRule { pub root: str, pub action: str, pub pattern: str, pub id: str = "", pub created: u64 = 0, pub updated: u64 = 0 }
+
+/// The answer for a project, and what a yes is about. `id` tells its folder from another one at the same
+/// place later.
+priv struct SavedTrust { root: str, id: str, yes: bool, prints: Vec<str> }
+
+priv enum LogRecord {
+    Info { info: SessionInfo }
+    Message { message: Saved }
+    Waiting { queued: Queued }
+    Rule { rule: SavedRule }
+    Trust { trust: SavedTrust }
+    /// What the session used beside its messages, and what others used for messages it only copied.
+    Spent { more: Used, less: Used }
+    /// The message `id` and all after it are gone. Reading a log takes them out, so this is never in what was read.
+    Cut { id: str }
+}
+
+/// Records with the same key replace each other.
+priv fn log_key(r: LogRecord) -> str {
+    match r {
+        .Info(i) => "info ${i.id}",
+        .Message(m) => "message ${m.id}",
+        .Waiting(q) => "message ${q.prompt.id}",
+        .Rule(p) => "rule ${p.root}\0${p.action}\0${p.pattern}",
+        .Trust(t) => "trust ${t.root}",
+        .Spent { .. } => "spent",
+        .Cut(id) => "cut $id",
+    }
+}
+
+/// OpenCode's names for why a reply ended.
+priv fn opencode_finish(f: Finish) -> str {
+    match f {
+        .Stop => "stop",
+        .ToolCalls => "tool-calls",
+        .Length => "length",
+        .Filtered => "content-filter",
+        .Unknown => "unknown",
+    }
+}
+
+priv fn finish_from_opencode(name: str) -> Finish {
+    for f in [Finish.Stop, Finish.ToolCalls, Finish.Length, Finish.Filtered] {
+        if opencode_finish(f) == name { return f }
+    }
+    .Unknown
+}
+
+priv fn write_log_text(mut w: std.json.Writer, name: str, text: str) {
+    if !text.is_empty() { w.field_str(name, text) }
+}
+
+priv fn write_log_count(mut w: std.json.Writer, name: str, n: u64) { if n > 0 { w.field_u64(name, n) } }
+
+priv fn write_log_files(mut w: std.json.Writer, files: Vec<Attached>) {
+    if files.is_empty() { return }
+    w.field_array("files") { mut w =>
+        for f in files {
+            w.object { mut w =>
+                w.field_str("hash", f.hash)
+                w.field_str("mime", f.mime)
+                write_log_text(mut w, "name", f.name)
+                w.field_u64("size", f.size)
+                write_log_text(mut w, "from", f.from)
+                write_log_text(mut w, "mention", f.mention)
+                if f.end > 0 { w.field_u64("start", f.start); w.field_u64("end", f.end) }
+            }
+        }
+    }
+}
+
+priv fn log_files(move lines: Vec<LogFile>) -> Vec<Attached> {
+    let out: Vec<Attached> = []
+    for l in move lines {
+        let LogFile { hash, mime, name, size, from, mention, start, end } = move l
+        // It becomes a file name.
+        if is_hash(hash) { out.push(Attached { hash, mime, name, size, from, mention, start, end }) }
+    }
+    out
+}
+
+priv fn write_log_piece(mut w: std.json.Writer, p: Piece) {
+    w.begin_object()
+    match p {
+        .Text(text) => {
+            w.field_str("type", "text")
+            w.field_str("text", text)
+        },
+        .Thought { text, signature, began, ended } => {
+            w.field_str("type", "thought")
+            w.field_str("text", text)
+            write_log_text(mut w, "signature", signature)
+            write_log_count(mut w, "began", began)
+            write_log_count(mut w, "ended", ended)
+        },
+        .Tool { id, name, args, state, text, metadata, error, files, ran, ended, fault } => {
+            w.field_str("type", "tool")
+            w.field_str("id", id)
+            w.field_str("name", name)
+            w.field_str("state", match state { .Running => "running", .Done => "done", .Failed => "failed" })
+            // Kept as text: both come from outside, and must read back as they were even when broken.
+            write_log_text(mut w, "args", args)
+            write_log_text(mut w, "metadata", metadata)
+            write_log_text(mut w, "text", text)
+            write_log_text(mut w, "error", error)
+            write_log_files(mut w, files)
+            write_log_count(mut w, "ran", ran)
+            write_log_count(mut w, "ended", ended)
+            write_log_text(mut w, "fault", fault)
+        },
+    }
+    w.end_object()
+}
+
+priv fn write_log_message(mut w: std.json.Writer, m: Saved) {
+    w.field_str("type", match m.kind { .User => "user", .Assistant => "assistant", .Compaction => "compaction", .Report => "report", .Shell => "shell", .Skill => "skill", .Idle => "idle" })
+    w.field_str("id", m.id)
+    write_log_text(mut w, "agent", m.agent)
+    write_log_text(mut w, "provider", m.provider)
+    write_log_text(mut w, "model", m.model)
+    w.field_u64("created", m.created)
+    w.field_u64("completed", m.completed)
+    write_log_text(mut w, "text", m.text)
+    write_log_text(mut w, "about", m.about)
+    write_log_files(mut w, m.files)
+    write_log_text(mut w, "error", m.error)
+    w.field_str("finish", opencode_finish(m.finish))
+    write_log_tokens(mut w, "tokens", m.tokens)
+    if !m.pieces.is_empty() {
+        w.field_array("pieces") { mut w =>
+            for p in m.pieces { write_log_piece(mut w, p) }
+        }
+    }
+    write_log_text(mut w, "variant", m.variant)
+    write_log_count(mut w, "cost", m.cost)
+    write_log_count(mut w, "first_token", m.first_token)
+    write_log_count(mut w, "streamed", m.streamed)
+    write_log_text(mut w, "tree_before", m.tree_before)
+    write_log_text(mut w, "tree_after", m.tree_after)
+    if !m.changed.is_empty() { w.field_array("changed") { mut w => for p in m.changed { w.str(p) } } }
+    write_log_text(mut w, "note", m.note)
+    if m.ran is .Some(r) {
+        w.field_str("shell", r.shell)
+        w.field_str("command", r.command)
+        w.field_str("status", r.status)
+        if r.exit is .Some(n) { w.field_u64("exit", n) }
+        write_log_text(mut w, "path", r.path)
+    }
+}
+
+priv fn write_log_queued(mut w: std.json.Writer, q: Queued) {
+    w.field_str("type", "queued")
+    w.field_str("id", q.prompt.id)
+    w.field_u64("created", q.prompt.created)
+    w.field_u64("pid", q.pid)
+    w.field_str("text", q.prompt.text)
+    write_log_text(mut w, "about", q.prompt.about)
+    write_log_files(mut w, q.prompt.files)
+    if q.prompt.kind == .Report { w.field_str("state", "report") }
+    if q.later { w.field_str("delivery", "queue") }
+    write_log_text(mut w, "note", q.prompt.note)
+    write_log_text(mut w, "before", q.prompt.before)
+}
+
+priv fn write_log_info(mut w: std.json.Writer, i: SessionInfo) {
+    w.field_str("type", "info")
+    w.field_str("id", i.id)
+    w.field_str("directory", i.directory)
+    write_log_text(mut w, "title", i.title)
+    write_log_text(mut w, "agent", i.agent)
+    write_log_text(mut w, "provider", i.provider)
+    write_log_text(mut w, "model", i.model)
+    w.field_u64("created", i.created)
+    w.field_u64("updated", i.updated)
+    write_log_text(mut w, "parent", i.parent)
+    write_log_text(mut w, "project", i.project)
+    write_log_text(mut w, "variant", i.variant)
+    write_log_count(mut w, "archived", i.archived)
+    write_log_text(mut w, "fork", i.fork)
+    write_log_text(mut w, "origin", i.origin)
+    write_log_text(mut w, "revert", i.revert)
+    write_log_text(mut w, "goal", i.goal)
+}
+
+priv fn write_log_rule(mut w: std.json.Writer, r: SavedRule) {
+    w.field_str("type", "rule")
+    w.field_str("directory", r.root)
+    w.field_str("action", r.action)
+    w.field_str("pattern", r.pattern)
+    if r.id.is_empty() { return }
+    w.field_str("id", r.id)
+    w.field_u64("created", r.created)
+    w.field_u64("updated", r.updated)
+}
+
+priv fn write_log_cut(mut w: std.json.Writer, id: str) {
+    w.field_str("type", "cut")
+    w.field_str("id", id)
+}
+
+priv fn write_log_tokens(mut w: std.json.Writer, name: str, t: Tokens) {
+    if t == (Tokens {}) { return }
+    w.field_object(name) { mut w =>
+        w.field_u64("input", t.input)
+        w.field_u64("output", t.output)
+        w.field_u64("reasoning", t.reasoning)
+        w.field_u64("cache_read", t.cache_read)
+        w.field_u64("cache_write", t.cache_write)
+    }
+}
+
+priv fn write_log_spent(mut w: std.json.Writer, more: Used, less: Used) {
+    w.field_str("type", "spent")
+    write_log_count(mut w, "cost", more.cost)
+    write_log_tokens(mut w, "tokens", more.tokens)
+    write_log_count(mut w, "less_cost", less.cost)
+    write_log_tokens(mut w, "less_tokens", less.tokens)
+}
+
+priv fn write_log_trust(mut w: std.json.Writer, t: SavedTrust) {
+    w.field_str("type", "trust")
+    w.field_str("directory", t.root)
+    w.field_str("id", t.id)
+    w.field_str("state", if t.yes { "yes" } else { "no" })
+    if t.yes { w.field_array("prints") { mut w => for p in t.prints { w.str(p) } } }
+}
+
+priv fn write_log_line(mut w: std.json.Writer, fields: (mut std.json.Writer) -> ()) {
+    w.object(fields)
+    w.newline()
+}
+
+/// One line, ready to append.
+priv fn log_line(fields: (mut std.json.Writer) -> ()) -> std.bytes.Bytes {
+    let w = std.json.Writer.new()
+    write_log_line(mut w, fields)
+    w.finish_bytes()
+}
+
+priv fn write_log(records: Vec<LogRecord>) -> std.bytes.Bytes {
+    let w = std.json.Writer.new()
+    for r in records {
+        write_log_line(mut w) { mut w =>
+            match r {
+                .Info(i) => write_log_info(mut w, i),
+                .Message(m) => write_log_message(mut w, m),
+                .Waiting(q) => write_log_queued(mut w, q),
+                .Rule(p) => write_log_rule(mut w, p),
+                .Trust(t) => write_log_trust(mut w, t),
+                .Spent { more, less } => write_log_spent(mut w, more, less),
+                .Cut(id) => write_log_cut(mut w, id),
+            }
+        }
+    }
+    w.finish_bytes()
+}
+
+priv fn log_piece(move p: LogPiece) -> Piece {
+    match p.kind {
+        "tool" => {
+            let state: CallState = match p.state { "done" => .Done, "failed" => .Failed, _ => .Running }
+            let LogPiece { id, name, args, text, metadata, error, files, ran, ended, fault, .. } = move p
+            .Tool { id, name, args, state, text, metadata, error, files: log_files(move files), ran, ended, fault }
+        },
+        "thought" => {
+            let LogPiece { text, signature, began, ended, .. } = move p
+            .Thought { text, signature, began, ended }
+        },
+        _ => {
+            let LogPiece { text, .. } = move p
+            .Text { text }
+        },
+    }
+}
+
+priv fn used_tokens(t: LogTokens) -> Tokens {
+    Tokens { input: t.input, output: t.output, reasoning: t.reasoning, cache_read: t.cache_read, cache_write: t.cache_write }
+}
+
+priv fn log_message(kind: SavedKind, move l: LogLine) -> Saved {
+    let tokens = used_tokens(l.tokens)
+    let finish = finish_from_opencode(l.finish)
+    let ran: Option<Ran> = if kind == .Shell { .Some(Ran { shell: l.shell.clone(), command: l.command.clone(), status: l.status.clone(), exit: l.exit, path: l.path.clone() }) } else { .None }
+    let (cost, first_token, streamed) = (l.cost, l.first_token, l.streamed)
+    let LogLine { id, text, about, files, agent, provider, model, created, completed, error, pieces: lines, variant, tree_before, tree_after, changed, note, before, .. } = move l
+    let pieces: Vec<Piece> = []
+    for p in move lines { pieces.push(log_piece(move p)) }
+    Saved { id, kind, text, about, files: log_files(move files), agent, provider, model, pieces, created, completed, tokens, finish, error, variant, cost, first_token, streamed, tree_before, tree_after, changed, note, ran, before }
+}
+
+/// `None` for a type this version does not know.
+priv fn log_record(move l: LogLine) -> Option<LogRecord> {
+    match l.kind {
+        "info" => {
+            let LogLine { id, directory, title, agent, provider, model, created, updated, parent, project, variant, archived, fork: copied, origin, revert, goal, .. } = move l
+            .Some(.Info(SessionInfo { id, directory, title, agent, provider, model, created, updated, parent, project, variant, archived, fork: copied, origin, revert, goal }))
+        },
+        "user" => .Some(.Message(log_message(.User, move l))),
+        "assistant" => .Some(.Message(log_message(.Assistant, move l))),
+        "compaction" => .Some(.Message(log_message(.Compaction, move l))),
+        "report" => .Some(.Message(log_message(.Report, move l))),
+        "shell" => .Some(.Message(log_message(.Shell, move l))),
+        "skill" => .Some(.Message(log_message(.Skill, move l))),
+        "idle" => .Some(.Message(log_message(.Idle, move l))),
+        "spent" => .Some(.Spent { more: Used { tokens: used_tokens(l.tokens), cost: l.cost }, less: Used { tokens: used_tokens(l.less_tokens), cost: l.less_cost } }),
+        "cut" => .Some(.Cut { id: l.id.clone() }),
+        "queued" => {
+            let (pid, later) = (l.pid, l.delivery == "queue")
+            let kind: SavedKind = if l.state == "report" { .Report } else { .User }
+            .Some(.Waiting(Queued { prompt: log_message(kind, move l), pid, later }))
+        },
+        "rule" => {
+            let LogLine { directory: root, action, pattern, id, created, updated, .. } = move l
+            .Some(.Rule(SavedRule { root, action, pattern, id, created, updated }))
+        },
+        "trust" => .Some(.Trust(SavedTrust { root: l.directory.clone(), id: l.id.clone(), yes: l.state == "yes", prints: l.prints.clone() })),
+        _ => .None,
+    }
+}
+
+/// What a whole line says. `None` when it cannot be read.
+priv fn record_of(line: [u8]) -> Option<LogRecord> {
+    let l: Option<LogLine> = try std.json.decode_bytes<LogLine>(line)
+    let .Some(found) = l else { return .None }
+    log_record(move found)
+}
+
+/// The latest record for each ID, in the order the IDs first appeared, queued prompts last. Skips lines it cannot read,
+/// so one damaged line never costs the rest of a session.
+priv fn read_log(bytes: [u8]) -> Vec<LogRecord> {
+    let log = LogSoFar {}
+    let from: u64 = 0
+    while from < bytes.len() {
+        let end = std.bytes.find_byte(bytes, from, bytes.len(), '\n')
+        // A crash cut this line short.
+        if end == bytes.len() { break }
+        log.add(bytes[from..end])
+        from = end + 1
+    }
+    log.all()
+}
+
+/// The records of a file as far as it was read, each where its first line was.
+struct LogSoFar { out: Vec<LogRecord> = [], queued: Vec<LogRecord> = [], places: Map<str, u64> = Map.new() }
+
+fn LogSoFar.add(mut l: LogSoFar, line: [u8]) {
+    let .Some(r) = record_of(line) else { return }
+    if r is .Cut(id) { cut_from(mut l.out, mut l.places, id); return }
+    let key = log_key(r)
+    if l.places.lookup(key) is .Some(i) {
+        if !(r is .Waiting(_)) { l.out[i] = move r }
+        return
+    }
+    // A prompt takes its place in the conversation when it is delivered, not when it was typed.
+    l.queued.retain { q => log_key(q) != key }
+    if r is .Waiting(_) {
+        l.queued.push(move r)
+    } else {
+        l.places.insert(move key, l.out.len())
+        l.out.push(move r)
+    }
+}
+
+fn LogSoFar.all(mut l: LogSoFar) -> Vec<LogRecord> {
+    l.out.append_move(std.mem.take(mut l.queued))
+    std.mem.take(mut l.out)
+}
+
+/// Takes a message and all after it out of what was read so far.
+priv fn cut_from(mut out: Vec<LogRecord>, mut places: Map<str, u64>, id: str) {
+    let from = places.lookup("message $id") ?? return
+    let kept: Vec<LogRecord> = []
+    places.clear()
+    let i: u64 = 0
+    for r in move std.mem.take(mut out) {
+        if i < from || !(r is .Message(_)) { places.insert(log_key(r), kept.len()); kept.push(move r) }
+        i += 1
+    }
+    out = move kept
+}
+
+/// What a line says apart from its text. Reading it skips the rest.
+@derive(std.Json)
+priv struct LogHead {
+    @std.Json(rename: "type")
+    kind: str
+    id: str = ""
+    directory: str = ""
+    title: str = ""
+    agent: str = ""
+    provider: str = ""
+    model: str = ""
+    created: u64 = 0
+    updated: u64 = 0
+    parent: str = ""
+    tokens: LogTokens = LogTokens {}
+    cost: u64 = 0
+    project: str = ""
+    variant: str = ""
+    archived: u64 = 0
+    fork: str = ""
+    origin: str = ""
+    revert: str = ""
+    goal: str = ""
+    less_cost: u64 = 0
+    less_tokens: LogTokens = LogTokens {}
+}
+
+/// A message and where its latest line is in the session's file.
+priv struct Entry { id: str, by_user: bool, at: u64, len: u64, tokens: LogTokens, cost: u64 }
+
+/// What a session has used.
+@derive(Copy, Eq, Show)
+pub struct Used { pub tokens: Tokens = Tokens {}, pub cost: u64 = 0 }
+
+pub fn Used.plus(u: Used, t: Tokens, cost: u64) -> Used { Used { tokens: u.tokens.plus(t), cost: most_sum([u.cost, cost]) } }
+
+/// What a session used in all, when its messages used `u`.
+pub fn Used.all(u: Used, more: Used, less: Used) -> Used {
+    let (t, l) = (u.tokens.plus(more.tokens), less.tokens)
+    let tokens = Tokens {
+        input: minus_or_zero(t.input, l.input), output: minus_or_zero(t.output, l.output), reasoning: minus_or_zero(t.reasoning, l.reasoning),
+        cache_read: minus_or_zero(t.cache_read, l.cache_read), cache_write: minus_or_zero(t.cache_write, l.cache_write),
+    }
+    Used { tokens, cost: minus_or_zero(most_sum([u.cost, more.cost]), less.cost) }
+}
+
+/// What there is in a session's file, in the order `load_session` gives it.
+priv struct Outline { info: SessionInfo, entries: Vec<Entry>, more: Used = Used {}, less: Used = Used {} }

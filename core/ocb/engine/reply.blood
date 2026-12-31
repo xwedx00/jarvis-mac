@@ -1,0 +1,495 @@
+namespace engine
+
+// Reads a model's streamed reply, or the error that came instead of one.
+
+/// A tool call whose pieces are still arriving.
+pub struct OpenCall {
+    /// Its place in the reply, which every piece of it names. Some providers leave the number out.
+    pub index: u64
+    pub numbered: bool = true
+    /// As the provider wrote it, and as it is known here: unlike any other in the reply.
+    pub said: str = ""
+    pub id: str = ""
+    pub name: str = ""
+    pub started: bool = false
+    /// Arguments that came before the name did.
+    pub held: str = ""
+    pub has_args: bool = false
+}
+
+pub struct Reply {
+    pub wire: Wire
+    /// Makes the IDs of calls that come without one differ between replies.
+    pub seed: u64 = 0
+    pub head: HttpHead = HttpHead {}
+    pub streams: bool = false
+    pub events: http.SseParser = http.SseParser.new()
+    /// What has arrived but not been read: the first bytes of a character that a piece ended in.
+    pub unread: std.bytes.Bytes = std.bytes.Bytes.new()
+    long_events: McpEvents = McpEvents {}
+    /// The start of a body that is no stream: an error.
+    pub plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub calls: Vec<OpenCall> = []
+    pub tokens: Tokens = Tokens {}
+    pub counted: bool = false
+    /// Whether the thought being read has shown any text.
+    pub thought_shown: bool = false
+    pub thought_name: str = ""
+    pub finish: Option<Finish> = .None
+    /// The API said this was all.
+    pub whole: bool = false
+    pub items: Items = Items {}
+    pub failed: Option<ModelError> = .None
+}
+
+const REPLY_PLAIN_MAX: u64 = 65_536
+
+/// Reads a piece of the body, cut anywhere. False when the rest is not needed.
+pub fn Reply.take(mut r: Reply, head: HttpHead, bytes: [u8], on: (Delta) -> ()) -> bool {
+    if r.head.status == 0 {
+        r.head = head.clone()
+        r.streams = http_ok(head) && !head.get("content-type").contains("json")
+    }
+    if !r.streams {
+        r.plain.push_bytes(bytes[0..std.num.min(bytes.len(), REPLY_PLAIN_MAX - r.plain.len())])
+        return r.plain.len() < REPLY_PLAIN_MAX
+    }
+    if r.wire == .Responses { return r.take_long(bytes, on) }
+    let text = r.whole_characters(bytes)
+    let at: u64 = 0
+    while true {
+        let next: Result<Option<http.SseEvent>, http.BadReply> = try r.events.step(text, mut at)
+        if next is .Err(_) { r.fail_with("The provider sent a reply that is too long to read.", false); return false }
+        let .Ok(.Some(event)) = next else { return true }
+        r.on_event(event.data, on)
+        if r.whole || r.failed.is_some() { return false }
+    }
+    true
+}
+
+/// The text that can be read by now. One bad byte must not cost the reply, so it is replaced.
+priv fn Reply.whole_characters(mut r: Reply, bytes: [u8]) -> str {
+    r.unread.push_bytes(bytes)
+    let d = r.unread.view_of()
+    let end = std.bytes.utf8_rewind_incomplete(d, d.len())
+    let out = std.text.from_utf8_lossy(d[..end])
+    r.unread.consume(end)
+    out
+}
+
+/// The same for the Responses API. It repeats the whole reply in its last event, which can be longer than the
+/// parser in the `http` package takes.
+priv fn Reply.take_long(mut r: Reply, bytes: [u8], on: (Delta) -> ()) -> bool {
+    let events = std.mem.replace(mut r.long_events, McpEvents {})
+    let over = false
+    let fits = events.feed(bytes) { _, text => if !over { r.on_event(text, on); over = r.whole || r.failed.is_some() } }
+    r.long_events = move events
+    if !fits && !over { r.fail_with("The provider sent a reply that is too long to read.", false) }
+    fits && !over
+}
+
+/// Closes the reply: sends what was held back until now, or fails with what went wrong.
+pub fn Reply.end(mut r: Reply, end: HttpEnd, key: str, on: (Delta) -> ()) fails { ModelError } {
+    if end is .Broken { why } && r.head.status == 0 { fail why.clone() }
+    if r.failed is .Some(e) { fail without_key(e, key) }
+    if !r.streams { fail without_key(plan_error(http_error(r.head, r.plain), std.text.from_utf8_lossy(r.plain.view_of())), key) }
+    if r.finish.is_none() && !r.whole {
+        let why = if end is .Broken { why: w } { w.message.clone() } else { "The reply ended before it was finished." }
+        fail ModelError { status: r.head.status, message: why, again: true }
+    }
+    r.close_calls(on)
+    if r.counted { on(.Usage(r.tokens)) }
+    let reason = r.finish ?? .Stop
+    on(.Finish(if reason is .Stop && !r.calls.is_empty() { .ToolCalls } else { reason }))
+}
+
+pub fn http_ok(h: HttpHead) -> bool { h.status >= 200 && h.status < 300 }
+
+priv fn Reply.fail_with(mut r: Reply, message: str, again: bool) {
+    r.failed = .Some(ModelError { status: r.head.status, message: message.clone(), again })
+}
+
+priv fn Reply.on_event(mut r: Reply, data: str, on: (Delta) -> ()) {
+    let said = data.trim()
+    if said == "[DONE]" { r.whole = true; return }
+    // Some servers send these to keep the connection open.
+    if said.is_empty() || said == "null" || said.starts_with(":") { return }
+    let v = std.json.Value.parse(said) ?? { r.fail_with("The provider sent a reply that could not be read.", true); return }
+    match r.wire {
+        .OpenAi => r.on_openai(v, on),
+        .Anthropic => r.on_anthropic(v, on),
+        .Responses => r.on_responses(v, on),
+    }
+}
+
+/// Every call has a name, an ID and at least `{}` as its arguments once the reply is over.
+priv fn Reply.close_calls(mut r: Reply, on: (Delta) -> ()) {
+    for i in 0..r.calls.len() {
+        if r.calls[i].id.is_empty() { r.calls[i].id = "call_${r.seed}_$i" }
+        r.open_call(i, on)
+        if r.calls[i].started && !r.calls[i].has_args { on(.CallArgs { id: r.calls[i].id.clone(), json: "{}" }) }
+    }
+    r.calls.retain { c => c.started }
+}
+
+/// Announces a call as soon as its name and ID are known, with the arguments held until then.
+fn Reply.open_call(mut r: Reply, i: u64, on: (Delta) -> ()) {
+    if r.calls[i].started || r.calls[i].name.is_empty() || r.calls[i].id.is_empty() { return }
+    r.calls[i].started = true
+    on(.CallStart { id: r.calls[i].id.clone(), name: r.calls[i].name.clone() })
+    let held = std.mem.take(mut r.calls[i].held)
+    if !held.is_empty() { on(.CallArgs { id: r.calls[i].id.clone(), json: held }) }
+}
+
+fn Reply.add_args(mut r: Reply, i: u64, json: str, on: (Delta) -> ()) {
+    if json.is_empty() { return }
+    r.calls[i].has_args = true
+    if r.calls[i].started { on(.CallArgs { id: r.calls[i].id.clone(), json: json.clone() }) } else { r.calls[i].held.push(json) }
+}
+
+// --- OpenAI ---
+
+priv fn Reply.on_openai(mut r: Reply, v: std.json.Value, on: (Delta) -> ()) {
+    if v.get_view("error") is .Some(e) && !e.is_null() { r.failed = .Some(stream_error(v, r.head.status)); return }
+    if v.get_view("usage") is .Some(u) && u.is_object() { r.tokens = openai_tokens(u); r.counted = true }
+    let .Some(list) = v.get_view("choices") else { return }
+    let .Some(choice) = list.at_view(0) else { return }
+    // Moonshot puts the usage here.
+    if choice.get_view("usage") is .Some(u) && u.is_object() { r.tokens = openai_tokens(u); r.counted = true }
+    if choice.get_view("delta") is .Some(d) { r.on_openai_delta(d, on) }
+    let reason = ocb.text_at(choice, "finish_reason")
+    if reason is "error" | "network_error" { r.fail_with("The provider reported an error in the middle of the reply.", true) }
+    if !reason.is_empty() { r.finish = .Some(openai_finish(reason)) }
+}
+
+priv fn Reply.on_openai_delta(mut r: Reply, d: std.json.Value, on: (Delta) -> ()) {
+    for field in ["reasoning_content", "reasoning"] {
+        let thought = ocb.text_at(d, field)
+        // OpenRouter and others send the same words under both names.
+        if !thought.is_empty() { if r.thought_name != field { r.thought_name = field.clone(); on(.ThoughtName(field.clone())) }; on(.Thought(thought)); break }
+    }
+    if d.get_view("content") is .Some(parts) && parts.is_array() { on_parts(parts, on) }
+    for field in ["content", "refusal"] {
+        let text = ocb.text_at(d, field)
+        if !text.is_empty() { on(.Text(text)) }
+    }
+    let .Some(calls) = d.get_view("tool_calls") else { return }
+    for i in 0..(if calls.is_array() { calls.len() } else { 0 }) {
+        if calls.at_view(i) is .Some(c) { r.on_openai_call(c, on) }
+    }
+}
+
+/// Mistral's reasoning models send content as a list: `thinking` parts, which hold a list of their own, and `text`.
+priv fn on_parts(parts: std.json.Value, on: (Delta) -> ()) {
+    for i in 0..parts.len() {
+        let .Some(part) = parts.at_view(i) else { break }
+        let text = ocb.text_at(part, "text")
+        if !text.is_empty() { on(.Text(text)) }
+        let .Some(thoughts) = part.get_view("thinking") else { continue }
+        for j in 0..(if thoughts.is_array() { thoughts.len() } else { 0 }) {
+            let thought = if thoughts.at_view(j) is .Some(t) { ocb.text_at(t, "text") } else { "" }
+            if !thought.is_empty() { on(.Thought(thought)) }
+        }
+    }
+}
+
+priv fn Reply.on_openai_call(mut r: Reply, c: std.json.Value, on: (Delta) -> ()) {
+    let id = ocb.text_at(c, "id")
+    let i = r.find_call(c.get_view("index") is .Some(n) && n.is_number(), ocb.num_at(c, "index"), id)
+    if r.calls[i].said.is_empty() && !id.is_empty() {
+        r.calls[i].id = r.free_id(id)
+        r.calls[i].said = id
+    }
+    if c.get_view("extra_content") is .Some(x) && x.get_view("google") is .Some(g) {
+        let signature = ocb.text_at(g, "thought_signature")
+        // Kept as a thought before the call, so it finds its way back with the conversation.
+        if !signature.is_empty() { r.sign("$GOOGLE_MARK$signature", on) }
+    }
+    let .Some(f) = c.get_view("function") else { return }
+    if r.calls[i].name.is_empty() { r.calls[i].name = ocb.text_at(f, "name") }
+    r.open_call(i, on)
+    r.add_args(i, ocb.text_at(f, "arguments"), on)
+}
+
+/// The call a piece belongs to, new if need be. Pieces after the first often have no ID. Ollama
+/// numbers all its calls 0 and tells them apart by ID; others give two calls one ID and tell them
+/// apart by number.
+priv fn Reply.find_call(mut r: Reply, numbered: bool, index: u64, id: str) -> u64 {
+    let n = r.calls.len()
+    for back in 1..n + 1 {
+        let c = r.calls[n - back]
+        let other_number = numbered && c.numbered && c.index != index
+        let other_id = !id.is_empty() && !c.said.is_empty() && c.said != id
+        if !other_number && !other_id { return n - back }
+    }
+    r.calls.push(OpenCall { index, numbered })
+    n
+}
+
+/// An ID like this one that no call of the reply has yet.
+fn Reply.free_id(r: Reply, id: str) -> str {
+    let out = id.clone()
+    let n: u64 = 2
+    while r.has_id(out) {
+        out = "${id}_$n"
+        n += 1
+    }
+    out
+}
+
+priv fn Reply.has_id(r: Reply, id: str) -> bool {
+    for c in r.calls { if c.id == id { return true } }
+    false
+}
+
+priv fn openai_finish(reason: str) -> Finish {
+    match reason {
+        "stop" | "end" => .Stop,
+        "tool_calls" | "function_call" => .ToolCalls,
+        "length" | "model_context_window_exceeded" => .Length,
+        "content_filter" | "sensitive" => .Filtered,
+        _ => .Unknown,
+    }
+}
+
+priv fn minus_or_zero(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// More tokens than anything has. Counts come from outside and are added and multiplied, and a sum
+/// that overflows would end the whole program.
+const MAX_COUNT: u64 = 1_000_000_000_000
+
+/// A number of tokens.
+pub fn count_at(v: std.json.Value, key: str) -> u64 { std.num.min(ocb.num_at(v, key), MAX_COUNT) }
+
+/// OpenAI counts cached tokens within the prompt and reasoning within the completion; here each
+/// token is counted once.
+priv fn openai_tokens(u: std.json.Value) -> Tokens {
+    let cached = count_at(u, "prompt_cache_hit_tokens")
+    let written: u64 = 0
+    if u.get_view("prompt_tokens_details") is .Some(d) {
+        if count_at(d, "cached_tokens") > 0 { cached = count_at(d, "cached_tokens") }
+        written = count_at(d, "cache_write_tokens")
+    }
+    if cached == 0 { cached = count_at(u, "cached_tokens") }
+    let reasoning = if u.get_view("completion_tokens_details") is .Some(d) { count_at(d, "reasoning_tokens") } else { 0 }
+    Tokens {
+        input: minus_or_zero(count_at(u, "prompt_tokens"), cached + written),
+        output: minus_or_zero(count_at(u, "completion_tokens"), reasoning),
+        reasoning,
+        cache_read: cached,
+        cache_write: written,
+        charged: charged_in(u),
+    }
+}
+
+// --- Anthropic ---
+
+priv fn Reply.on_anthropic(mut r: Reply, v: std.json.Value, on: (Delta) -> ()) {
+    match ocb.text_at(v, "type") {
+        "message_start" => { if v.get_view("message") is .Some(m) && m.get_view("usage") is .Some(u) { r.count_anthropic(u) } },
+        "content_block_start" => { if v.get_view("content_block") is .Some(b) { r.on_block(ocb.num_at(v, "index"), b, on) } },
+        "content_block_delta" => { if v.get_view("delta") is .Some(d) { r.on_block_delta(ocb.num_at(v, "index"), d, on) } },
+        "message_delta" => {
+            if v.get_view("usage") is .Some(u) { r.count_anthropic(u) }
+            let reason = if v.get_view("delta") is .Some(d) { ocb.text_at(d, "stop_reason") } else { "" }
+            if !reason.is_empty() { r.finish = .Some(anthropic_finish(reason)) }
+        },
+        "message_stop" => { r.whole = true },
+        "error" => { r.failed = .Some(stream_error(v, r.head.status)) },
+        _ => {},
+    }
+}
+
+priv fn Reply.on_block(mut r: Reply, index: u64, b: std.json.Value, on: (Delta) -> ()) {
+    r.thought_shown = false
+    match ocb.text_at(b, "type") {
+        "text" => { let text = ocb.text_at(b, "text"); if !text.is_empty() { on(.Text(text)) } },
+        "thinking" => r.show_thought(ocb.text_at(b, "thinking"), on),
+        "redacted_thinking" => r.sign("$REDACTED_MARK${ocb.text_at(b, "data")}", on),
+        "tool_use" => {
+            r.calls.push(OpenCall { index, id: r.free_id(ocb.text_at(b, "id")), name: ocb.text_at(b, "name") })
+            r.open_call(r.calls.len() - 1, on)
+        },
+        _ => {},
+    }
+}
+
+priv fn Reply.on_block_delta(mut r: Reply, index: u64, d: std.json.Value, on: (Delta) -> ()) {
+    match ocb.text_at(d, "type") {
+        "text_delta" => { let text = ocb.text_at(d, "text"); if !text.is_empty() { on(.Text(text)) } },
+        "thinking_delta" => r.show_thought(ocb.text_at(d, "thinking"), on),
+        "signature_delta" => r.sign(ocb.text_at(d, "signature"), on),
+        "input_json_delta" => {
+            for i in 0..r.calls.len() {
+                if r.calls[i].index == index { r.add_args(i, ocb.text_at(d, "partial_json"), on) }
+            }
+        },
+        _ => {},
+    }
+}
+
+fn Reply.show_thought(mut r: Reply, text: str, on: (Delta) -> ()) {
+    if text.is_empty() { return }
+    r.thought_shown = true
+    on(.Thought(text.clone()))
+}
+
+/// Ends a thought with its signature. One without words is announced first, so there is a thought to sign.
+fn Reply.sign(mut r: Reply, signature: str, on: (Delta) -> ()) {
+    if signature.is_empty() { return }
+    if !r.thought_shown { on(.Thought("")) }
+    r.thought_shown = false
+    on(.Signature(signature.clone()))
+}
+
+priv fn anthropic_finish(reason: str) -> Finish {
+    match reason {
+        "end_turn" | "stop_sequence" | "pause_turn" => .Stop,
+        "tool_use" => .ToolCalls,
+        "max_tokens" | "model_context_window_exceeded" => .Length,
+        "refusal" => .Filtered,
+        _ => .Unknown,
+    }
+}
+
+/// Counts arrive at the start and again at the end, where only some are repeated. Thinking is
+/// counted within the output.
+priv fn Reply.count_anthropic(mut r: Reply, u: std.json.Value) {
+    r.counted = true
+    if u.get_view("input_tokens") is .Some(n) && n.is_number() { r.tokens.input = count_at(u, "input_tokens") }
+    if u.get_view("cache_read_input_tokens") is .Some(n) && n.is_number() { r.tokens.cache_read = count_at(u, "cache_read_input_tokens") }
+    if u.get_view("cache_creation_input_tokens") is .Some(n) && n.is_number() { r.tokens.cache_write = count_at(u, "cache_creation_input_tokens") }
+    if u.get_view("output_tokens_details") is .Some(d) { r.tokens.reasoning = count_at(d, "thinking_tokens") }
+    r.tokens.output = minus_or_zero(count_at(u, "output_tokens"), r.tokens.reasoning)
+    if charged_in(u) is .Some(n) { r.tokens.charged = .Some(n) }
+}
+
+// --- Errors ---
+
+/// The words for the person in an error of either API, or nothing.
+priv fn error_words(v: std.json.Value) -> str {
+    // Google wraps its errors in a list.
+    if v.is_array() { return if v.at_view(0) is .Some(first) { error_words(first) } else { "" } }
+    if v.get_view("error") is .Some(e) {
+        let words = if e.is_str() { e.as_str() ?? "" } else { ocb.text_at(e, "message") }
+        if !words.trim().is_empty() { return words }
+    }
+    for key in ["message", "msg", "detail"] {
+        let words = ocb.text_at(v, key)
+        if !words.trim().is_empty() { return words }
+    }
+    ""
+}
+
+/// Whether an error says the account has run out. That comes as a rate limit, but waiting does not help.
+priv fn is_quota(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    for sign in ["insufficient_quota", "insufficient balance", "insufficient_balance", "billing", "usage limit", "usagelimiterror", "no resource package"] {
+        if low.contains(sign) { return true }
+    }
+    false
+}
+
+priv fn may_retry(status: u16) -> bool { status is 408 | 409 | 429 || status >= 500 }
+
+/// What providers say of a conversation that is longer than the model takes. No status or code tells.
+const TOO_LONG: [str; 21] = [
+    "prompt is too long", "prompt too long", "input is too long", "exceeds max length", "超长", "context length", "context_length",
+    "context window", "context_window", "context limit", "context size", "input limit", "input token count", "input tokens exceed",
+    "maximum prompt length", "maximum input length", "allowed input length", "length of the messages", "token limit exceeded",
+    "too many tokens", "too large",
+]
+
+pub fn is_too_long(e: ModelError) -> bool {
+    let low = std.text.ascii_lower_str(e.message)
+    // "Too many tokens, please wait" is a rate limit.
+    if e.status == 429 || low.contains("rate limit") || low.contains("please wait") { return false }
+    e.status == 413 || names_any(low, TOO_LONG)
+}
+
+/// At most this much of an error is shown.
+const ERROR_MAX: u64 = 400
+/// How much of what came instead of a reply is passed on to `ocb run --format json`.
+priv const BODY_MAX: u64 = 16_384
+
+priv fn short_error(s: str) -> str {
+    let words = s.trim()
+    if words.len() <= ERROR_MAX { return words.clone() }
+    "${words[0..words.floor_char_boundary(ERROR_MAX)]}…"
+}
+
+/// An error that arrives within the stream, after the reply began well.
+priv fn stream_error(v: std.json.Value, http_status: u16) -> ModelError {
+    let words = error_words(v)
+    let kind = ""
+    let status = http_status
+    if v.get_view("error") is .Some(e) {
+        kind = ocb.text_at(e, "type")
+        let code = ocb.num_at(e, "code")
+        if code >= 400 && code < 600 { status = code.to_u16() }
+    }
+    if words.is_empty() { words = if kind.is_empty() { "The provider reported an error in the middle of the reply." } else { kind.clone() } }
+    let refused = kind is "invalid_request_error" | "authentication_error" | "permission_error" | "not_found_error"
+    let again = !refused && !is_quota(v.encode()) && (status < 400 || may_retry(status))
+    ModelError { status, message: short_error(words), again }
+}
+
+/// What came instead of a reply.
+pub fn http_error(head: HttpHead, body: std.bytes.Bytes) -> ModelError {
+    let text = std.text.from_utf8_lossy(body.view_of())
+    let words = ""
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(text)
+    if parsed is .Ok(v) { words = error_words(v) } else if !text.trim().starts_with("<") { words = text.clone() }
+    if words.trim().is_empty() {
+        words = if head.status >= 300 && head.status < 400 { "The provider's address has moved (HTTP ${head.status})." } else { "The provider answered with HTTP ${head.status}." }
+    }
+    let again = may_retry(head.status) && !is_quota(text)
+    match head.get("x-should-retry") {
+        "true" => { again = true },
+        "false" => { again = false },
+        _ => {},
+    }
+    ModelError { status: head.status, message: short_error(words), retry_after_ms: retry_after(head, text), again, body: text[..text.floor_char_boundary(std.num.min(text.len(), BODY_MAX))].clone() }
+}
+
+/// Seconds, perhaps with a fraction, as milliseconds. Zero for anything else.
+priv fn seconds_ms(s: str) -> u64 { ((std.num.parse_f64(s.trim()) ?? 0.0) * 1000.0).to_u64() }
+
+/// How long the provider asks to be left alone.
+priv fn retry_after(head: HttpHead, body: str) -> u64 {
+    let ms = std.num.parse_u64(head.get("retry-after-ms")) ?? 0
+    if ms > 0 { return ms }
+    let header = head.get("retry-after")
+    if !header.is_empty() {
+        if http.parse_date(header) is .Some(until) {
+            // The server's own clock says how far off that is.
+            let now = http.parse_date(head.get("date")) ?? until
+            return if until.ns > now.ns { ((until.ns - now.ns) / 1_000_000).to_u64() } else { 0 }
+        }
+        return seconds_ms(header)
+    }
+    // Google says it in the body: "retryDelay": "34s".
+    let at = body.find("\"retryDelay\"") ?? return 0
+    let rest = body[at..].clone()
+    let words = rest.split("\"")
+    if words.len() > 3 { seconds_ms(words[3].replace("s", "")) } else { 0 }
+}
+
+/// Some providers quote the key they refuse.
+priv fn without_key(e: ModelError, key: str) -> ModelError { ModelError { message: hide_key(e.message, key), body: hide_key(e.body, key), ..e } }
+
+/// What the settings send along in headers can be a secret as well. Of `Bearer` and a key, the key can come back alone.
+priv fn without_headers(e: ModelError, headers: Vec<(str, str)>) -> ModelError {
+    let out = e.clone()
+    for h in headers {
+        out = without_key(out, h.1)
+        let words = h.1.trim().split(" ")
+        if words.len() == 2 { out = without_key(out, words[1]) }
+    }
+    out
+}
+
+/// A text with `[key]` where it held the key. No key is as short as the word Ollama gets for one.
+pub fn hide_key(text: str, key: str) -> str {
+    if key.len() < 8 || !text.contains(key) { text.clone() } else { text.replace(key, "[key]") }
+}

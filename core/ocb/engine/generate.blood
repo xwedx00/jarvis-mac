@@ -1,0 +1,41 @@
+namespace engine
+
+// Answers that a session gives without its conversation changing: for `/btw`, and for the reviewer of a goal.
+
+/// Has the session's model answer a prompt after all that was said, as OpenCode does it: with the same system prompt and
+/// the same tools, so that what the provider has cached can be used, but no call is run. `r` is a run that has the
+/// conversation. What it cost is a part of the session's sum.
+fn Hub.answer_apart(h: Hub, mut r: Run, prompt: str) -> str needs { Io, Parts } fails { ModelError } {
+    let (info, p) = h.engaged(r) catch { e => fail ModelError { message: halt_words(e) } }
+    let said = ""
+    let m = Saved { id: "", kind: .Assistant, provider: info.provider.clone(), model: info.model.clone(), variant: info.variant.clone() }
+    let tries = Tries {}
+    h.stream(r, .None, p, h.model_call(mut r, info, prompt), mut tries, { d =>
+        if d is .Text { text } { said.push(text) }
+        if d is .Usage { tokens } { m.tokens = m.tokens.latest(tokens) }
+    })?
+    h.price(p, mut m)
+    h.keep_cost(r.sid, "generate", m.cost)
+    said
+}
+
+priv fn halt_words(e: Halt) -> str { match e { .Stopped => "Stopped", .Failed { message, .. } => message.clone() } }
+
+/// `POST /api/session/ID/generate {prompt}`. It is answered by a task of its own, and leaves a session that works alone.
+fn Hub.generate(h: Hub, info: SessionInfo, body: std.json.Value) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    let prompt = ocb.text_at(body, "prompt")
+    if prompt.trim().is_empty() { fail invalid("The prompt is empty") }
+    let .Some(s) = Parts.load(h.setup.place.data, info.id) else { fail missing("Session", "sessionID", info.id) }
+    // It runs beside the session, which may be working.
+    let owner = "generate ${Parts.new_id("gen")}"
+    let slot = h.open_partner(owner) ?? fail too_many()
+    let r = Run { sid: info.id.clone(), slot, place: Place { root: s.info.directory.clone(), home: h.setup.place.home.clone(), data: h.setup.place.data.clone() }, messages: [m.clone() for m in s.messages if m.kind != .Compaction || has_summary(m)] }
+    for m in s.messages { r.used = r.used.plus(m.tokens, m.cost); if m.tokens.total() > 0 { r.counted = m.tokens } }
+    r.forget_old()
+    let got: Result<str, ModelError> = try h.answer_apart(mut r, prompt)
+    h.state.with { mut s => s.partners.retain { w => w.owner != owner } }
+    match got {
+        .Ok(text) => wrapped("{\"text\":${ocb.quote(text)}}"),
+        .Err(e) => fail Refusal { status: 502, tag: "ServiceUnavailableError", message: e.message.clone() },
+    }
+}

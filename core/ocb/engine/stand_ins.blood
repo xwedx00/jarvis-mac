@@ -1,0 +1,23 @@
+namespace engine
+
+// What stands in for the outside in tests of the whole program. These variables are only looked at while
+// `OCB_TEST_PROVIDER_URL` is set. Then a feature whose stand-in is missing is off, so that no test can reach the
+// real thing.
+
+/// A server on this computer in place of the search services.
+pub const STAND_IN_SEARCH: str = "OCB_TEST_SEARCH_URL"
+/// One in place of LM Studio, vLLM and Ollama.
+pub const STAND_IN_LOCAL: str = "OCB_TEST_LOCAL_URL"
+/// A program that is started in place of notices and sounds.
+pub const STAND_IN_NOTIFY: str = "OCB_TEST_NOTIFY"
+
+/// Where a feature has to go: its own way, not at all, or to a stand-in.
+@derive(Eq, Show)
+pub enum Outside { Real, Off, StandIn { at: str } }
+
+/// Asks for one of the names above. `env` is the environment the program was started with.
+pub fn outside(env: std.sys.EnvMap, name: str) -> Outside {
+    if (env.get(STAND_IN_URL) ?? "").is_empty() { return .Real }
+    let at = env.get(name) ?? ""
+    if at.starts_with("http://127.0.0.1:") || at.starts_with("/") { .StandIn { at } } else { .Off }
+}

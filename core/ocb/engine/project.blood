@@ -1,0 +1,141 @@
+namespace engine
+
+// Projects: which folder belongs to which, and what git calls it.
+
+/// `/api/project`, but for `/api/project/settings`.
+@cold
+pub fn Hub.on_projects(h: Hub, method: str, parts: Vec<str>, r: Route, body: std.json.Value, mut todo: Vec<Job>) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    if method != "get" || !parts.is_empty() { fail no_such(method, r) }
+    // Those that have sessions, the last used first. A folder that is gone cannot be gone to.
+    let out: Vec<str> = []
+    let ids: Vec<str> = []
+    let folders: Map<str, str> = Map.new()
+    let all = Parts.list(h.setup.place.data, "", 0)
+    // The one that is open is among them, also before its first session.
+    if !h.setup.place.root.is_empty() { all.push(SessionInfo { id: "", directory: h.setup.place.root.clone() }) }
+    for i in all {
+        let id = if !i.project.is_empty() { i.project.clone() } else { folders.lookup(i.directory) ?? { let found = project_of(i.directory).id; folders.insert(i.directory.clone(), found.clone()); found } }
+        if ids.contains(id) { continue }
+        ids.push(id.clone())
+        if !is_folder(id) { continue }
+        let vcs = if project_of(id).git.is_empty() { "" } else { ",\"vcs\":\"git\"" }
+        out.push("{\"id\":${ocb.quote(id)},\"canonical\":${ocb.quote(id)}$vcs,\"time\":{\"created\":${i.created},\"updated\":${i.updated},\"active\":${i.updated}},\"sandboxes\":[]}")
+    }
+    (200, "[${std.text.join(out, ",")}]")
+}
+
+/// A folder that sessions work in.
+@derive(Eq, Show)
+pub struct Project {
+    /// The same for all worktrees of a repository: the folder of its main checkout. Without a repository it is
+    /// the folder itself.
+    pub id: str
+    pub root: str
+    /// The folder of the checkout, and git's own folder for it. Without a repository `top` is `root` and `git` is empty.
+    pub top: str
+    pub git: str
+}
+
+/// A short file of git's, without the end of its line.
+priv fn git_file(path: str) -> str needs { std.sys.Fs } { (read_small(path) ?? "").trim().clone() }
+
+/// A path as git writes it, which can be relative to `dir`.
+priv fn git_path(dir: str, path: str) -> str { std.path.normalize(if path.starts_with("/") { path.clone() } else { "$dir/$path" }) }
+
+/// Finds out what `dir` belongs to, from git's files alone: nothing is started.
+pub fn project_of(dir: str) -> Project needs { std.sys.Fs } {
+    let at = dir.clone()
+    while !at.is_empty() {
+        let mark = if at == "/" { "/.git" } else { "$at/.git" }
+        let st: Option<std.sys.Stat> = (try std.sys.Fs.stat(mark)).ok()
+        if st is .Some(x) && x.kind is .Dir && (std.sys.Fs.exists("$mark/HEAD") ?? false) { return Project { id: at.clone(), root: dir.clone(), top: at.clone(), git: mark } }
+        let said = if st is .Some(x) && x.kind is .File { git_file(mark) } else { "" }
+        if said.starts_with("gitdir:") {
+            let git = git_path(at, said[7..].trim().clone())
+            // A worktree says where the repository is that it belongs to. A submodule is one of its own.
+            let shared = git_file("$git/commondir")
+            let main = if shared.is_empty() { "" } else { git_path(git, shared) }
+            let id = if main.is_empty() { at.clone() } else if leaf_of(main) == ".git" { folder_of(main) } else { main }
+            return Project { id, root: dir.clone(), top: at.clone(), git }
+        }
+        if at == "/" { break }
+        at = folder_of(at)
+    }
+    Project { id: dir.clone(), root: dir.clone(), top: dir.clone(), git: "" }
+}
+
+/// The branch that is checked out. Empty without a repository, and while no branch is.
+pub fn branch_of(p: Project) -> str needs { std.sys.Fs } {
+    if p.git.is_empty() { return "" }
+    let head = git_file("${p.git}/HEAD")
+    let mark = "ref: refs/heads/"
+    // A newer kind of repository keeps its branches elsewhere, and has this in their place.
+    if !head.starts_with(mark) || head == "$mark.invalid" { "" } else { head[mark.len()..].clone() }
+}
+
+/// The longest git may take, and the most it may say.
+priv const GIT_NS: u64 = 120_000_000_000
+priv const GIT_MOST: u64 = 256_000_000
+
+/// Variables that would send git somewhere else, or have it start something. A hook of git can have started ocb.
+priv const GIT_STRAYS: [str; 14] = [
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
+    "GIT_NAMESPACE", "GIT_EXTERNAL_DIFF", "GIT_DIFF_OPTS", "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
+]
+
+/// `PATH=…` without entries that are no whole paths, which would have a program of the project run in place of git's.
+/// Nothing when there are none.
+pub fn whole_path(env: std.sys.EnvMap) -> Vec<str> {
+    let path = env.get("PATH") ?? return []
+    let good = [p.clone() for p in path.split(":") if p.starts_with("/")]
+    let out = std.text.join(good, ":")
+    if out == path { [] } else { ["PATH=${if out.is_empty() { "/usr/bin:/bin" } else { out }}"] }
+}
+
+/// Runs git in `dir`: how it ended, what it printed and what it complained about. `input` is given to it, and `env` are
+/// variables such as `NAME=value`. 127 when there is no git, and 129 when it said more than `most` bytes: then the
+/// first of them are here.
+///
+/// It asks nobody anything, and takes no lock that it can do without.
+pub fn git_with(dir: str, args: Vec<str>, input: [u8], env: Vec<str>, most: u64 = GIT_MOST) -> (u64, std.bytes.Bytes, str) needs { Io } {
+    let words: Vec<str> = []
+    for name in GIT_STRAYS { words.push("-u"); words.push(name.clone()) }
+    for w in ["GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C"] { words.push(w.clone()) }
+    words.append_cloned(env)
+    // Through a file: git may answer before it has read everything, and then both would wait for each other.
+    let file = ""
+    if input.len() > 0 {
+        let (pid, seed) = std.sys.Fs.temp_seed("git")
+        file = "/tmp/ocb-git-$pid-$seed"
+        let kept: Result<(), std.sys.IoError> = try write_new(file, input)
+        if kept is .Err(e) { return (128, std.bytes.Bytes.new(), io_text(e)) }
+        for w in ["/bin/sh", "-c", "f=$$1; shift; exec \"$$@\" < \"$$f\"", "sh", file.clone()] { words.push(w.clone()) }
+    }
+    defer { if !file.is_empty() { remove_quiet(file) } }
+    words.push("git")
+    words.push("-C")
+    words.push(dir.clone())
+    words.append_cloned(args)
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = words
+    cmd.timeout_ns = GIT_NS
+    let done: Result<std.sys.BytesOutput, std.sys.IoError> = try std.sys.run_bytes(cmd, most)
+    match move done {
+        .Ok(o) => {
+            let code: u64 = match o.status { .Code { code } => code.to_u64(), _ => 128 }
+            if o.timed_out { return (128, std.bytes.Bytes.new(), "git took too long") }
+            if o.truncated { code = 129 }
+            let std.sys.BytesOutput { stdout, stderr, .. } = move o
+            if code == 129 { return (code, std.bytes.Bytes.from_vec(stdout), "git said more than can be read") }
+            (code, std.bytes.Bytes.from_vec(stdout), std.text.from_utf8_lossy(stderr.view_of()).trim().clone())
+        },
+        .Err(e) => (128, std.bytes.Bytes.new(), io_text(e)),
+    }
+}
+
+/// Writes a file that was not there and that only this user can read.
+priv fn write_new(path: str, text: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}

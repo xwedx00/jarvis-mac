@@ -1,0 +1,22 @@
+# What is different from ocb
+
+Taken from https://github.com/DanielOu1208/ocb, commit e74da8054840bad4ebf21724f10aae27fe0c1462 (MIT, see LICENSE): the folder `engine/`
+without its tests and without `run.blood`, and `json.blood`. `support.blood` holds the few helpers of the other files that the
+engine calls. The terminal screen isn't here.
+
+For Blood 0.0.28:
+- `index.blood`, `search.blood`: `walk` gives paths as `OsPath` now. `next_entry` turns them into texts.
+- `agents.blood`: `run_title` came from `run.blood`.
+
+Ours, all behind `Setup.helm` (without one the engine behaves as before):
+- `helm.blood` is new: the line for the one model, holding sessions, the system text and tools of a session, and tools that
+  the program around the engine carries out.
+- `core.blood`: `Setup.helm`; `Slot.halt`, which ends only the reply that is coming in; shorter waits before a retry.
+- `core_listen.blood`: a request waits in `Hub.enter` for the model. A cut reply is dropped and asked for again. A model on this computer
+  gets one more try after a failure instead of ten.
+- `core_turn.blood`: `model_call` takes the system text and the tools of the session's profile.
+- `core_tools.blood`: a call waits while its session is held.
+- `core_settings.blood`, `toolbox.blood`: the tools of `Maker.Host`.
+- `core_allow.blood`: what `jarvis.never_free` names is asked about even when it was allowed for good.
+- `jobs.blood`: what a command leaves behind in its process group ends with it.
+- `session_api.blood`: `POST /api/session/ID/cut`.

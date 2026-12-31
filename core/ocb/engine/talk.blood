@@ -1,0 +1,96 @@
+namespace engine
+
+// The engine for commands without a screen: either only its answers, with nothing started, or all of it.
+
+/// Runs `act` with an engine that starts nothing: no server, no plugin and no list of models. It is for looking
+/// things up and for changing what is saved.
+pub fn with_quiet(setup: Setup, act: (Hub) -> ()) needs { Io } {
+    make_log_dirs(setup.place.data) ?? ()
+    provide { Parts.Live } {
+        let slots: Vec<Slot> = []
+        for _ in 0..MAX_RUNS { slots.push(Slot { stop: std.sync.Atomic.new(false), halt: std.sync.Atomic.new(false), bell: std.sync.Semaphore.new(0) }) }
+        let settings = settings_now(setup.place, setup.env)
+        let state = std.sync.Mutex.new(State { providers: with_custom(Parts.providers(setup.env, setup.auth_file), settings, setup.env), settings })
+        defer { let _ = std.sync.Mutex.into_inner(move state) }
+        let jobs = std.sync.Channel.new<Job>(0)
+        defer std.sync.Channel.release(move jobs)
+        let calls = std.sync.Channel.new<Call>(0)
+        defer std.sync.Channel.release(move calls)
+        let out = std.sync.Channel.new<Out>(0)
+        defer std.sync.Channel.release(move out)
+        let seq = std.sync.Atomic.new(now_ms())
+        let quit = std.sync.Atomic.new(false)
+        let pause = std.sync.Semaphore.new(0)
+        act(Hub { setup, pace: Pace {}, state, jobs, slots, calls, out, seq, quit, pause })
+    }
+}
+
+/// Asks such an engine something. What it would start for that is not started.
+pub fn Hub.once(h: Hub, method: str, path: str, body: str = "") -> (u16, str) needs { Io } {
+    let todo: Vec<Job> = []
+    provide { Parts.Live } { h.answer(Call { number: 0, method: method.clone(), path: path.clone(), body: body.clone() }, mut todo) }
+}
+
+/// Loads the models of every provider that has a key, several at once.
+pub fn Hub.load_all_models(h: Hub) needs { Io } {
+    provide { Parts.Live } {
+        let names: Vec<str> = []
+        for j in h.missing_models() { if j is .Models { provider } { names.push(provider.clone()) } }
+        if names.is_empty() { return }
+        let _ = std.tasks.for_n_bounded(names.len(), 8, { i => h.load_models(names[i]) })
+    }
+}
+
+/// Takes the sign-in to an MCP server away. False when there is none, and nothing when there is no such server.
+pub fn Hub.forget_server(h: Hub, name: str) -> Option<bool> needs { Io } {
+    let all = h.state.with { mut s => s.settings.mcp.clone() }
+    let d = all[all.find_index({ m => m.name == name })?].clone()
+    let login = login_name("mcp", d.url)
+    if d.url.is_empty() || load_login(h.setup.place.data, login).is_none() { return .Some(false) }
+    drop_login(h.setup.place.data, login)
+    .Some(true)
+}
+
+/// The whole engine, for a command that has to wait for something it does.
+pub struct Talk {
+    calls: view std.sync.Channel<Call>
+    out: view std.sync.Channel<Out>
+    number: u64 = 0
+    /// What was said while an answer was awaited.
+    heard: Vec<str> = []
+}
+
+pub fn with_engine(setup: Setup, act: (mut Talk) -> ()) needs { Io } {
+    let calls = std.sync.Channel.new<Call>(0)
+    defer std.sync.Channel.release(move calls)
+    let out = std.sync.Channel.new<Out>(256)
+    defer std.sync.Channel.release(move out)
+    scope {
+        let engine = fork { run_engine(setup, calls, out) }
+        let t = Talk { calls, out }
+        act(mut t)
+        std.sync.Channel.close(calls)
+        std.tasks.Task.join_ok(move engine)
+    }
+}
+
+pub fn Talk.ask(mut t: Talk, method: str, path: str, body: str = "") -> (u16, str) {
+    t.number += 1
+    let _ = t.calls.send(Call { number: t.number, method: method.clone(), path: path.clone(), body: body.clone() })
+    while (try t.out.recv()) is .Ok(said) {
+        match said {
+            .Event { json } => t.heard.push(json.clone()),
+            .Reply { number, status, body: reply } => if number == t.number { return (status, reply.clone()) },
+        }
+    }
+    (503, "{\"message\":\"Interrupted\"}")
+}
+
+/// The next event, or nothing when none comes within `ms`.
+pub fn Talk.event(mut t: Talk, ms: u64) -> Option<str> {
+    if !t.heard.is_empty() { return .Some(std.Vec.remove(mut t.heard, 0) ?? return .None) }
+    match t.out.recv_timeout(ms * 1_000_000) {
+        .Ok(.Event { json }) => .Some(json.clone()),
+        _ => .None,
+    }
+}

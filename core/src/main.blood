@@ -1,0 +1,220 @@
+namespace jarvis
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, Kernel, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if !args.is_empty() && args[0] == "settings" { return settings_command(home_dir(""), args.slice(1, args.len())) }
+        let options = match read_options(args) {
+            .Ok(o) => o.clone(),
+            .Err(e) => { std.sys.Stdio.eprintln("jarvis: $e\n\n$HELP"); return 2 },
+        }
+        if options.version { out_line("jarvis $VERSION"); return 0 }
+        if options.help { std.sys.Stdio.eprintln(HELP); return 0 }
+        std.sys.Process.ignore_sigpipe()
+        match prepare(options) {
+            .Err(e) => { std.sys.Stdio.eprintln("jarvis: $e"); 1 },
+            .Ok(p) => if options.doctor { doctor(p.clone()) } else { run(options, p.clone()) },
+        }
+    }
+}
+
+/// What is known before anything runs.
+pub struct Prepared {
+    pub dir: str
+    pub home: str
+    pub token: str
+    pub screen: str
+    pub set: Settings
+    pub config: str
+}
+
+priv fn io_words(what: str, kind: std.sys.IoKind) -> str { "$what: ${kind.message()}" }
+
+/// Where all of this program's files lie.
+fn home_dir(given: str) -> str needs { World } {
+    let own = if given.is_empty() { std.sys.Env.var("JARVIS_HOME") ?? "" } else { given.clone() }
+    if own.is_empty() { "${std.sys.Env.var("HOME") ?? "."}/.jarvis" } else { own }
+}
+
+fn prepare(o: Options) -> Result<Prepared, str> needs { World } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return .Err("HOME isn't set") }
+    let dir = home_dir(o.home)
+    try {
+        make_private_dir(dir)?
+        dir = std.sys.Fs.resolve(dir)?
+        for d in ["agents", "agents/old", "memory", "memory/days", "skills", "ocb", "config", "config/opencode"] { make_private_dir("$dir/$d")? }
+        let token = read_or_empty("$dir/token").trim()
+        if token.len() < 32 {
+            token = std.text.to_hex(std.sys.Random.bytes(32) catch { _ => return .Err("the system gives no random numbers") })
+            write_private("$dir/token", token)?
+        }
+        let wrong: Vec<str> = []
+        let set = load_settings(dir, mut wrong)
+        for w in wrong { std.sys.Stdio.eprintln("jarvis: settings.json: $w") }
+        let workspace = if !o.workspace.is_empty() { o.workspace.clone() } else if !set.text("workspace").is_empty() { set.text("workspace") } else { "$home/Jarvis" }
+        std.sys.Fs.make_dir_all(workspace)?
+        let _ = set.merge("{\"workspace\":${q(std.sys.Fs.resolve(workspace)?)}}")
+        .Ok(Prepared { dir, home: std.sys.Fs.resolve(home)?, token, screen: find_screen(o.screen), set, config: read_or_empty("$dir/config.json") })
+    } catch { std.sys.IoError { kind, path } => .Err(io_words(if path.is_empty() { dir } else { path }, kind)) }
+}
+
+priv fn find_screen(given: str) -> str needs { World } {
+    if !given.is_empty() { return std.sys.Fs.resolve(given) ?? given.clone() }
+    let beside = std.path.parent(std.sys.Process.self_path() ?? "") ?? ""
+    for d in ["$beside/../screen", "$beside/screen"] { if std.sys.Fs.exists("$d/index.html") ?? false { return std.sys.Fs.resolve(d) ?? "" } }
+    ""
+}
+
+/// The words of a command from the settings of the engine.
+priv fn words_of(raw: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    try {
+        if std.json.Cursor.new(raw).opt_field(key)? is .Some(found) {
+            let list = found
+            while list.next_elem()? is .Some(w) { out.push(w.as_str()?) }
+        }
+    } catch { std.json.Bad { .. } => { return [] } }
+    out
+}
+
+fn keeper_of(o: Options, p: Prepared) -> Result<Keeper, str> {
+    let engine = field_raw(p.config, "engine") ?? "{}"
+    if !p.config.trim().is_empty() && !is_object(p.config) { return .Err("${p.dir}/config.json isn't valid JSON") }
+    let url = if !o.engine_url.is_empty() { o.engine_url.clone() } else { field_text(engine, "url") }
+    let addr = match engine_address(if url.is_empty() { "http://127.0.0.1:8080" } else { url }) { .Ok(a) => a, .Err(e) => { return .Err(e) } }
+    let command = if o.engine_url.is_empty() { words_of(engine, "command") } else { [] }
+    if command.is_empty() && url.is_empty() { return .Err("I don't know how to start the engine. Put its command into ${p.dir}/config.json:\n  {\"engine\": {\"command\": [\"/path/to/smol-server\", \"-m\", \"model.gguf\", \"--port\", \"8080\"], \"url\": \"http://127.0.0.1:8080\"}}\nor name one that runs with --engine-url.") }
+    let timeout = field_number(engine, "ready_timeout_s")
+    .Ok(Keeper { command, addr, url: if url.is_empty() { "http://127.0.0.1:8080" } else { url }, ready_timeout_ms: (if timeout == 0 { 120 } else { timeout }) * 1000 })
+}
+
+fn doctor(p: Prepared) -> u8 needs { World } {
+    let bad: u64 = 0
+    let lines: Vec<str> = ["Folder: ${p.dir}", "Workspace: ${p.set.text("workspace")}"]
+    lines.push(if p.screen.is_empty() { bad += 1; "MISSING  The screen. Start with --screen DIR, or put the folder `screen` beside the program." } else { "ok  Screen: ${p.screen}" })
+    match keeper_of(Options {}, p) {
+        .Err(e) => { bad += 1; lines.push("MISSING  $e") },
+        .Ok(k) => {
+            for w in k.command {
+                if !w.starts_with("/") { continue }
+                if std.sys.Fs.exists(w) ?? false { lines.push("ok  $w") } else { bad += 1; lines.push("MISSING  $w") }
+            }
+            if k.command.is_empty() { lines.push("ok  The engine is run by somebody else.") }
+        },
+    }
+    lines.push(if bad == 0 { "Everything is there." } else { "$bad missing." })
+    std.sys.Stdio.write_out(std.bytes.of_str("${std.text.join(lines, "\n")}\n")) ?? ()
+    if bad == 0 { 0 } else { 1 }
+}
+
+fn run(o: Options, p: Prepared) -> u8 needs { World, std.sys.Signals, std.tasks.Tasks } {
+    append_private("${p.dir}/.running.lock", "") ?? ()
+    let lock = std.sys.Fs.try_lock_path("${p.dir}/running") ?? .None
+    let .Some(held) = move lock else {
+        let port = number_of(read_or_empty("${p.dir}/port"))
+        let url = "http://127.0.0.1:$port/?t=${p.token}"
+        if o.print_url { std.sys.Stdio.write_out(std.bytes.of_str("$url\n")) ?? (); return 0 }
+        std.sys.Stdio.eprintln("jarvis: already running with ${p.dir}, on port $port")
+        return 1
+    }
+    defer std.sys.Fs.Lock.release(move held)
+    let keeper = match keeper_of(o, p) { .Ok(k) => k.clone(), .Err(e) => { std.sys.Stdio.eprintln("jarvis: $e"); return 1 } }
+    try {
+        let here = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), o.port.to_u16())
+        let listening = std.sys.Net.listen(here, std.sys.ListenOptions {}) catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("jarvis: port ${o.port}: ${kind.message()}"); return 1 } }
+        defer std.sys.Net.close_quiet(move listening)
+        std.sys.Net.set_nonblocking(listening, true)?
+        let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
+        defer std.sys.Signals.close(move watcher) ?? ()
+        write_private("${p.dir}/port", std.bytes.of_str("${o.port}\n"))?
+        write_private("${p.dir}/config/opencode/opencode.json", std.bytes.of_str(base_settings(keeper.url, p.set.text("model.effort"), p.set.number("engine.context"))))?
+        let poll = std.sys.Poll.open()?
+        std.sys.Poll.register(mut poll, std.os.Fd.borrow(listening).raw_fd(), std.sys.Token { raw: FROM_LISTENER << 32 }, std.sys.Interest.of(.Readable))?
+        if std.sys.Signals.poll_fd(watcher) is .Some(fd) { std.sys.Poll.register(mut poll, fd.raw_fd(), std.sys.Token { raw: FROM_SIGNAL << 32 }, std.sys.Interest.of(.Readable))? }
+        let bell = std.sys.Poller.waker(mut poll, std.sys.Token { raw: FROM_ENGINE << 32 })?
+        defer std.sys.Waker.release(move bell)
+        let calls = std.sync.Channel.new<engine.Call>(0)
+        defer std.sync.Channel.release(move calls)
+        let out = std.sync.Channel.new<engine.Out>(4096)
+        defer std.sync.Channel.release(move out)
+        let helm = engine.Helm.new()
+        defer engine.Helm.close(move helm)
+        let env = std.sys.Env.snapshot()
+        let setup = engine.Setup {
+            place: engine.Place { root: p.set.text("workspace"), home: p.home.clone(), data: "${p.dir}/ocb" },
+            env: env.set("XDG_CONFIG_HOME", "${p.dir}/config") ?? std.sys.EnvMap.empty(), auth_file: "${p.dir}/ocb/auth.json", auto: false, only: "jarvis", helm: .Some(helm),
+        }
+        scope {
+            let base = fork { engine.run_engine(setup, calls, out, .Some(bell)) }
+            let c = Core {
+                dir: p.dir.clone(), home: p.home.clone(), screen: p.screen.clone(), port: o.port, token: p.token.clone(), set: p.set.clone(),
+                events: Events.new(wall_ms()), poll, calls, out, helm, keeper,
+            }
+            c.end_old_processes()
+            c.load_agents() ?? ()
+            let url = "http://127.0.0.1:${o.port}/${if o.print_url { "?t=${p.token}" } else { "" }}"
+            out_line(if o.print_url { url } else { "Jarvis listens on $url. Its address with the token: jarvis --print-url" })
+            c.start_engine()
+            c.serve(listening, watcher) ?? ()
+            std.sync.Channel.close(calls)
+            std.tasks.Task.join_ok(move base)
+        }
+        0
+    } catch { std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("jarvis: ${io_words(path, kind)}"); 1 } }
+}
+
+const PING_MS: u64 = 15_000
+
+/// The loop that everything happens in.
+priv fn Core.serve(mut c: Core, listening: std.os.Fd, watcher: std.sys.SignalWatcher) needs { World, std.sys.Signals } fails { std.sys.IoError } {
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let pinged = now_ms()
+    let quit_at: u64 = 0
+    while true {
+        let _ = std.sys.Poll.wait(mut c.poll, mut ready, .Some(c.rest_ms() * 1_000_000))?
+        for k in 0..ready.len() {
+            let mark = ready[k].token.raw
+            let fd = (mark & 0xffff_ffff).to_i32()
+            match mark >> 32 {
+                1 => c.accept(std.os.Fd.borrow(listening).raw_fd()),
+                2 => {
+                    while (std.sys.Signals.try_recv(watcher) ?? .None) is .Some(_) {
+                        // A second signal doesn't wait for the engine to store anything.
+                        if c.quitting { c.kill_all() } else { c.quit(); quit_at = now_ms() }
+                    }
+                },
+                3 => c.on_conn(fd),
+                4 => {},
+                5 => c.on_probe(),
+                _ => {},
+            }
+        }
+        c.on_engine()
+        c.tend_engine()
+        c.think()
+        c.tell_engine()
+        c.tell_agents()
+        if now_ms() - pinged >= PING_MS { pinged = now_ms(); c.ping() }
+        c.send_fresh()
+        c.flush()
+        if c.quitting && c.keeper.is_gone() { break }
+        if c.quitting && now_ms() - quit_at > STORE_MS + 10_000 { c.kill_all(); break }
+    }
+}
+
+/// How long nothing has to be looked at when nothing arrives.
+priv fn Core.rest_ms(c: Core) -> u64 {
+    if c.keeper.part is .Starting | .Stopping || c.quitting { 50 } else { 1000 }
+}
+
+/// Ends everything in good order.
+priv fn Core.quit(mut c: Core) needs { World } {
+    c.quitting = true
+    c.stop_engine(false, "Jarvis ends")
+}
+
+priv fn Core.kill_all(mut c: Core) needs { World } {
+    for x in c.shells { let _ = signal_group(x.pid, KILL) }
+    c.keeper.kill()
+}

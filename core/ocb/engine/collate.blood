@@ -1,0 +1,48 @@
+namespace engine
+
+// The order in which OpenCode lists names for a model: that of JavaScript's `localeCompare`. Signs come before
+// digits, digits before letters, and capitals and accents only count between names that are the same without them.
+
+/// Signs of ASCII in that order.
+priv const SIGNS: str = "_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$$"
+
+/// Letters with an accent, and the ones they are sorted with.
+priv const ACCENTS: str = "àaáaâaãaäaåaçcèeéeêeëeìiíiîiïiñnòoóoôoõoöoùuúuûuüuýyÿyšsžzčcćcęeąałlńnśsźzżzřrěeůuőoűuğgışs"
+
+/// What a letter weighs: its place without an accent or as a small letter, and what is left of the difference.
+priv fn weight_of(c: u32) -> (u32, u32) {
+    if c <= ' ' || c == 0xA0 || c == 0x3000 { return (1, 0) }
+    if c < 128 {
+        let b = c.to_u8()
+        if std.text.is_ascii_digit(b) { return (100 + c, 0) }
+        if b >= 'a' && b <= 'z' { return (200 + 2 * (c - 'a'), 0) }
+        if b >= 'A' && b <= 'Z' { return (200 + 2 * (c - 'A'), 1) }
+        let i: u32 = 2
+        for s in SIGNS.chars() { if s == c { return (i, 0) }; i += 1 }
+        return (99, c)
+    }
+    // Capitals of Latin letters are 32 before the small ones.
+    let small = if c >= 0xC0 && c <= 0xDE && c != 0xD7 { c + 32 } else { c }
+    let (at, found): (u64, bool) = (0, false)
+    for a in ACCENTS.chars() {
+        if found { return (200 + 2 * (a - 'a'), 2 * small + (if small == c { 0 } else { 1 })) }
+        found = at % 2 == 0 && a == small
+        at += 1
+    }
+    (1_000 + c, 0)
+}
+
+/// Compares two names in that order.
+pub fn in_order(a: str, b: str) -> Ordering {
+    let (x, y) = (spelled(a), spelled(b))
+    for i in 0..std.num.min(x.len(), y.len()) { let o = x[i].0.cmp(y[i].0); if o != .Equal { return o } }
+    if x.len() != y.len() { return x.len().cmp(y.len()) }
+    for i in 0..x.len() { let o = x[i].1.cmp(y[i].1); if o != .Equal { return o } }
+    std.text.cmp(a, b)
+}
+
+priv fn spelled(text: str) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for c in text.chars() { if c == 'ß' { out.push((236, 9)); out.push((236, 9)) } else { out.push(weight_of(c)) } }
+    out
+}

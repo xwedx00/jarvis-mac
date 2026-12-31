@@ -1,0 +1,297 @@
+namespace engine
+
+// The files and folders of a project by name, for finding one to attach. The list is only made once
+// somebody looks for a file, by a task of its own, and can be searched while it is still growing.
+
+/// How old the list may get before a look at it has it made again.
+priv const INDEX_AGE_MS: u64 = 10_000
+/// The most files listed of a folder that is not a repository, as in OpenCode: it can be anything.
+priv const LOOSE_FILES: u64 = 100_000
+/// How often a first list that takes long is shown as far as it is.
+priv const INDEX_STEP_NS: u64 = 250_000_000
+
+/// Paths, a folder's ending in `/`. They stand in one text, so 50,000 of them are 2 MB of memory and
+/// not 50,000 pieces of it.
+pub struct PathList {
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    ends: Vec<u32> = []
+}
+
+pub fn PathList.add(mut l: PathList, path: str) {
+    l.text.push_str(path)
+    l.ends.push(l.text.len().to_u32())
+}
+
+pub fn PathList.len(l: PathList) -> u64 { l.ends.len() }
+
+pub fn PathList.path(l: PathList, i: u64) -> [u8] { l.text.view_of()[(if i == 0 { 0 } else { l.ends[i - 1].to_u64() })..l.ends[i].to_u64()] }
+
+/// What the engine keeps of it.
+pub struct FileIndex {
+    /// The folder the list is of, and the list, in the parts it came in.
+    root: str = ""
+    lists: Vec<PathList> = []
+    /// Goes up when another folder or a newer list takes the place of what was there.
+    edition: u64 = 0
+    scanning: bool = false
+    /// Whether it was ever finished, and when that was last.
+    whole: bool = false
+    ended: u64 = 0
+    /// Whether there are more files than are listed.
+    cut: bool = false
+}
+
+/// Takes the list of `root` out to be searched, and says whether a new one has to be made.
+fn FileIndex.take_out(mut x: FileIndex, root: str, now: u64) -> (Vec<PathList>, bool) {
+    if x.root != root { x = FileIndex { root: root.clone(), edition: x.edition + 1 } }
+    let due = !x.scanning && (!x.whole || now >= x.ended + INDEX_AGE_MS)
+    if due { x.scanning = true }
+    (std.mem.take(mut x.lists), due)
+}
+
+/// Puts the list back, unless there is a newer one by now.
+fn FileIndex.put_back(mut x: FileIndex, edition: u64, move lists: Vec<PathList>) {
+    if x.edition != edition { return }
+    lists.append_move(std.mem.take(mut x.lists))
+    x.lists = lists
+}
+
+/// Lets go of the list. Making it anew takes a tenth of a second for 50,000 files, and nobody needs it
+/// while the model works.
+fn FileIndex.forget(mut x: FileIndex) { x = FileIndex { edition: x.edition + 1 } }
+
+/// Whether a folder is in a repository.
+priv fn in_repository(root: str) -> bool needs { std.sys.Fs } {
+    let at = root.clone()
+    while true {
+        if std.sys.Fs.exists(std.path.join(at, ".git")) ?? false { return true }
+        if at == "/" || at.is_empty() { return false }
+        at = folder_of(at)
+    }
+    false
+}
+
+/// The folders in the home directory that macOS guards with a question for each program, as in
+/// OpenCode. Nobody who starts this at home wants to be asked about all of them.
+const GUARDED: [str; 9] = ["Music", "Pictures", "Movies", "Downloads", "Desktop", "Documents", "Public", "Applications", "Library"]
+
+/// How a folder is walked: hidden files too, but not what `.gitignore` names, nor `.git`. Links are not
+/// followed, so one that leads outside or in a circle does no harm.
+priv fn index_walk(root: str, home: str, config: str) -> walk.Walk needs { std.sys.Fs } {
+    let o = walk.Options.new([std.path.OsPath.from_str(root)])
+    o.hidden = true
+    o.sorted = false
+    o.global_ignore = walk.resolve_global_ignore(home, config)
+    if is_home(root, home) && std.os.target() is .MacOs { for g in GUARDED { o.excludes.push(walk.Glob.parse("/$g")) } }
+    walk.Walk.new(o)
+}
+
+priv fn is_home(root: str, home: str) -> bool needs { std.sys.Fs } { !home.is_empty() && (std.sys.Fs.resolve(home) ?? home.clone()) == root }
+
+/// Lists the files below `root` and the folders that hold them. `step` is given what was found from time
+/// to time and answers whether to go on. Returns the rest, and whether the end was reached.
+pub fn list_files(root: str, home: str, config: str, step: (mut PathList) -> bool) -> (PathList, bool) needs { std.sys.Fs } {
+    let most = if in_repository(root) && !is_home(root, home) { std.u64.MAX } else { LOOSE_FILES }
+    let w = index_walk(root, home, config)
+    let out = PathList {}
+    // Folders seen since the last file. Those the next one is not in hold none.
+    let waiting: Vec<str> = []
+    let files: u64 = 0
+    let seen: u64 = 0
+    while next_entry(mut w) is .Some(e) {
+        seen += 1
+        if seen % 256 == 0 && !step(mut out) { return (out, false) }
+        if e.kind is .Dir { waiting.push("${e.rel}/"); continue }
+        if !(e.kind is .File) { continue }
+        if files == most { return (out, false) }
+        files += 1
+        for f in waiting { if e.rel.starts_with(f) { out.add(f) } }
+        waiting.clear()
+        out.add(e.rel)
+    }
+    (out, true)
+}
+
+/// Makes the list of `root` anew. What was found is there to be searched before the end when there was no
+/// list yet, and the screen is told whenever it should look again.
+@cold
+pub fn Hub.index_files(h: Hub, root: str, edition: u64) needs { Io, Parts } {
+    let first = h.state.with { mut s => !s.files.whole }
+    let told = std.sys.Clock.now()
+    let config = h.setup.env.get("XDG_CONFIG_HOME") ?? ""
+    let (rest, all) = list_files(root, h.setup.place.home, config, { mut found =>
+        if raised(h.quit) { return false }
+        let now = std.sys.Clock.now()
+        if !first || now - told < INDEX_STEP_NS || found.len() == 0 { return true }
+        told = now
+        let part = std.mem.replace(mut found, PathList {})
+        let wanted = h.state.with { mut s => s.files.grow(edition, part) }
+        if wanted { h.index_grew(root) }
+        wanted
+    })
+    if raised(h.quit) { return }
+    let now = now_ms()
+    if h.state.with({ mut s => s.files.finish(edition, rest, !all, now) }) { h.index_grew(root) }
+}
+
+fn Hub.index_grew(h: Hub, root: str) needs { std.sys.Clock, Parts } { h.emit("fs.indexed", root, "", "{}") }
+
+/// Adds what was found so far. False when another folder's list is wanted by now.
+fn FileIndex.grow(mut x: FileIndex, edition: u64, part: PathList) -> bool {
+    if x.edition != edition { return false }
+    x.lists.push(part.clone())
+    true
+}
+
+/// Notes the end of a look. True when there is something new to see.
+fn FileIndex.finish(mut x: FileIndex, edition: u64, rest: PathList, cut: bool, now: u64) -> bool {
+    if x.edition != edition { return false }
+    let first = !x.whole
+    x.scanning = false
+    x.whole = true
+    x.ended = now
+    x.cut = cut
+    if first {
+        x.lists.push(rest.clone())
+        return true
+    }
+    if x.lists.len() == 1 && x.lists[0].text.view_of() == rest.text.view_of() { return false }
+    x.lists = [rest.clone()]
+    x.edition += 1
+    true
+}
+
+// --- Searching ---
+
+/// Letters with a mark on them, from U+00C0 on, as the letters below the marks. A name typed with one
+/// key and a name saved by the Finder write the same letter in different ways.
+priv const BARE_LETTERS: str = "aaaaaa?ceeeeiiii?nooooo??uuuuy??aaaaaa?ceeeeiiii?nooooo??uuuuy?yaaaaaaccccccccdd??eeeeeeeeeegggggggghh??iiiiiiiii???jjkk?llllll????nnnnnn???oooooo??rrrrrrsssssssstttt??uuuuuuuuuuuuwwyyyzzzzzz?"
+
+/// A name as it is compared: small letters, without marks on them.
+priv fn push_folded(mut out: std.bytes.Bytes, d: [u8]) {
+    if std.bytes.find_non_ascii(d, 0, d.len()) == d.len() {
+        for b in d { out.push_byte(std.text.ascii_lower(b)) }
+        return
+    }
+    for c in std.text.from_utf8_lossy(d).chars() {
+        if c < 128 { out.push_byte(std.text.ascii_lower(c.to_u8())); continue }
+        // The marks by themselves.
+        if c >= 0x300 && c < 0x370 { continue }
+        let bare: u8 = if c >= 0xC0 && c < 0x180 { BARE_LETTERS.byte((c - 0xC0).to_u64()) } else { '?' }
+        if bare != '?' { out.push_byte(bare) } else { out.push_str(std.text.from_scalar(c)) }
+    }
+}
+
+/// Whether a word of a name begins at `at`: after a sign, or with a capital after a small letter.
+/// `plain` is the name before it was folded, when it is as long.
+priv fn begins_word(d: [u8], plain: [u8], at: u64) -> bool {
+    if at == 0 { return true }
+    if d[at - 1] is '/' | '_' | '-' | '.' | ' ' | '@' { return true }
+    plain.len() == d.len() && plain[at] >= 'A' && plain[at] <= 'Z' && !(plain[at - 1] >= 'A' && plain[at - 1] <= 'Z')
+}
+
+/// How well the letters of `q` lie in `d` when they are there in this order but not next to each other,
+/// higher is better: few pieces, that begin words, with little between them.
+priv fn scattered(d: [u8], plain: [u8], q: [u8], from: u64) -> Option<i64> {
+    let at = from
+    for c in q {
+        at = std.bytes.find_byte(d, at, d.len(), c)
+        if at == d.len() { return .None }
+        at += 1
+    }
+    // Back from the end, for the shortest stretch that ends there.
+    let start = at
+    let k = q.len()
+    while k > 0 {
+        start -= 1
+        if d[start] == q[k - 1] { k -= 1 }
+    }
+    let score: i64 = 0
+    let last = start
+    let i = start
+    for n in 0..q.len() {
+        if n > 0 && d[last + 1] == q[n] { i = last + 1 } else {
+            i = std.bytes.find_byte(d, if n == 0 { start } else { last + 1 }, d.len(), q[n])
+            score -= if begins_word(d, plain, i) { 10 } else { 40 }
+        }
+        last = i
+    }
+    .Some(score - (at - start - q.len()).to_i64())
+}
+
+/// How well a path fits what is looked for, higher is better, or `None` when it does not. A name counts
+/// for more than the folders before it, a beginning for more than a middle, and a short path for more
+/// than a long one. `d` and `q` are folded.
+priv fn path_score(d: [u8], plain: [u8], q: [u8]) -> Option<i64> {
+    let long = std.num.min(d.len(), 900).to_i64()
+    let body = if d.ends_with("/") { d.len() - 1 } else { d.len() }
+    let name = if std.bytes.rfind_byte(d[..body], '/') is .Some(i) { i + 1 } else { 0 }
+    let at = std.bytes.find(d, name, d.len(), q)
+    // A later place in the name can be the beginning of a word.
+    while at < d.len() && at > name && !begins_word(d, plain, at) {
+        let next = std.bytes.find(d, at + 1, d.len(), q)
+        if next == d.len() { break }
+        at = next
+    }
+    if at < d.len() {
+        let end = at + q.len()
+        let whole = at == name && (end >= body || d[end] == '.')
+        return .Some((if whole { 9_000 } else if at == name { 8_000 } else if begins_word(d, plain, at) { 7_000 } else { 6_000 }) - long)
+    }
+    at = std.bytes.find(d, 0, d.len(), q)
+    if at < d.len() {
+        // With a `/` in it, more than a name is meant.
+        let deep = std.bytes.find_byte(q, 0, q.len(), '/') < q.len()
+        return .Some((if at == 0 && deep { 8_500 } else if at == 0 || d[at - 1] == '/' { 6_500 } else { 5_000 }) - long)
+    }
+    if scattered(d, plain, q, name) is .Some(s) { return .Some(3_000 + std.num.max(s, -1_900) - long) }
+    if scattered(d, plain, q, 0) is .Some(s) { return .Some(1_000 + std.num.max(s, -1_900) - long) }
+    .None
+}
+
+/// The order for a look at everything: what is nearest to the top first, and hidden things after others.
+priv fn bare_score(d: [u8]) -> i64 {
+    let deep = std.bytes.count_byte(d[..if d.ends_with("/") { d.len() - 1 } else { d.len() }], '/').to_i64()
+    let hidden: i64 = if d.starts_with(".") || std.bytes.find(d, 0, d.len(), b"/.") < d.len() { 1 } else { 0 }
+    0 - 2 * deep - hidden
+}
+
+/// Files, folders, or both.
+@derive(Copy, Eq, Show)
+pub enum PathSort { Any, File, Folder }
+
+/// The paths that fit `query` best, the best first.
+pub fn find_paths(lists: Vec<PathList>, query: str, sort: PathSort, most: u64) -> Vec<str> {
+    let q = std.bytes.Bytes.new()
+    push_folded(mut q, query)
+    let best: Vec<(i64, str)> = []
+    let d = std.bytes.Bytes.new()
+    for l in lists {
+        for i in 0..l.len() {
+            let plain = l.path(i)
+            if sort != .Any && plain.ends_with("/") != (sort == .Folder) { continue }
+            let score: i64 = 0
+            if q.is_empty() { score = bare_score(plain) } else {
+                d.clear()
+                push_folded(mut d, plain)
+                score = path_score(d.view_of(), plain, q.view_of()) ?? continue
+            }
+            if best.len() == most && score < best[most - 1].0 { continue }
+            let path = std.text.from_utf8_lossy(plain)
+            let at = best.len()
+            while at > 0 && (best[at - 1].0 < score || (best[at - 1].0 == score && std.text.cmp(path, best[at - 1].1) == .Less)) { at -= 1 }
+            if at == most { continue }
+            best.insert(at, (score, path)) ?? ()
+            best.truncate(most)
+        }
+    }
+    [b.1.clone() for b in best]
+}
+
+/// An entry of a walk, with its paths as texts.
+struct Walked { pub path: str, pub rel: str, pub name: str, pub kind: std.sys.FileKind }
+
+fn next_entry(mut w: walk.Walk) -> Option<Walked> needs { std.sys.Fs } {
+    let .Some(e) = w.next() else { return .None }
+    .Some(Walked { path: e.path.to_str_lossy(), rel: e.rel.to_str_lossy(), name: e.name.to_str_lossy(), kind: e.kind })
+}

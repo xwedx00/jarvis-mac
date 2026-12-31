@@ -1,0 +1,260 @@
+namespace engine
+
+// The tool that reads a web page. curl brings it, one address at a time: every place that a page sends us on to is
+// looked at first, and against the rules that forbid something.
+
+const WEBFETCH: str = "webfetch"
+const WEBFETCH_ABOUT: str = "Fetch content from an HTTP or HTTPS URL and return it as text, markdown, or HTML. Markdown is the default.\n\nUse a more targeted tool when one is available. This tool is read-only. Large text results may be replaced with a preview while the complete output is retained in managed storage."
+const WEBFETCH_SCHEMA: str = r#"{"type":"object","properties":{"url":{"type":"string","description":"The HTTP or HTTPS URL to fetch content from"},"format":{"type":"string","enum":["text","markdown","html"],"description":"The format to return the content in. Defaults to markdown."},"timeout":{"type":"number","exclusiveMinimum":0,"maximum":120,"description":"Optional timeout in seconds (maximum: 120)"}},"required":["url"],"additionalProperties":false}"#
+
+priv const PAGE_BYTES: u64 = 5_242_880
+priv const PAGE_SECONDS: f64 = 30.0
+priv const PAGE_SECONDS_MOST: f64 = 120.0
+priv const REDIRECTS: u64 = 10
+/// What a tool says when it has nothing to say, as the model reads it in OpenCode.
+const NO_TOOL_OUTPUT: str = "(no tool output)"
+
+// --- Addresses ---
+
+/// Reads an address as a browser does, and gives it as it is asked for, without what follows a `#`. With `base` it can be
+/// a part of one, as in a redirect. Only http and https, and no name or password. A name in other letters than
+/// ASCII is refused.
+pub fn web_address(text: str, base: str = "") -> Option<str> {
+    let s = web_letters(text)
+    let cut = s.find("#") ?? s.len()
+    s = s[..cut].clone()
+    let low = ocb.lower(s[..std.num.min(8, s.floor_char_boundary(std.num.min(8, s.len())))])
+    let scheme = if low.starts_with("https:") { "https" } else if low.starts_with("http:") { "http" } else { "" }
+    if scheme.is_empty() {
+        // Another scheme, or a part of an address.
+        let colon = s.find(":") ?? s.len()
+        if base.is_empty() || (colon < s.len() && is_scheme(s[..colon])) { return .None }
+        return web_joined(base, s)
+    }
+    let rest = s[scheme.len() + 1..].clone().replace("\\", "/")
+    let from: u64 = 0
+    while from < rest.len() && rest.byte(from) == '/' { from += 1 }
+    // `https:page` is a part of an address with the same scheme.
+    if from < 2 && !base.is_empty() && base.starts_with("$scheme:") { return web_joined(base, rest) }
+    let end = from
+    while end < rest.len() && !(rest.byte(end) == '/' || rest.byte(end) == '?') { end += 1 }
+    let host = web_host(rest[from..end], if scheme == "https" { "443" } else { "80" })?
+    .Some("$scheme://$host${web_path(rest[end..])}")
+}
+
+/// Leaves out what a browser does not see: blanks and control characters at the ends, and tabs and line breaks anywhere.
+priv fn web_letters(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(text) { if !(c == '\t' || c == '\n' || c == '\r') { out.push_byte(c) } }
+    let (from, end): (u64, u64) = (0, out.len())
+    while from < end && out.byte(from) <= ' ' { from += 1 }
+    while end > from && out.byte(end - 1) <= ' ' { end -= 1 }
+    std.text.from_utf8_lossy(out.view_of()[from..end])
+}
+
+/// Whether this is what stands before the colon of an address.
+priv fn is_scheme(s: str) -> bool {
+    if s.is_empty() || !is_letter(s.byte(0)) { return false }
+    for c in std.bytes.of_str(s) { if !(is_letter(c) || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') { return false } }
+    true
+}
+
+/// A part of an address, put together with the one it stands on.
+priv fn web_joined(base: str, said: str) -> Option<str> {
+    let part = said.replace("\\", "/")
+    let scheme = base[..base.find(":") ?? 0].clone()
+    if part.starts_with("//") { return web_address("$scheme:$part") }
+    let start = scheme.len() + 3
+    let path_at = base.find_from("/", start) ?? base.len()
+    let site = base[..path_at].clone()
+    let path = base[path_at..base.find_from("?", path_at) ?? base.len()].clone()
+    if part.is_empty() { return .Some(base.clone()) }
+    if part.starts_with("/") { return .Some("$site${web_path(part)}") }
+    if part.starts_with("?") { return .Some("$site${web_path("$path$part")}") }
+    .Some("$site${web_path("${path[..(path.rfind("/") ?? 0) + 1]}$part")}")
+}
+
+/// The host and the port of an address, in the only way to write them. Nothing when it has a name or a password.
+priv fn web_host(text: str, usual: str) -> Option<str> {
+    if text.contains("@") { return .None }
+    let (host, port) = (text.clone(), "")
+    let colon = text.rfind(":") ?? text.len()
+    if colon < text.len() && !text[colon..].contains("]") { host = text[..colon].clone(); port = text[colon + 1..].clone() }
+    if !port.is_empty() {
+        let n = std.num.parse_u64(port) ?? return .None
+        if n > 65_535 { return .None }
+        port = "$n"
+    }
+    host = ocb.lower(decoded(host.replace("+", "%2B")))
+    if host.is_empty() { return .None }
+    let numbers = host.starts_with("[")
+    if numbers && !host.ends_with("]") { return .None }
+    for c in std.bytes.of_str(host) {
+        let fine = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || (numbers && (c == ':' || c == '[' || c == ']'))
+        if !fine { return .None }
+    }
+    if !numbers { host = plain_ipv4(host)? }
+    .Some(if port.is_empty() || port == usual { host } else { "$host:$port" })
+}
+
+/// `127.1`, `0x7f000001` and the like as `127.0.0.1`. Other names stay as they are. Nothing for numbers that are no address.
+priv fn plain_ipv4(host: str) -> Option<str> {
+    let parts = [p.clone() for p in (if host.ends_with(".") { host[..host.len() - 1].clone() } else { host }).split(".")]
+    let last = parts[parts.len() - 1].clone()
+    if last.is_empty() || (web_number(last).is_none() && last.count("0") + [c for c in std.bytes.of_str(last) if c >= '1' && c <= '9'].len() != last.len()) { return .Some(host.clone()) }
+    if parts.len() > 4 { return .None }
+    let value: u64 = 0
+    for i in 0..parts.len() {
+        let n = web_number(parts[i])?
+        let left = 4 - i
+        // The last number fills all the places that are left.
+        if i + 1 == parts.len() { if n >= 1u64 << (8 * left) { return .None }; value += n } else { if n > 255 { return .None }; value += n << (8 * (left - 1)) }
+    }
+    .Some("${value >> 24}.${(value >> 16) & 255}.${(value >> 8) & 255}.${value & 255}")
+}
+
+/// A number with `0x` before it is hexadecimal, and one with `0` octal.
+priv fn web_number(s: str) -> Option<u64> {
+    let (base, from): (u64, u64) = if s.starts_with("0x") { (16, 2) } else if s.len() > 1 && s.starts_with("0") { (8, 1) } else { (10, 0) }
+    if s.is_empty() || s.len() > from + 12 { return .None }
+    let n: u64 = 0
+    for c in std.bytes.of_str(s[from..]) {
+        let d = hex_digit(c).to_u64()
+        if d >= base { return .None }
+        n = n * base + d
+    }
+    .Some(n)
+}
+
+/// A path with its query: without `.` and `..`, and with what cannot stand in an address written with `%`.
+priv fn web_path(text: str) -> str {
+    let mark = text.find("?") ?? text.len()
+    let parts: Vec<str> = []
+    let path = text[..mark].clone()
+    let pieces = [p.clone() for p in path.split("/")]
+    for i in 1..pieces.len() {
+        let p = ocb.lower(pieces[i]).replace("%2e", ".")
+        let last = i + 1 == pieces.len()
+        if p == ".." { let _ = parts.pop() ?? ""; if last { parts.push("") } } else if p == "." { if last { parts.push("") } } else { parts.push(web_quoted(pieces[i], false)) }
+    }
+    "/${std.text.join(parts, "/")}${if mark < text.len() { web_quoted(text[mark..].clone(), true) } else { "" }}"
+}
+
+priv fn web_quoted(s: str, query: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(s) {
+        let odd = c <= ' ' || c >= 0x7F || c == '"' || c == '<' || c == '>' || c == '\\' || (!query && (c == '`' || c == '{' || c == '}' || c == '^')) || (query && c == '\'')
+        if odd { out.push_str("%${std.text.ascii_upper_str(std.text.to_hex([c]))}") } else { out.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// What a page wants of the rules. It counts where the address really leads: `/public/../secret` is what a rule says
+/// about `/secret`. One that forbids it as it is written, or asks, holds as well.
+pub fn web_want(url: str) -> Want {
+    let names = web_names(url)
+    if names.len() == 1 { return Want { action: WEBFETCH, on: [names] } }
+    let real = names.slice(1, names.len())
+    // The person is shown what the model wrote, unless that hides where it leads.
+    Want { action: WEBFETCH, on: [real], also: [[names[0].clone()]] }
+}
+
+/// The names that rules can call an address by: as the model wrote it, as it is asked for, and without the dot that a
+/// host may end in.
+pub fn web_names(url: str) -> Vec<str> {
+    let out: Vec<str> = [url[..url.find("#") ?? url.len()].clone()]
+    let .Some(real) = web_address(url) else { return out }
+    let from = (real.find("://") ?? 0) + 3
+    let end = real.find_from("/", from) ?? real.len()
+    let host = real[from..end].clone()
+    for name in [real.clone(), if host.ends_with(".") { "${real[..end - 1]}${real[end..]}" } else { real.clone() }] { if !out.contains(name) { out.push(name.clone()) } }
+    out
+}
+
+// --- Fetching ---
+
+/// Why there is no page. The model is only told that there is none, as in OpenCode.
+@derive(Copy)
+priv struct NoPage { challenged: bool = false }
+
+priv struct GotPage { body: std.bytes.Bytes, kind: str }
+
+priv fn accepts(format: str) -> str {
+    match format {
+        "text" => "text/plain;q=1.0, text/markdown;q=0.9, text/html;q=0.8, */*;q=0.1",
+        "html" => "text/html;q=1.0, application/xhtml+xml;q=0.9, text/plain;q=0.8, text/markdown;q=0.7, */*;q=0.1",
+        _ => "text/markdown;q=1.0, text/x-markdown;q=0.9, text/plain;q=0.8, text/html;q=0.7, */*;q=0.1",
+    }
+}
+
+/// Whether a page of this kind is a text.
+priv fn is_page_text(kind: str) -> bool {
+    kind.is_empty() || kind.starts_with("text/") || kind.ends_with("+json") || kind.ends_with("+xml") || kind is "application/json" | "application/xml" | "application/javascript" | "application/x-javascript"
+}
+
+/// Gets a page, from wherever it is sent on to. `may` says whether an address is not forbidden.
+priv fn get_page(url: str, format: str, who: str, over: () -> bool, may: (str) -> bool) -> GotPage needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { NoPage } {
+    let at = url.clone()
+    for hop in 0..REDIRECTS + 1 {
+        let head = HttpHead {}
+        let body = std.bytes.Bytes.new()
+        let ask = HttpAsk { url: at.clone(), headers: ["User-Agent: $who", "Accept: ${accepts(format)}", "Accept-Language: en-US,en;q=0.9"], squeeze: true, open: true, who: "The page" }
+        let end = http_follow(move ask, { => over() }, { => HTTP_POLL_NS }) { h, bytes =>
+            head = HttpHead { status: h.status, fields: h.fields.clone() }
+            let goes_on = h.status == 200 || (h.status > 200 && h.status < 300)
+            // Of a page that is of no use, or too large, no more is fetched.
+            if !goes_on || (std.num.parse_u64(h.get("content-length")) ?? 0) > PAGE_BYTES { return false }
+            body.push_bytes(bytes)
+            body.len() <= PAGE_BYTES
+        }
+        if head.status is 301 | 302 | 303 | 307 | 308 && !head.get("location").is_empty() {
+            if hop == REDIRECTS { fail NoPage {} }
+            at = web_address(head.get("location"), at) ?? fail NoPage {}
+            if !may(at) { fail NoPage {} }
+            continue
+        }
+        if head.status == 403 && head.get("cf-mitigated") == "challenge" { fail NoPage { challenged: true } }
+        if !(end is .Whole) || head.status < 200 || head.status > 299 || head.status == 204 { fail NoPage {} }
+        let kind = head.get("content-type")
+        if !is_page_text(ocb.lower(kind[..kind.find(";") ?? kind.len()].trim())) { fail NoPage {} }
+        return GotPage { body, kind }
+    }
+    fail NoPage {}
+}
+
+/// What is wrong with the arguments of a call, in OpenCode's words.
+pub fn wrong_argument(tool: str, what: str, args: std.json.Value) -> Ended { Ended.failed("tool.execution", wrong_text(tool, ["- $what"], args)) }
+
+/// Whether no rule forbids an address. A page is not asked about where it sends us on to, as in OpenCode.
+priv fn may_fetch(rules: Vec<Rule>, url: str) -> bool { word_on(rules, web_want(url)) != .Some(.Deny) }
+
+fn Hub.run_webfetch(h: Hub, r: Run, m: Saved, args: std.json.Value) -> Ended needs { Io } {
+    let .Some(url) = arg_text(args, "url") else { return wrong_argument(WEBFETCH, if args.get_view("url").is_some() { "url: Expected string" } else { "url: Missing key" }, args) }
+    let format = arg_text(args, "format") ?? "markdown"
+    if !(format is "text" | "markdown" | "html") { return wrong_argument(WEBFETCH, "format: Expected \"text\" | \"markdown\" | \"html\"", args) }
+    let seconds = PAGE_SECONDS
+    if args.get_view("timeout") is .Some(t) {
+        seconds = t.as_f64() ?? return wrong_argument(WEBFETCH, "timeout: Expected number", args)
+        if seconds <= 0.0 { return wrong_argument(WEBFETCH, "timeout: Expected a value greater than 0", args) }
+        if seconds > PAGE_SECONDS_MOST { return wrong_argument(WEBFETCH, "timeout: Expected a value less than or equal to 120", args) }
+    }
+    let none = Ended.failed("unknown", "Unable to fetch $url")
+    let address = web_address(url) ?? return none
+    let rules = h.rules_for(r.place.root, m.agent)
+    // A test never leaves this computer.
+    let kept_in = !(h.setup.env.get(STAND_IN_URL) ?? "").is_empty()
+    if kept_in && !http_is_local(address) { return none }
+    let until = std.sys.Clock.now() + (seconds * 1_000_000_000.0).to_u64()
+    let who = "ocb/${ocb.VERSION}"
+    let got: Result<GotPage, NoPage> = try get_page(address, format, "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; $who", { => h.slots[r.slot].stopped() || std.sys.Clock.now() > until }, { to => may_fetch(rules, to) && (!kept_in || http_is_local(to)) })
+    // Some sites want proof of a person from whoever looks like a browser, and none from a program that says what it is.
+    if got is .Err(e) && e.challenged { got = try get_page(address, format, who, { => h.slots[r.slot].stopped() || std.sys.Clock.now() > until }, { to => may_fetch(rules, to) && (!kept_in || http_is_local(to)) }) }
+    if h.slots[r.slot].stopped() { return Ended.stopped(INTERRUPTED) }
+    let .Ok(page) = got else { return none }
+    let d = page.body.view_of()
+    let text = std.text.from_utf8_lossy(if std.bytes.starts_with(d, b"\xEF\xBB\xBF") { d[3..] } else { d })
+    if page.kind.contains("text/html") { text = match format { "markdown" => html_to_markdown(text), "text" => html_to_text(text), _ => text } }
+    let short = fit_output(text, r.place.data, r.place.room)
+    let cut = short.len() != text.len()
+    Ended { outcome: Outcome { text: if short.is_empty() { NO_TOOL_OUTPUT } else { short }, metadata: "{\"contentType\":${ocb.quote(page.kind)},\"truncated\":$cut}" } }
+}

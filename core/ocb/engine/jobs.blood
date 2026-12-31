@@ -1,0 +1,586 @@
+namespace engine
+
+// Commands at work: those of the model, whether the turn waits for them or not, and those the person runs.
+//
+// Each has a task of its own, which owns the process, and an entry in `State`, through which others see it. The turn
+// that started one waits for that entry to change. So a command goes to the background by a word in its entry,
+// and nothing about the process changes. A command that ends in the same moment is either still the turn's or
+// already in the background, never both.
+//
+// The session hears of the end of one in the background, whenever this program ends. So a report is on disk before
+// the turn goes on, among the session's queued prompts, that says that the program was closed too early. The real one
+// takes its place. After a crash the next prompt brings along whichever is there.
+
+/// How a command is, or how it ended.
+@derive(Copy, Eq, Show)
+pub enum CommandEnd { Running, Exited, Timeout, Killed, TooLong }
+
+pub struct Command {
+    pub id: str
+    pub sid: str
+    /// The folder of the session, and the one it started in.
+    pub root: str
+    pub cwd: str
+    pub command: str
+    pub program: str
+    /// The file with all it printed.
+    pub path: str
+    /// The call that started it. Empty for one that the person typed.
+    pub call: str = ""
+    pub pid: u64 = 0
+    pub since: u64 = 0
+    pub ended: u64 = 0
+    pub end: CommandEnd = .Running
+    pub exit: Option<std.sys.Exit> = .None
+    /// Why it could not be started.
+    pub fault: str = ""
+    /// How much of its output the model gets.
+    pub room: Room = Room {}
+    /// Whether nobody waits for it, and whether it was told to be so from the start.
+    pub background: bool = false
+    pub at_once: bool = false
+    /// How long it may take before it is stopped. 0 is for good.
+    pub limit_ms: u64 = 0
+    /// Why it is being stopped, and since when.
+    pub stopping: CommandEnd = .Running
+    pub stopped_ns: u64 = 0
+    /// Processes of it that left its group.
+    pub moved: Vec<str> = []
+    /// The ID of the report about its end, and whether the first one is being written.
+    pub report: str = ""
+    pub writing: bool = false
+    /// Whether the person or the model has no use for it any more.
+    pub dropped: bool = false
+    /// The place of the turn that waits for it, to ring there.
+    pub slot: Option<u64> = .None
+}
+
+/// What is kept about commands while this runs. Look at it under the lock.
+pub struct CommandState { list: Vec<Command> = [] }
+
+/// How many that have ended can still be asked for, as in OpenCode.
+priv const ENDED_KEPT: u64 = 25
+/// How long one may take to end after it was asked to, and how long when the whole program ends.
+priv const STOP_GRACE_NS: u64 = 3_000_000_000
+priv const QUIT_GRACE_NS: u64 = 500_000_000
+/// How long a call that was interrupted waits for its command to end.
+priv const INTERRUPT_WAIT_NS: u64 = 500_000_000
+/// How often one that runs is looked at for its size and its time. Its end is noticed at once.
+priv const COMMAND_TICK_NS: u64 = 1_000_000_000
+priv const COMMAND_QUICK_NS: u64 = 50_000_000
+
+const SHELL: str = "shell"
+
+// --- The entries ---
+
+pub fn Hub.command_of(h: Hub, id: str) -> Option<Command> {
+    h.state.with { mut s =>
+        for c in s.commands.list { if c.id == id { return .Some(c.clone()) } }
+        .None
+    }
+}
+
+/// Changes an entry. False when it is not there.
+fn Hub.change_command(h: Hub, id: str, change: (mut Command) -> ()) -> bool {
+    h.state.with { mut s =>
+        for c in mut s.commands.list { if c.id == id { change(mut c); return true } }
+        false
+    }
+}
+
+fn Command.runs(c: Command) -> bool { c.end == .Running && c.fault.is_empty() }
+
+/// Whether a session has commands in the background, or one below it.
+pub fn State.has_commands(s: State, sid: str) -> bool {
+    s.commands.list.any({ c => c.background && !c.call.is_empty() && c.runs() && (c.sid == sid || s.is_below(c.sid, sid)) })
+}
+
+/// Forgets the oldest of those that have ended. Their files stay for a week.
+fn State.forget_commands(mut s: State) {
+    let over = minus_or_zero([c.id.clone() for c in s.commands.list if !c.runs()].len(), ENDED_KEPT)
+    let left = over
+    s.commands.list.retain { c =>
+        if left == 0 || c.runs() || c.writing { return true }
+        left -= 1
+        false
+    }
+}
+
+priv fn CommandEnd.status(e: CommandEnd) -> str { match e { .Running => "running", .Exited => "exited", .Timeout => "timeout", .Killed | .TooLong => "killed" } }
+
+/// A command as OpenCode's API has it.
+fn Command.json(c: Command) -> str {
+    let out = "{\"id\":${ocb.quote(c.id)},\"status\":\"${c.end.status()}\",\"command\":${ocb.quote(c.command)},\"cwd\":${ocb.quote(c.cwd)},\"shell\":${ocb.quote(c.program)},\"file\":${ocb.quote(c.path)}"
+    if c.pid > 0 { out.push(",\"pid\":${c.pid}") }
+    if c.exit is .Some(.Code { code }) { out.push(",\"exit\":$code") }
+    if c.exit is .Some(.Signal { number }) { out.push(",\"signal\":\"${signal_name(number)}\"") }
+    out.push(",\"metadata\":{\"sessionID\":${ocb.quote(c.sid)}${if c.call.is_empty() { "" } else { ",\"callID\":${ocb.quote(c.call)}" }}${if c.background { ",\"background\":true" } else { "" }}}")
+    out.push(",\"time\":{\"started\":${c.since}${if c.ended > 0 { ",\"completed\":${c.ended}" } else { "" }}}}")
+    out
+}
+
+// --- Running one ---
+
+/// Makes the entry and the file for a command, and gives its ID.
+fn Hub.new_command(h: Hub, move c: Command) -> str needs { Io, Parts } fails { std.sys.IoError } {
+    c.id = Parts.new_id("sh")
+    c.path = make_output_file(h.setup.place.data, "${c.id}.out")?
+    c.since = now_ms()
+    c.report = Parts.new_id("msg")
+    if h.info(c.sid) is .Some(info) { c.room = h.small_for(info.directory).room() }
+    let id = c.id.clone()
+    h.state.with { mut s => s.commands.list.push(c.clone()); s.forget_commands() }
+    id
+}
+
+/// The task of a command: starts it, waits for its end, and says so.
+pub fn Hub.run_command(h: Hub, id: str) needs { Io, Parts } {
+    let .Some(c) = h.command_of(id) else { return }
+    let data = h.setup.place.data
+    let lock = hold_lock(data, c.path)
+    defer { if move lock is .Some(fd) { std.sys.Fs.close_quiet(move fd); remove_quiet(lock_path(data, c.path)) } }
+    // What a person's own command changes while a model works is not that one's: an undo has to know.
+    let trees: Option<Trees> = if c.call.is_empty() && h.state.with({ mut s => !s.lives.is_empty() }) { h.trees(c.root).ok() } else { .None }
+    let tree = if trees is .Some(t) { t.take() ?? "" } else { "" }
+    let cmd = shell_command(c.program, c.command, if lock.is_some() { lock_path(data, c.path) } else { "" })
+    cmd.cwd = c.cwd.clone()
+    cmd.env = .Some(command_env(h.setup.env, if c.call.is_empty() { [] } else { model_env(h.setup.env, c.sid) }))
+    let into: std.sys.Stream = .File { path: c.path.clone(), append: true }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: into.clone(), stderr: into, own_group: true, reset_sigpipe: true, detached: false }
+    let child = std.sys.spawn_io(cmd, options) catch { std.sys.IoError { kind, .. } => {
+        let _ = h.change_command(id) { mut x => x.fault = kind.message().clone(); x.ended = 1 }
+        remove_quiet(c.path)
+        h.command_news(id)
+        return
+    } }
+    let pid = child.pid().to_u64()
+    let now = now_ms()
+    let _ = h.change_command(id) { mut x => x.pid = pid; x.since = now }
+    let begun = h.command_of(id) ?? c
+    // Asked to stop while it was being started.
+    if begun.stopping != .Running { let _ = signal_all(pid, [], SIGTERM) }
+    h.emit("shell.created", c.root, c.sid, "{\"info\":${begun.json()}}")
+    let kept = if c.call.is_empty() { h.typed_begun(begun) } else { "" }
+    h.command_news(id)
+    let exit = h.watch_command(mut child, id)
+    // Ours: what a command leaves behind would take memory that nobody watches.
+    if h.setup.helm.is_some() { let _ = signal_all(pid, [], SIGKILL) }
+    // Let go of without ending what it left behind.
+    match move std.sys.IoChild.detach(move child) { .Ok(_) => {}, .Err(e) => { let std.sys.IoDetachError { child: back, .. } = move e; std.sys.IoChild.abort(move back) } }
+    let ended = now_ms()
+    let _ = h.change_command(id) { mut x =>
+        x.exit = exit
+        x.ended = ended
+        x.end = if x.stopping == .Running { .Exited } else { x.stopping }
+    }
+    if trees is .Some(t) && !tree.is_empty() { t.note_command(tree, c.sid, now, ended) }
+    let after = h.command_of(id) ?? return
+    h.command_news(id)
+    let code = if after.exit is .Some(.Code { code }) { ",\"exit\":$code" } else { "" }
+    h.emit("shell.exited", c.root, c.sid, "{\"id\":${ocb.quote(id)}$code,\"status\":\"${after.end.status()}\"}")
+    if !kept.is_empty() { h.typed_ended(after, kept) } else if after.background { h.report_command(after) }
+    if after.dropped {
+        remove_quiet(c.path)
+        h.state.with { mut s => s.commands.list.retain { x => x.id != id } }
+        h.emit("shell.deleted", c.root, c.sid, "{\"id\":${ocb.quote(id)}}")
+    }
+    if after.background { sweep_outputs(data) }
+}
+
+/// Wakes whoever waits for a command.
+fn Hub.command_news(h: Hub, id: str) { if h.command_of(id) is .Some(c) && c.slot is .Some(slot) { h.slots[slot].ring() } }
+
+/// Waits until a command and, once it is told to stop, all it started are gone.
+fn Hub.watch_command(h: Hub, mut child: std.sys.IoChild, id: str) -> Option<std.sys.Exit> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let began = std.sys.Clock.now()
+    let exit: Option<std.sys.Exit> = .None
+    let killed = false
+    while true {
+        let c = h.command_of(id) ?? return exit
+        let now = std.sys.Clock.now()
+        let stops = c.stopping != .Running
+        if exit.is_some() && (!stops || killed || !signal_all(c.pid, c.moved, 0)) { return exit }
+        if stops && !killed && now >= c.stopped_ns + (if raised(h.quit) { QUIT_GRACE_NS } else { STOP_GRACE_NS }) {
+            let _ = signal_all(c.pid, c.moved, SIGKILL)
+            killed = true
+        }
+        if !stops && c.limit_ms > 0 && now - began >= c.limit_ms * 1_000_000 { h.stop_command(id, .Timeout); continue }
+        if !stops && raised(h.quit) { h.stop_command(id, .Killed); continue }
+        if !stops && size_of(c.path) > MAX_KEPT_BYTES { h.stop_command(id, .TooLong); continue }
+        let left = if c.limit_ms > 0 && !stops { c.limit_ms * 1_000_000 - (now - began) } else { COMMAND_TICK_NS }
+        let tick = std.num.min(left, if stops { COMMAND_QUICK_NS } else { COMMAND_TICK_NS })
+        if exit.is_some() { std.sys.Clock.sleep(std.time.millis((tick / 1_000_000).to_i64() + 1)); continue }
+        exit = (try child.wait_within(tick)).ok() ?? .None
+    }
+    exit
+}
+
+priv fn size_of(path: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.stat(path) ?? return 0).len }
+
+/// Tells a command and all it started to end. Its task sees to it that they do.
+pub fn Hub.stop_command(h: Hub, id: str, why: CommandEnd) needs { std.sys.Clock, std.sys.Process } {
+    let .Some(c) = h.command_of(id) else { return }
+    if !c.runs() || c.stopping != .Running { return }
+    // Found out first: once their parents are gone, nothing tells whose they are.
+    let moved = if c.pid > 0 { processes_below(c.pid.to_u32()) } else { [] }
+    let now = std.sys.Clock.now()
+    let first = false
+    let _ = h.change_command(id) { mut x => if x.runs() && x.stopping == .Running { x.stopping = why; x.stopped_ns = now; x.moved = moved.clone(); first = true } }
+    if !first || c.pid == 0 { return }
+    let _ = signal_all(c.pid, moved, SIGTERM)
+}
+
+const SIGTERM: u64 = 15
+const SIGKILL: u64 = 9
+
+/// Tells all commands to end, because the program does.
+pub fn Hub.end_commands(h: Hub) needs { std.sys.Clock, std.sys.Process } {
+    for id in h.state.with({ mut s => [c.id.clone() for c in s.commands.list if c.runs()] }) { h.stop_command(id, .Killed) }
+}
+
+/// Ends what runs in the background for a session that is deleted, and for those below it.
+pub fn Hub.end_commands_of(h: Hub, ids: Vec<str>) needs { std.sys.Clock, std.sys.Process } {
+    for id in h.state.with({ mut s => [c.id.clone() for c in s.commands.list if c.runs() && ids.contains(c.sid)] }) { h.stop_command(id, .Killed) }
+}
+
+// --- The tool ---
+
+/// Runs a call of the tool. The turn waits until the command ends, is moved to the background or is stopped.
+fn Hub.run_shell(h: Hub, r: Run, m: Saved, c: Asked, args: std.json.Value, given: Gate) -> Ended needs { Io, Parts } {
+    try {
+        let command = need_text(args, SHELL, "command")?
+        let asked = std.num.max(arg_int(args, "timeout") ?? 0, 0).to_u64()
+        let at_once = arg_flag(args, "background")
+        let wait_ms = std.num.min(if asked == 0 { DEFAULT_TIMEOUT_MS } else { asked }, MAX_TIMEOUT_MS)
+        let cwd = start_folder(args, r.place, .Some(given.clone()))?
+        if h.slots[r.slot].stopped() { return Ended.stopped("Command interrupted by the user before it started.") }
+        let program = choose_shell(h.small_for(r.place.root).shell, h.setup.env, false)
+        let id = h.new_command(Command {
+            id: "", sid: r.sid.clone(), root: r.place.root.clone(), cwd, command: command.clone(), program, path: "", call: c.id.clone(),
+            background: at_once, at_once, limit_ms: if at_once { asked } else { 0 }, slot: .Some(r.slot),
+        }) catch { e => fail ToolFault { text: "Unable to execute command: $command. ${io_text(e)}" } }
+        if !h.later(.Command { id: id.clone() }) { let _ = h.change_command(id) { mut x => x.fault = "the program is closing" } }
+        h.await_command(r, m, c, id, wait_ms)
+    } catch { ToolFault { text, metadata } => Ended { outcome: Outcome { text, metadata, failed: true } } }
+}
+
+/// How often what a command printed is told while the turn waits for it.
+priv const TELL_NS: u64 = 250_000_000
+
+fn Hub.await_command(h: Hub, r: Run, m: Saved, call: Asked, id: str, wait_ms: u64) -> Ended needs { Io, Parts } {
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    let give_up: u64 = 0
+    let late = false
+    let (told, told_ns, named): (u64, u64, bool) = (0, 0, false)
+    while true {
+        let c = h.command_of(id) ?? return Ended.failed("unknown", "Shell command $id is no longer available.")
+        let now = std.sys.Clock.now()
+        if !c.fault.is_empty() {
+            h.state.with { mut s => s.commands.list.retain { x => x.id != id } }
+            return Ended.failed("unknown", "Unable to execute command: ${c.command}. ${c.fault}")
+        }
+        if c.pid > 0 && !named { named = true; h.progress(r, m.id, call.id, "{\"shellID\":${ocb.quote(id)}}") }
+        if h.slots[r.slot].stopped() && !c.background {
+            if give_up == 0 { give_up = now + INTERRUPT_WAIT_NS; h.stop_command(id, .Killed) }
+            if !c.runs() || now >= give_up { return h.interrupted_command(c) }
+        } else if c.background && (c.pid > 0 || !c.runs()) {
+            h.promise_command(id)
+            let since = if late { wait_ms } else { 0 }
+            return Ended { outcome: Outcome { text: background_text(id, c.pid, c.path, since), metadata: "{\"shellID\":${ocb.quote(id)},\"status\":\"running\",\"truncated\":false,\"pid\":${c.pid}}", note: "\n$BACKGROUND_INSTRUCTION" } }
+        } else if !c.runs() { return Ended { outcome: h.finished_command(c) } }
+        else if now >= until && !c.background { late = h.leave_command(id); continue }
+        else if now - told_ns >= TELL_NS {
+            let size = size_of(c.path)
+            if size != told {
+                told = size
+                told_ns = now
+                let text = show_progress(c.path, size) ?? ""
+                h.progress(r, m.id, call.id, "{\"shellID\":${ocb.quote(id)},\"output\":${ocb.quote(tail_of(hide_keys(text, h.keys())))}}")
+            }
+        }
+        h.slots[r.slot].wait(50)
+    }
+    Ended.stopped(INTERRUPTED)
+}
+
+/// Lets a command that runs go on in the background. False when it has ended.
+fn Hub.leave_command(h: Hub, id: str) -> bool {
+    let left = false
+    let _ = h.change_command(id) { mut x => if x.runs() && !x.background && x.stopping == .Running { x.background = true; left = true } }
+    left
+}
+
+/// What a command left, as the model gets it, with what is said about it for the screen. `kept` is whether the file stays.
+priv fn command_outcome(c: Command, kept: bool, join: str) -> Outcome needs { std.sys.Fs } {
+    let (shown, cut) = show_output(c.path, size_of(c.path), c.room) ?? ("Shell command output is no longer available.", false)
+    let note = ending_note(c.end, c.exit, c.limit_ms)
+    let text = if shown.is_empty() { no_output(c.exit) } else { shown }
+    if !note.is_empty() { text = "$text$join$note" }
+    let more = "{\"status\":\"completed\",\"truncated\":$cut"
+    if c.exit is .Some(.Code { code }) { more.push(",\"exit\":$code") }
+    if c.exit is .Some(.Signal { number }) { more.push(",\"signal\":\"${signal_name(number)}\"") }
+    if c.end == .Timeout { more.push(",\"timeout\":true") }
+    if cut || kept { more.push(",\"outputPath\":${ocb.quote(c.path)}") }
+    Outcome { text, metadata: "$more}", note: "$join$note" }
+}
+
+/// The answer to a call whose command ended while the turn waited. Its file goes when the answer holds all of it.
+fn Hub.finished_command(h: Hub, c: Command) -> Outcome needs { Io } {
+    let out = command_outcome(c, false, "\n")
+    h.state.with { mut s => s.commands.list.retain { x => x.id != c.id } }
+    if out.metadata.contains("\"outputPath\"") { sweep_outputs(h.setup.place.data) } else { remove_quiet(c.path) }
+    out
+}
+
+/// The answer to a call that the person stopped: what there is so far, and where all of it is.
+fn Hub.interrupted_command(h: Hub, c: Command) -> Ended needs { Io } {
+    let (shown, cut) = show_output(c.path, size_of(c.path), c.room) ?? ("", false)
+    let stopped = "Command interrupted by the user (shell ID: ${c.id})${if c.runs() { "; it is still being stopped" } else { "" }}."
+    let note = if cut { stopped } else if shown.is_empty() { "[no output; output file: ${c.path}]\n\n$stopped" } else { "[full output saved to ${c.path}]\n\n$stopped" }
+    let text = if shown.is_empty() { note.clone() } else { "${if shown.ends_with("\n") { shown[..shown.len() - 1].clone() } else { shown }}\n\n$note" }
+    let metadata = "{\"interrupted\":true,\"truncated\":$cut,\"shellID\":${ocb.quote(c.id)},\"notice\":${ocb.quote(note)}}"
+    Ended { outcome: Outcome { text, metadata, failed: true }, stop: true }
+}
+
+// --- The background ---
+
+/// Puts a report on disk that holds if this program does not live to see the end of the command.
+fn Hub.promise_command(h: Hub, id: str) needs { Io, Parts } {
+    let first = false
+    let _ = h.change_command(id) { mut x => if x.runs() { x.writing = true; first = true } }
+    if !first { return }
+    let .Some(c) = h.command_of(id) else { return }
+    h.state.with { mut s => if !s.arriving.contains(c.report) { s.arriving.push(c.report.clone()) } }
+    let said = c.told("cancelled", "Command cancelled because the server restarted")
+    Parts.save_queued(h.setup.place.data, c.sid, Queued { prompt: said, pid: std.sys.Process.pid().to_u64() }) ?? ()
+    let _ = h.change_command(id) { mut x => x.writing = false }
+}
+
+/// The message about a command's end. What it is about is the command, as in OpenCode.
+fn Command.told(c: Command, state: str, body: str) -> Saved needs { std.sys.Clock } {
+    Saved { id: c.report.clone(), kind: .Report, text: command_report(c.id, c.command, state, body), about: c.command.clone(), created: now_ms() }
+}
+
+/// Tells the session how a command in the background ended, which wakes it when it is idle.
+fn Hub.report_command(h: Hub, c: Command) needs { Io, Parts } {
+    while (h.command_of(c.id) ?? c).writing { let _ = h.pause.acquire_timeout(1, std.time.millis(5)) }
+    // What is on disk says that the program was closed.
+    if raised(h.quit) { return }
+    let info = h.info(c.sid)
+    if info.is_none() || h.is_gone(c.sid) || h.works_elsewhere(c.sid) { h.state.with { mut s => s.arriving.retain { a => a != c.report } }; return }
+    let said = if c.dropped { c.told("cancelled", "Command cancelled") } else {
+        let out = command_outcome(c, true, "\n\n")
+        c.told("completed", hide_keys(out.text, h.keys()))
+    }
+    if info is .Some(i) { h.hand_in(i, said) }
+}
+
+/// Gives a session something that no person typed. It is worked on at once, or with the next step.
+fn Hub.hand_in(h: Hub, info: SessionInfo, said: Saved) needs { Io, Parts } {
+    let todo: Vec<Job> = []
+    let taken = try h.take_in(info, said, false, mut todo)
+    // Without a place for it, it waits on disk for the next prompt.
+    if taken.is_err() { h.state.with { mut s => s.arriving.retain { a => a != said.id } } }
+    for j in todo { let _ = h.later(j.clone()) }
+}
+
+/// Lets all commands that a session waits for go on in the background, and tells its model that the person wants that.
+fn Hub.leave_all(h: Hub, info: SessionInfo) needs { Io, Parts } {
+    let (left, slots) = h.state.with { mut s =>
+        let (left, slots): (Vec<str>, Vec<u64>) = ([], [])
+        for c in mut s.commands.list {
+            if c.sid != info.id || c.call.is_empty() || c.background || !c.runs() || c.stopping != .Running { continue }
+            c.background = true
+            left.push("- shell: ${c.command}")
+            if c.slot is .Some(i) && !slots.contains(i) { slots.push(i) }
+        }
+        (left, slots)
+    }
+    if left.is_empty() { return }
+    let text = "User requested that active blocking work be moved to the background.\n\nBackgrounded work:\n${std.text.join(left, "\n")}\n\nThe backgrounded work is still unfinished. Move on to other work if you can. If there is nothing else useful to do, finish your response. Do not wait, sleep, poll, or report the backgrounded work as complete until a later completion notification is added to the conversation."
+    h.hand_in(info, Saved { id: Parts.new_id("msg"), kind: .Report, text, created: now_ms() })
+    for i in slots { h.slots[i].ring() }
+}
+
+// --- What the person runs ---
+
+/// Runs a command that the person typed, and answers once it has ended. Nobody is asked, and it has all the time
+/// it wants. The model hears of it with the next prompt.
+fn Hub.run_typed(h: Hub, info: SessionInfo, body: std.json.Value) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    let command = ocb.text_at(body, "command")
+    if command.trim().is_empty() { fail invalid("The command is empty") }
+    let program = choose_shell(h.small_for(info.directory).shell, h.setup.env, true)
+    let id = h.new_command(Command { id: "", sid: info.id.clone(), root: info.directory.clone(), cwd: info.directory.clone(), command: command.clone(), program, path: "", background: true }) catch { e => fail unsaved(e) }
+    h.run_command(id)
+    let .Some(c) = h.command_of(id) else { return NOTHING }
+    if !c.fault.is_empty() {
+        h.state.with { mut s => s.commands.list.retain { x => x.id != id } }
+        h.keep_for_later(info.id, Saved { id: Parts.new_id("msg"), kind: .Report, text: "User shell command failed to start:\n$command\n\n${c.fault}", about: command.clone(), created: now_ms() })
+        fail Refusal { status: 503, tag: "ServiceUnavailableError", message: "The command could not be started: ${c.fault}" }
+    }
+    NOTHING
+}
+
+/// The most that is kept of what such a command printed, for the screen.
+priv const SCREEN_MOST: u64 = 524_288
+
+/// Shows and saves a command that the person has started. Returns the ID of its message.
+fn Hub.typed_begun(h: Hub, c: Command) -> str needs { Io, Parts } {
+    let news = h.event("session.shell.started", c.root, c.sid, "{\"sessionID\":${ocb.quote(c.sid)},\"shell\":${c.json()}}")
+    // The screen names the message after the event, as OpenCode does.
+    let event = if news is .Event { json } { ocb.text_at(std.json.Value.parse(json) ?? std.json.Value.Null, "id") } else { "" }
+    let id = if event.starts_with("evt_") { "msg_${event[4..]}" } else { Parts.new_id("msg") }
+    h.save_typed(c, id, "")
+    h.put(news)
+    id
+}
+
+fn Hub.save_typed(h: Hub, c: Command, id: str, output: str) needs { Io, Parts } {
+    let exit: Option<u64> = if c.exit is .Some(.Code { code }) { .Some(code.to_u64()) } else { .None }
+    let ran = Ran { shell: c.id.clone(), command: c.command.clone(), status: c.end.status(), exit, path: c.path.clone() }
+    // What it says is on the screen all the same.
+    Parts.save_message(h.setup.place.data, c.sid, Saved { id: id.clone(), kind: .Shell, note: REPORTED.clone(), text: output.clone(), created: c.since, completed: c.ended, ran: .Some(ran) }) ?? ()
+}
+
+/// The same once it has ended. The model gets a report, without being asked for anything.
+fn Hub.typed_ended(h: Hub, c: Command, id: str) needs { Io, Parts } {
+    let size = size_of(c.path)
+    let (shown, _) = show_output(c.path, size, c.room) ?? ("", false)
+    let output = hide_keys(shown, h.keys())
+    // The person sees more of it than the model gets.
+    let (whole, cut) = show_output(c.path, size, Room { lines: std.u64.MAX, bytes: SCREEN_MOST }) ?? ("", false)
+    whole = hide_keys(whole, h.keys())
+    h.save_typed(c, id, whole)
+    h.emit("session.shell.ended", c.root, c.sid, "{\"sessionID\":${ocb.quote(c.sid)},\"shell\":${c.json()},\"output\":{\"output\":${ocb.quote(whole)},\"cursor\":$size,\"size\":$size,\"truncated\":$cut}}")
+    let stopped = c.stopping != .Running
+    let note = if stopped { "Cancelled" } else { ending_note(c.end, c.exit, 0) }
+    let body = "${if output.is_empty() { no_output(c.exit) } else { output }}${if note.is_empty() { "" } else { "\n\n$note" }}"
+    let text = "The following shell command was executed by the user:\n${command_report(c.id, c.command, if stopped { "cancelled" } else { "completed" }, body)}"
+    h.keep_for_later(c.sid, Saved { id: c.report.clone(), kind: .Report, text, created: now_ms() })
+}
+
+/// Leaves something for a session's model without waking it: it comes with the next step, or with the next prompt.
+fn Hub.keep_for_later(h: Hub, sid: str, said: Saved) needs { Io, Parts } {
+    let .Some(info) = h.info(sid) else { return }
+    if h.is_gone(sid) { return }
+    Parts.save_queued(h.setup.place.data, sid, Queued { prompt: said.clone(), pid: std.sys.Process.pid().to_u64() }) ?? ()
+    h.emit("session.inbox.enqueued", info.directory, sid, "{\"inboxID\":${ocb.quote(said.id)},\"sessionID\":${ocb.quote(sid)},\"item\":{${payload_json(said)},\"delivery\":\"steer\"}}")
+    h.state.with { mut s => for l in mut s.lives { if l.sid == sid { l.queue.push(.Prompt { said: said.clone() }); return } } }
+}
+
+// --- Paths ---
+
+/// `/api/shell`: the commands that run.
+pub fn Hub.on_shells(h: Hub, method: str, parts: Vec<str>, r: Route, body: std.json.Value, mut todo: Vec<Job>) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    let place = "\"location\":{\"directory\":${ocb.quote(h.setup.place.root)}}"
+    if parts.is_empty() && method == "get" {
+        let list = h.state.with { mut s => [c.json() for c in s.commands.list if c.runs() && c.pid > 0 && !c.dropped] }
+        return (200, "{$place,\"data\":[${std.text.join(list, ",")}]}")
+    }
+    if parts.is_empty() || parts.len() > 2 { fail no_such(method, r) }
+    let known = h.command_of(parts[0])
+    if parts.len() == 1 && method == "delete" {
+        let _ = h.change_command(parts[0]) { mut x => x.dropped = true }
+        if known is .Some(c) { if c.runs() { h.stop_command(c.id, .Killed) } else { h.drop_command(c) } }
+        return NOTHING
+    }
+    if method != "get" || (parts.len() == 2 && parts[1] != "output") { fail no_such(method, r) }
+    let .Some(c) = known else { fail lost_command(parts[0]) }
+    if c.dropped { fail lost_command(parts[0]) }
+    if parts.len() == 1 { return (200, "{$place,\"data\":${c.json()}}") }
+    (200, "{$place,\"data\":${h.output_page(c, std.text.parse_u64(r.get("cursor")) ?? 0, std.text.parse_u64(r.get("limit")) ?? 65_536)}}")
+}
+
+priv fn lost_command(id: str) -> Refusal { Refusal { status: 404, tag: "ShellNotFoundError", message: "Shell command not found: $id", about: "\"id\":${ocb.quote(id)}," } }
+
+/// Forgets a command that has ended, with its output.
+fn Hub.drop_command(h: Hub, c: Command) needs { Io, Parts } {
+    h.state.with { mut s => s.commands.list.retain { x => x.id != c.id } }
+    remove_quiet(c.path)
+    h.emit("shell.deleted", c.root, c.sid, "{\"id\":${ocb.quote(c.id)}}")
+}
+
+/// The most of an output that is given at once.
+priv const PAGE_MOST: u64 = 1_048_576
+
+/// A part of what a command printed, from a place in bytes, in whole characters.
+fn Hub.output_page(h: Hub, c: Command, cursor: u64, limit: u64) -> str needs { std.sys.Fs } {
+    let size = size_of(c.path)
+    if cursor >= size { return "{\"output\":\"\",\"cursor\":$size,\"size\":$size,\"truncated\":false}" }
+    let bytes = read_part(c.path, cursor, std.num.min(std.num.min(limit, PAGE_MOST), size - cursor)) ?? std.bytes.Bytes.new()
+    let d = bytes.view_of()
+    // The rest of a character that began before the page, and one whose end is still to come.
+    let from: u64 = 0
+    while from < 3 && from < d.len() && cursor > 0 && d[from] >= 0x80 && d[from] < 0xC0 { from += 1 }
+    let to = if cursor + d.len() < size || c.runs() { std.bytes.utf8_rewind_incomplete(d, d.len()) } else { d.len() }
+    if to <= from { to = d.len() }
+    "{\"output\":${ocb.quote(hide_keys(std.text.from_utf8_lossy(d[from..to]), h.keys()))},\"cursor\":${cursor + to},\"size\":$size,\"truncated\":false}"
+}
+
+/// The commands in the background of a session, and of those below it with `deep`, as OpenCode lists its jobs.
+pub fn Hub.command_jobs(h: Hub, sid: str, deep: bool) -> Vec<str> {
+    h.state.with { mut s =>
+        let out: Vec<str> = []
+        for c in s.commands.list {
+            if !c.background || c.call.is_empty() || !c.runs() || !(c.sid == sid || (deep && s.is_below(c.sid, sid))) { continue }
+            let id = ocb.quote(c.id)
+            out.push("{\"kind\":\"shell\",\"id\":$id,\"sessionID\":${ocb.quote(c.sid)},\"status\":\"running\",\"title\":${ocb.quote(c.command)},\"time\":{\"started\":${c.since}},\"shellID\":$id,\"command\":${ocb.quote(c.command)}}")
+        }
+        out
+    }
+}
+
+/// What follows `/api/session/ID/`, before the paths of `session_api.blood`. `parts` is empty for the session
+/// itself. `None` leaves the call to the others.
+pub fn Hub.turn_path(h: Hub, method: str, info: SessionInfo, parts: Vec<str>, r: Route, body: std.json.Value, mut todo: Vec<Job>) -> Option<(u16, str)> needs { Io, Parts } fails { Refusal } {
+    if parts.len() == 2 && parts[0] == "inbox" { return h.on_waiting(method, info, parts[1], body, mut todo)? }
+    if method != "post" || parts.len() != 1 { return .None }
+    match parts[0] {
+        "background" => { h.leave_all(info); .Some(NOTHING) },
+        "shell" => .Some(h.run_typed(info, body)?),
+        _ => .None,
+    }
+}
+
+/// `/api/session/ID/inbox/ID`: takes back a prompt that waits, or changes what it waits for. One that is on its way to
+/// the model already is past that.
+fn Hub.on_waiting(h: Hub, method: str, info: SessionInfo, id: str, body: std.json.Value, mut todo: Vec<Job>) -> Option<(u16, str)> needs { Io, Parts } fails { Refusal } {
+    if !(method is "delete" | "patch") { return .None }
+    let to = ocb.text_at(body, "delivery")
+    if method == "patch" && !(to is "steer" | "queue") { fail invalid("The delivery must be steer or queue") }
+    let later = to == "queue"
+    let kept = Parts.queued(h.setup.place.data, info.id)
+    // Changed under the lock, so that a run takes it before this or after, but not meanwhile.
+    let (there, live) = h.state.with { mut s =>
+        if s.arriving.contains(id) { return (Option<Saved>.None, true) }
+        for n in 0..s.lives.len() {
+            if s.lives[n].sid != info.id { continue }
+            for at in 0..s.lives[n].queue.len() {
+                if !s.lives[n].queue[at].is_prompt(id) { continue }
+                let item = std.Vec.remove(mut s.lives[n].queue, at) ?? return (Option<Saved>.None, true)
+                let .Prompt { said, .. } = item else { return (Option<Saved>.None, true) }
+                if method == "patch" { s.lives[n].queue.insert(at, .Prompt { said: said.clone(), later }) ?? () }
+                return (Option.Some(said.clone()), true)
+            }
+        }
+        for q in kept { if q.prompt.id == id && is_orphan(q) { return (Option.Some(q.prompt.clone()), s.lives.any({ l => l.sid == info.id })) } }
+        (Option<Saved>.None, true)
+    }
+    let .Some(said) = there else {
+        if method == "delete" { return .Some(NOTHING) }
+        fail Refusal { status: 409, tag: "ConflictError", message: "Pending input cannot change to $to: $id", about: "\"resource\":${ocb.quote(id)}," }
+    }
+    if method == "delete" {
+        // Saved as a message that says nothing, it does not wait any more.
+        try { Parts.save_message(h.setup.place.data, info.id, Saved { id: id.clone(), kind: .Report, created: now_ms() })? } catch { e => fail unsaved(e) }
+        h.emit("session.inbox.cancelled", info.directory, info.id, inbox_json(info.id, id))
+        h.check_aim(info.id)
+        return .Some(NOTHING)
+    }
+    if !later && !live { h.only_here(info.id)? }
+    try { Parts.save_queued(h.setup.place.data, info.id, Queued { prompt: said.clone(), pid: std.sys.Process.pid().to_u64(), later })? } catch { e => fail unsaved(e) }
+    h.emit("session.inbox.delivery.changed", info.directory, info.id, "${inbox_json(info.id, id)[..inbox_json(info.id, id).len() - 1]},\"delivery\":\"$to\"}")
+    // Nothing else would come for it when the session does nothing.
+    if !later && !live { if h.enqueue(info.id, .Prompt { said }) is .Starts { slot } { todo.push(.Run { sid: info.id.clone(), slot }) } }
+    .Some(NOTHING)
+}

@@ -1,0 +1,152 @@
+namespace engine
+
+// The events the screen draws from, in the shapes OpenCode's server sends them.
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// OpenCode's version of an event it keeps in a session's log, or 0 for one that only passes by.
+priv fn log_version(kind: str) -> u64 {
+    if !kind.starts_with("session.") || kind.ends_with(".delta") || kind.ends_with(".updated") || kind.ends_with(".progress") { return 0 }
+    match kind {
+        "session.tool.success" | "session.tool.failed" | "session.deleted" => 2,
+        _ => 1,
+    }
+}
+
+/// `data` is a JSON object. `dir` and `seq` are left out of the events OpenCode sends without them.
+pub fn event_json(kind: str, id: str, at: u64, dir: str, sid: str, seq: u64, data: str) -> str {
+    let out = "{\"id\":${ocb.quote(id)},\"created\":$at,\"type\":${ocb.quote(kind)}"
+    if !kind.starts_with("session.execution.") && kind != "session.usage.updated" {
+        out.push(",\"location\":{\"directory\":${ocb.quote(dir)}}")
+    }
+    out.push(",\"data\":")
+    out.push(data)
+    let version = log_version(kind)
+    if version > 0 { out.push(",\"durable\":{\"aggregateID\":${ocb.quote(sid)},\"seq\":$seq,\"version\":$version}") }
+    out.push("}")
+    out
+}
+
+pub fn error_json(kind: str, message: str) -> str { "{\"type\":${ocb.quote(kind)},\"message\":${ocb.quote(message)}}" }
+
+pub fn model_json(provider: str, id: str) -> str { "{\"id\":${ocb.quote(id)},\"providerID\":${ocb.quote(provider)}}" }
+
+/// A model with its thinking level, when it is not the usual one.
+pub fn model_json_with(provider: str, id: str, variant: str) -> str {
+    let plain = model_json(provider, id)
+    if variant.is_empty() { plain } else { "${plain[..plain.len() - 1]},\"variant\":${ocb.quote(variant)}}" }
+}
+
+pub fn tokens_json(t: Tokens) -> str {
+    "{\"input\":${t.input},\"output\":${t.output},\"reasoning\":${t.reasoning},\"cache\":{\"read\":${t.cache_read},\"write\":${t.cache_write}}}"
+}
+
+pub fn list_json(items: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for i in items { quoted.push(ocb.quote(i)) }
+    "[${std.text.join(quoted, ",")}]"
+}
+
+/// `json` when it is a whole JSON object, so that it can go inside other JSON.
+pub fn object_or_empty(json: str) -> str {
+    if (std.json.Value.parse(json) ?? std.json.Value.Null).is_object() { json.clone() } else { "{}" }
+}
+
+pub fn finish_name(f: Finish) -> str {
+    match f {
+        .Stop => "stop",
+        .ToolCalls => "tool-calls",
+        .Length => "length",
+        .Filtered => "content-filter",
+        .Unknown => "unknown",
+    }
+}
+
+/// OpenCode's name for a provider's failure.
+pub fn error_kind(e: ModelError) -> str {
+    match e.status {
+        0 => "provider.transport",
+        401 | 403 => "provider.auth",
+        429 => "provider.rate-limit",
+        s if s >= 500 => "provider.internal",
+        s if s >= 400 => "provider.invalid-request",
+        _ => "provider.unknown",
+    }
+}
+
+/// Why a file could not be used. The path comes last, because the screen has one row and cuts its end.
+pub fn io_text(e: std.sys.IoError) -> str {
+    let why = match e.kind {
+        .NotFound => "it does not exist",
+        .Denied | .NotPermitted => "permission denied",
+        .Exists => "it already exists",
+        .NotDir => "a part of the path is not a directory",
+        .IsDir => "it is a directory",
+        .TimedOut => "it took too long",
+        .Other { code } => if code == 28 { "the disk is full" } else { "system error $code" },
+        _ => "the system refused",
+    }
+    "$why (${e.path})"
+}
+
+/// The tokens that were sent, and not those that came back.
+pub fn Tokens.prompt(t: Tokens) -> u64 { most_sum([t.input, t.cache_read, t.cache_write]) }
+pub fn Tokens.total(t: Tokens) -> u64 { most_sum([t.input, t.output, t.reasoning, t.cache_read, t.cache_write]) }
+
+/// A sum that ends at the largest number: these come from a provider or a file, which can say anything.
+pub fn most_sum(all: [u64]) -> u64 {
+    let n: u64 = 0
+    for x in all { n = std.u64.saturating_add(n, x) }
+    n
+}
+
+pub fn Tokens.plus(a: Tokens, b: Tokens) -> Tokens {
+    Tokens {
+        input: most_sum([a.input, b.input]), output: most_sum([a.output, b.output]), reasoning: most_sum([a.reasoning, b.reasoning]),
+        cache_read: most_sum([a.cache_read, b.cache_read]), cache_write: most_sum([a.cache_write, b.cache_write]),
+    }
+}
+
+/// Providers report usage in pieces, some repeated as running totals, so the larger number is the later one.
+pub fn Tokens.latest(a: Tokens, b: Tokens) -> Tokens {
+    Tokens {
+        input: std.num.max(a.input, b.input), output: std.num.max(a.output, b.output), reasoning: std.num.max(a.reasoning, b.reasoning),
+        cache_read: std.num.max(a.cache_read, b.cache_read), cache_write: std.num.max(a.cache_write, b.cache_write),
+        charged: if b.charged.is_some() { b.charged } else { a.charged },
+    }
+}
+
+/// Sends something to the screen, waiting while its queue is full. Once the calls are closed nobody
+/// may be reading any more, so then it is dropped instead.
+pub fn Hub.put(h: Hub, move item: Out) {
+    let left = item
+    while true {
+        match move h.out.try_send(move left) {
+            .Ok(_) => { if h.bell is .Some(b) { b.wake() }; return },
+            .Err(e) => match move e {
+                .Closed { .. } => return,
+                .Full { item: back } => {
+                    if h.bell is .Some(b) { b.wake() }
+                    if h.calls.is_closed() { return }
+                    left = back
+                },
+            },
+        }
+        let _ = h.pause.acquire_timeout(1, std.time.millis(2))
+    }
+}
+
+priv fn next_number(counter: std.sync.Atomic<u64>) -> u64 { counter.fetch_add(1, .Relaxed) }
+
+/// Builds an event without sending it, and gives it to the plugins that wait for it. That needs the
+/// state, so do not do this while it is locked.
+pub fn Hub.event(h: Hub, kind: str, dir: str, sid: str, data: str) -> Out needs { std.sys.Clock, Parts } {
+    let seq = if log_version(kind) > 0 { next_number(h.seq) } else { 0 }
+    let json = event_json(kind, Parts.new_id("evt"), now_ms(), dir, sid, seq, data)
+    h.tell_plugins(kind, json)
+    .Event { json }
+}
+
+pub fn Hub.emit(h: Hub, kind: str, dir: str, sid: str, data: str) needs { std.sys.Clock, Parts } {
+    h.put(h.event(kind, dir, sid, data))
+}

@@ -1,0 +1,332 @@
+namespace engine
+
+// Commands: how one is started, what is shown of what it prints, and the words about it. `jobs.blood` runs them.
+// A command writes straight to a file under the data directory, never through a pipe: memory stays flat however much
+// it prints, and a process it leaves behind cannot hold the call open. The file is removed again when the whole
+// output fits in the reply.
+
+const DEFAULT_TIMEOUT_MS: u64 = 120_000
+const MAX_TIMEOUT_MS: u64 = 600_000
+const MAX_OUTPUT_BYTES: u64 = 51_200
+const MAX_OUTPUT_LINES: u64 = 2_000
+/// A command that prints more is stopped, before it fills the disk.
+const MAX_KEPT_BYTES: u64 = 1_073_741_824
+const KEEP_OUTPUTS_NS: i64 = 604_800_000_000_000
+/// How much the kept outputs may take together.
+const KEEP_OUTPUTS_BYTES: u64 = 1_073_741_824
+
+/// What keeps programs from paging, prompting and colouring, as in OpenCode.
+const QUIET_ENV: [(str, str); 14] = [
+    ("TERM", "dumb"), ("NO_COLOR", "1"), ("COLORTERM", ""), ("PAGER", "cat"), ("GIT_PAGER", "cat"), ("GH_PAGER", "cat"),
+    ("GIT_TERMINAL_PROMPT", "0"), ("GIT_EDITOR", "false"), ("GIT_SEQUENCE_EDITOR", "false"), ("DEBIAN_FRONTEND", "noninteractive"),
+    ("CARGO_TERM_PROGRESS_WHEN", "never"), ("PIP_NO_INPUT", "1"), ("PIP_PROGRESS_BAR", "off"), ("OPENCODE_TERMINAL", "1"),
+]
+
+/// The environment of a command: all of the person's own, and what `QUIET_ENV` and `more` say.
+pub fn command_env(env: std.sys.EnvMap, more: Vec<(str, str)>) -> Vec<str> {
+    let ours = [(e.0.clone(), e.1.clone()) for e in QUIET_ENV]
+    ours.append_cloned(more)
+    let out = ["${e.0}=${e.1}" for e in env_pairs(env) if !ours.any({ x => x.0 == e.0 })]
+    for e in ours { out.push("${e.0}=${e.1}") }
+    out
+}
+
+/// What the commands of a model find in their environment besides.
+pub fn model_env(env: std.sys.EnvMap, sid: str) -> Vec<(str, str)> {
+    let agent = env.get("AI_AGENT") ?? ""
+    [("AGENT", "1"), ("OPENCODE", "1"), ("AI_AGENT", if agent.is_empty() { "opencode" } else { agent }), ("OPENCODE_SESSION_ID", sid.clone())]
+}
+
+/// Whether a program is a shell that takes commands as models write them. `fish` and `nu` have languages of their own.
+priv fn is_plain_shell(path: str) -> bool { !(shell_name(path) is "fish" | "nu") }
+
+pub fn shell_name(path: str) -> str { ocb.lower(std.path.file_name(path) ?? path) }
+
+/// The shell for commands: the one in the settings, or else the person's own. `any` allows every one, for what the
+/// person types.
+pub fn choose_shell(said: str, env: std.sys.EnvMap, any: bool) -> str needs { std.sys.Fs } {
+    for name in [said.clone(), if said.is_empty() { env.get("SHELL") ?? "" } else { "" }] {
+        if name.is_empty() || !(any || is_plain_shell(name)) { continue }
+        let path = if name.starts_with("/") { name.clone() } else if name.contains("/") { continue } else { find_program(name, "", env) ?? continue }
+        let st = std.sys.Fs.stat(std.sys.Fs.resolve(path) ?? continue) ?? continue
+        if st.kind is .File { return path }
+    }
+    if std.os.target() is .MacOs { return "/bin/zsh" }
+    find_program("bash", "", env) ?? "/bin/sh"
+}
+
+/// Runs a command in a shell, with a guard beside it that ends both once this program is gone without having done
+/// that: after a crash, or when it was killed. The guard waits for the lock on a file that this program holds, which
+/// costs nothing. It leaves alone what a command has left behind when it ended by itself. zsh would give up on
+/// a pattern that fits no file, where others take it as it is written.
+const LAUNCH: str = r#"l=$1 p=$2; shift 2
+if [ -e "$l" ]; then
+  g='kill -0 '$$' 2>/dev/null || exit 0; /bin/sleep 2; kill -KILL 0'
+  if [ -x /usr/bin/lockf ]; then /usr/bin/lockf -k -n "$l" /bin/sh -c "$g" </dev/null >/dev/null 2>&1 &
+  elif [ -x /usr/bin/flock ]; then /usr/bin/flock "$l" /bin/sh -c "$g" </dev/null >/dev/null 2>&1 &
+  fi
+fi
+case "${p##*/}" in zsh) exec "$p" +o nomatch -c "$1" ;; esac
+exec "$p" -c "$1""#
+
+/// The program and arguments that run a command.
+pub fn shell_command(program: str, command: str, lock: str) -> std.sys.Command {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", LAUNCH, "sh", lock.clone(), program.clone(), command.clone()]
+    cmd
+}
+
+/// Makes a file for output. Commands print secrets, so only this user may read it.
+priv fn make_output_file(data: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$data/$KEPT_OUTPUTS")?
+    let path = "$data/$KEPT_OUTPUTS/$name"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    std.sys.Fs.close(move fd)?
+    path
+}
+
+/// Makes a file for something that is too long for the model. It ends in `.part` until all of it is there.
+priv fn new_output_file(data: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let name = std.text.to_hex(std.sys.Random.bytes(8) catch { std.os.Errno { code } => fail std.sys.io_of(code, data) })
+    make_output_file(data, "sh_${std.sys.Clock.wall().ns / 1_000_000}_$name.part")?
+}
+
+/// Removes kept outputs older than a week, and the oldest ones while all together are too large.
+pub fn sweep_outputs(data: str) needs { std.sys.Fs, std.sys.Clock } {
+    let dir = "$data/$KEPT_OUTPUTS"
+    let oldest = std.sys.Clock.wall().ns - KEEP_OUTPUTS_NS
+    let kept: Vec<(i64, u64, str)> = []
+    let total: u64 = 0
+    // A command that runs has a lock, here or in another copy of this program.
+    let locks = [e.name.clone() for e in std.sys.Fs.list("$data/$LOCKS") ?? []]
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if !e.name.starts_with("sh_") || !(e.kind is .File) { continue }
+        let path = "$dir/${e.name}"
+        let st = std.sys.Fs.stat(path) ?? continue
+        let mark = "-${hash_of(path)[..12]}.lock"
+        if locks.any({ l => l.ends_with(mark) }) { continue }
+        if st.modified.ns < oldest { remove_quiet(path); continue }
+        total += st.len
+        kept.push((st.modified.ns, st.len, path))
+    }
+    kept.sort_by { a, b => a.0.cmp(b.0) }
+    for k in kept {
+        if total <= KEEP_OUTPUTS_BYTES { break }
+        remove_quiet(k.2)
+        total -= k.1
+    }
+}
+
+// --- showing output ---
+
+priv fn read_part(path: str, from: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, from, len, mut out)?
+    out
+}
+
+priv fn count_lines(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    let lines: u64 = 0
+    let at: u64 = 0
+    let last: u8 = '\n'
+    while true {
+        buf.clear()
+        let n = std.sys.Fs.read_at(fd, at, 1_048_576, mut buf)?
+        if n == 0 { break }
+        lines += std.bytes.count_byte(buf.view_of(), '\n')
+        last = buf.byte(n - 1)
+        at += n
+    }
+    if last == '\n' { lines } else { lines + 1 }
+}
+
+/// Where the kept start of `d` ends: after its last whole line, or after a whole character when that
+/// would drop more than half, and after at most `lines` lines.
+priv fn head_end(d: [u8], lines: u64) -> u64 {
+    let end: u64 = 0
+    for i in 0..lines {
+        let nl = std.bytes.find_byte(d, end, d.len(), '\n')
+        if nl == d.len() { return if end * 2 > d.len() { end } else { std.bytes.utf8_rewind_incomplete(d, d.len()) } }
+        end = nl + 1
+    }
+    end
+}
+
+/// The same for the kept end.
+priv fn tail_start(d: [u8], lines: u64) -> u64 {
+    let breaks = std.bytes.count_byte(d, '\n')
+    if d[d.len() - 1] == '\n' { breaks -= 1 }
+    if breaks < lines {
+        let nl = std.bytes.find_byte(d, 0, d.len(), '\n')
+        if nl * 2 < d.len() { return nl + 1 }
+        let at: u64 = 0
+        while at < 3 && d[at] >= 0x80 && d[at] < 0xC0 { at += 1 }
+        return at
+    }
+    let at: u64 = 0
+    for i in 0..breaks + 1 - lines { at = std.bytes.find_byte(d, at, d.len(), '\n') + 1 }
+    at
+}
+
+/// The most of an output that a model is given: `tool_output` in the settings, or the usual.
+@derive(Copy, Eq, Show)
+pub struct Room { pub lines: u64 = MAX_OUTPUT_LINES, pub bytes: u64 = MAX_OUTPUT_BYTES }
+
+pub fn Small.room(s: Small) -> Room { Room { lines: if s.max_lines == 0 { MAX_OUTPUT_LINES } else { s.max_lines }, bytes: if s.max_bytes == 0 { MAX_OUTPUT_BYTES } else { s.max_bytes } } }
+
+/// How much was cut, rounded as OpenCode rounds it.
+priv fn cut_size(bytes: u64) -> str {
+    if bytes < 1_024 { return if bytes == 1 { "1 byte" } else { "$bytes bytes" } }
+    if bytes <= 1_048_576 { return "${(bytes + 512) / 1_024} KB" }
+    let tenths = (bytes * 10 + 524_288) / 1_048_576
+    "${tenths / 10}.${tenths % 10} MB"
+}
+
+/// The start and the end of a long output, with a note on what is missing and where it is.
+priv fn cut_output(path: str, size: u64, room: Room) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let half = room.bytes / 2
+    let total = count_lines(path)?
+    let head = read_part(path, 0, std.num.min(half, size / 2))?
+    head.truncate(head_end(head.view_of(), (room.lines + 1) / 2))
+    let tail_len = std.num.min(half, size - size / 2)
+    let tail = read_part(path, size - tail_len, tail_len)?
+    let from = tail_start(tail.view_of(), room.lines / 2)
+    let split = from == 0 || tail.byte(from - 1) != '\n' || !std.bytes.ends_with(head.view_of(), b"\n")
+    tail.consume(from)
+    let first = std.bytes.count_byte(head.view_of(), '\n') + 1
+    let shown_after = line_ranges(tail.view_of()).len()
+    let last = std.num.max(first, total - shown_after + if split { 1 } else { 0 })
+    let which = "${if split { "part of " } else { "" }}${if first == last { "line $first" } else { "lines $first-$last" }}"
+    let cut = size - head.len() - tail.len()
+    "${std.text.from_utf8_lossy(without_break(head.view_of()))}\n\n[$which of $total cut (${cut_size(cut)}); full output saved to $path]\n\n${std.text.from_utf8_lossy(without_break(tail.view_of()))}"
+}
+
+/// Leaves out the line break at the end.
+priv fn without_break(d: [u8]) -> [u8] {
+    let n = d.len()
+    if n == 0 || d[n - 1] != '\n' { return d }
+    if n > 1 && d[n - 2] == '\r' { d[..n - 2] } else { d[..n - 1] }
+}
+
+/// What a command printed, whole when it fits. Says whether it was cut.
+priv fn show_output(path: str, size: u64, room: Room) -> (str, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if size <= room.bytes {
+        let all = read_part(path, 0, size)?
+        if line_ranges(all.view_of()).len() <= room.lines { return (std.text.from_utf8_lossy(all.view_of()), false) }
+    }
+    (cut_output(path, size, room)?, true)
+}
+
+/// The newest output while a command runs.
+priv fn show_progress(path: str, size: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if size <= MAX_OUTPUT_BYTES { return std.text.from_utf8_lossy(whole_text(read_part(path, 0, size)?.view_of())) }
+    let end = read_part(path, size - MAX_OUTPUT_BYTES, MAX_OUTPUT_BYTES)?
+    "…${std.text.from_utf8_lossy(whole_text(end.view_of()[tail_start(end.view_of(), MAX_OUTPUT_LINES)..]))}"
+}
+
+/// Leaves out a character whose last bytes have not been printed yet.
+priv fn whole_text(d: [u8]) -> [u8] { d[..std.bytes.utf8_rewind_incomplete(d, d.len())] }
+
+// --- ending ---
+
+/// Every process below `parent`, by asking for the children of each generation.
+priv fn processes_below(parent: u32) -> Vec<str> needs { std.sys.Process } {
+    let all: Vec<str> = []
+    let ask = "$parent"
+    while true {
+        let cmd = std.sys.command("/usr/bin/pgrep")
+        cmd.args = ["-P", ask]
+        let out = std.sys.Process.run_status(cmd) ?? return all
+        let found = [p.clone() for p in out.stdout.split("\n") if !p.is_empty() && !all.contains(p)]
+        if found.is_empty() { return all }
+        all.append_cloned(found)
+        ask = std.text.join(found, ",")
+    }
+    all
+}
+
+/// Ends a program and all it started. What is still in its group ends with the group. A program that
+/// has not ended by itself may also have children that moved to a group of their own; once it has,
+/// nothing tells whose those are.
+priv fn end_command(move child: std.sys.IoChild, ended: bool) needs { std.sys.Process } {
+    let moved: Vec<str> = if ended { [] } else { processes_below(child.pid()) }
+    std.sys.IoChild.abort(move child)
+    for p in moved { std.sys.Process.kill(std.num.parse_u64(p) ?? continue, std.sys.SIGKILL) ?? () }
+}
+
+/// Sends a signal to a group of processes, and to others. False when none of them is there any more. Signal 0 only asks.
+priv fn signal_all(group: u64, others: Vec<str>, number: u64) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/kill")
+    cmd.args = ["-$number", "--", "-$group"]
+    cmd.args.append_cloned(others)
+    let out = std.sys.Process.run_status(cmd) ?? return false
+    // It fails when one of several is gone, and names each of those.
+    out.status is .Code { code: 0 } || out.stderr.count("No such process") < others.len() + 1
+}
+
+// --- what the model is told ---
+
+priv fn signal_name(n: u8) -> str {
+    match n {
+        1 => "SIGHUP", 2 => "SIGINT", 3 => "SIGQUIT", 4 => "SIGILL", 5 => "SIGTRAP", 6 => "SIGABRT", 8 => "SIGFPE",
+        9 => "SIGKILL", 10 => "SIGBUS", 11 => "SIGSEGV", 13 => "SIGPIPE", 14 => "SIGALRM", 15 => "SIGTERM",
+        _ => "signal $n",
+    }
+}
+
+/// A command that printed nothing. One that failed has a note of its own.
+priv fn no_output(exit: Option<std.sys.Exit>) -> str { if exit is .Some(.Code { code: 0 }) { "(no output, exit code 0)" } else { "(no output)" } }
+
+/// A signal reads as a shell has it: 128 and its number, and then its name.
+priv fn exit_text(exit: Option<std.sys.Exit>) -> str {
+    match exit {
+        .Some(.Code { code }) => "$code",
+        .Some(.Signal { number }) => "${128 + number.to_u64()} (${signal_name(number)})",
+        _ => "unknown",
+    }
+}
+
+priv fn seconds_text(ms: u64) -> str { if ms % 1000 == 0 { "${ms / 1000}" } else { "${ms.to_f64() / 1000.0}" } }
+
+/// The note under the output, for an ending the model must know about.
+pub fn ending_note(end: CommandEnd, exit: Option<std.sys.Exit>, timeout_ms: u64) -> str {
+    match end {
+        .TooLong => "Command stopped: it printed more than ${size_text(MAX_KEPT_BYTES)}. Send its output to a file or filter it.",
+        .Timeout => "Command timed out after ${seconds_text(timeout_ms)} seconds. If it needs longer and isn't waiting for input, rerun with a larger timeout.\nExit code: ${exit_text(exit)}",
+        _ => if exit is .Some(.Code { code: 0 }) { "" } else { "Exit code: ${exit_text(exit)}" },
+    }
+}
+
+/// What the model needs to know of a command that goes on without the turn. `timeout_ms` is how long that waited, when
+/// it was not told to go on at once.
+pub fn background_text(id: str, pid: u64, path: str, timeout_ms: u64) -> str {
+    let late = if timeout_ms == 0 { "" } else { "\n\nThe command did not finish within its timeout of ${seconds_text(timeout_ms)} seconds and was moved to the background. Do not start another copy while it is running." }
+    "Command moved to the background (shell ID: $id).\nPID: $pid\nOutput is streaming to: $path$late\n$BACKGROUND_INSTRUCTION"
+}
+
+pub const BACKGROUND_INSTRUCTION: str = "You will be notified automatically when the command finishes. The notification will include the command's output. Unless the user explicitly asks otherwise, DO NOT poll for completion, even if you need the final result to continue. Repeatedly sleeping and reading or searching the output file is polling, not useful work. You may read the current output if it lets you do useful work now, but do not repeatedly check it while waiting for the command to finish. Keep working on anything that does not depend on the result. If you have nothing else to do, end your response; you will be resumed automatically when the command finishes."
+
+/// The message about a command that has ended. The command is in it as it was given, as in OpenCode, but what it
+/// printed cannot end the message early.
+pub fn command_report(id: str, command: str, state: str, body: str) -> str {
+    let safe = body.replace("</background-result", "&lt;/background-result")
+    "<background-result kind=\"shell\" id=\"$id\" state=\"$state\" command=\"$command\">\n$safe\n</background-result>"
+}
+
+/// The folder to start in, and why it cannot be used when it cannot.
+priv fn start_folder(args: std.json.Value, place: Place, given: Option<Gate>) -> str needs { std.sys.Fs } fails { ToolFault } {
+    let command = arg_text(args, "command") ?? ""
+    let .Some(asked) = arg_text(args, "workdir") else { return place.root.clone() }
+    let p = locate_path(asked, place) catch { std.sys.IoError { kind, .. } => fail io_fault("use", asked, kind) }
+    if given is .Some(g) && !g.is_about(p) {
+        fail ToolFault { text: "$asked now leads to ${p.real}, which was not allowed. Try again to ask for it." }
+    }
+    let st = std.sys.Fs.stat(p.real) catch { _ => fail ToolFault { text: "Unable to execute command: $command" } }
+    if !(st.kind is .Dir) { fail ToolFault { text: "Unable to execute command: $command" } }
+    p.real
+}

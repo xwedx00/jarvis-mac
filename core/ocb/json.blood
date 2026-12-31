@@ -1,0 +1,96 @@
+namespace ocb
+
+// Lenient readers: the server may add or drop fields, and a missing one reads as empty.
+
+pub fn text_at(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+pub fn num_at(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_u64() is .Some(n) { return n }
+        return (x.as_f64() ?? 0.0).to_u64()
+    }
+    0
+}
+
+pub fn flag_at(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false }
+}
+
+/// A list of texts, or an empty one.
+pub fn texts_at(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = v.get_view(key) else { return out }
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(x.as_str() ?? "") } }
+    out
+}
+
+/// Cuts the entries of the list under `data` out of a reply that arrives in pieces, so that neither
+/// the whole reply nor its tree is ever in memory. A tree takes many times the room of its text.
+pub struct Cutter {
+    /// The entry or the cursor being read or, between them, the last key.
+    held: std.bytes.Bytes
+    depth: u64 = 0
+    quoted: bool = false
+    escaped: bool = false
+    in_list: bool = false
+    in_cursor: bool = false
+    /// Whether the end of the list was seen.
+    pub whole: bool = false
+    /// Where the next page starts, when the reply says so.
+    pub next: str = ""
+}
+
+pub fn Cutter.new() -> Cutter { Cutter { held: std.bytes.Bytes.new() } }
+
+/// Reads the next piece and calls `f` with each entry that ends in it.
+pub fn Cutter.feed(mut c: Cutter, piece: [u8], f: (std.json.Value) -> ()) {
+    // Where the part of the piece that belongs in `held` starts.
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < piece.len() {
+        if c.quoted && !c.escaped {
+            // Texts can be megabytes long, such as a picture, so do not look at every byte.
+            i = std.bytes.find_byte2(piece, i, piece.len(), '"', '\\')
+            if i == piece.len() { break }
+        }
+        let b = piece[i]
+        i += 1
+        if c.quoted {
+            if c.escaped { c.escaped = false } else if b == '\\' { c.escaped = true } else {
+                c.quoted = false
+                if c.depth == 1 { c.held.push_bytes(piece[from..i - 1]) }
+            }
+        } else if b == '"' {
+            c.quoted = true
+            if c.depth == 1 { c.held.clear(); from = i }
+        } else if b == '{' || b == '[' {
+            c.depth += 1
+            if c.depth == 2 {
+                c.in_list = b == '[' && c.held.view_of() == b"data"
+                c.in_cursor = b == '{' && c.held.view_of() == b"cursor"
+            }
+            if (c.depth == 3 && c.in_list) || (c.depth == 2 && c.in_cursor) { c.held.clear(); from = i - 1 }
+        } else if (b == '}' || b == ']') && c.depth > 0 {
+            c.depth -= 1
+            if (c.depth == 2 && c.in_list) || (c.depth == 1 && c.in_cursor) {
+                c.held.push_bytes(piece[from..i])
+                let entry: Option<std.json.Value> = (try std.json.Value.parse_bytes(c.held.view_of())).ok()
+                if entry is .Some(v) { if c.in_list { f(v) } else { c.next = text_at(v, "next") } }
+            }
+            if c.depth == 1 {
+                if c.in_list { c.whole = true }
+                c.in_list = false
+                c.in_cursor = false
+            }
+        }
+    }
+    if (c.depth > 2 && c.in_list) || (c.depth > 1 && c.in_cursor) || (c.depth == 1 && c.quoted) { c.held.push_bytes(piece[from..piece.len()]) }
+}
+
+pub fn quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    out.into_str_lossy()
+}

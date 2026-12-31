@@ -1,0 +1,252 @@
+namespace engine
+
+// Sessions as files, to take along and to bring in, in the form that OpenCode has for them: `{info, messages}`.
+// Its own sessions are read in the same form, by `foreign.blood`.
+
+// --- Reading ---
+
+/// Gives what is in a file that a message only names by its hash.
+pub struct Lender { pub blobs: str = "" }
+
+/// Keeps the files of a message or a tool's result. One that cannot be had is left out.
+fn Lender.keep(l: Lender, list: std.json.Value, data: str) -> Vec<Attached> needs { std.sys.Fs } {
+    let out: Vec<Attached> = []
+    for i in 0..(if list.is_array() { list.len() } else { 0 }) {
+        let f = list.at_view(i) ?? continue
+        let uri = ocb.text_at(f, "uri")
+        let inline = if uri.starts_with("data:") && uri.contains(";base64,") { uri[(uri.find(";base64,") ?? 0) + 8..].clone() } else { ocb.text_at(f, "data") }
+        let hash = if uri.starts_with("media:") { uri[6..].clone() } else { "" }
+        let bytes: Vec<u8> = if !inline.is_empty() { std.enc.base64_decode_vec(inline, .Standard) ?? continue } else if !is_hash(hash) { continue } else {
+            if blob_path(data, hash).is_some() { read_blob(data, hash) ?? continue } else if l.blobs.is_empty() { continue } else { std.sys.Fs.read("${l.blobs}/$hash") ?? continue }
+        }
+        let a = Attached { hash: keep_blob(data, bytes) ?? continue, mime: ocb.text_at(f, "mime"), name: ocb.text_at(f, "name"), size: bytes.len() }
+        if f.get_view("source") is .Some(s) { a.from = ocb.text_at(s, "uri") }
+        if f.get_view("mention") is .Some(m) { a.mention = ocb.text_at(m, "text"); a.start = ocb.num_at(m, "start"); a.end = ocb.num_at(m, "end") }
+        out.push(a)
+    }
+    out
+}
+
+priv fn view_at(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? std.json.Value.Null }
+
+/// The text parts of what a tool came back with.
+priv fn told_text(list: std.json.Value) -> str {
+    let out: Vec<str> = []
+    for i in 0..(if list.is_array() { list.len() } else { 0 }) { if list.at_view(i) is .Some(c) && ocb.text_at(c, "type") == "text" { out.push(ocb.text_at(c, "text")) } }
+    std.text.join(out, "\n")
+}
+
+/// A JSON object as text, and nothing for anything else.
+priv fn object_text(v: std.json.Value) -> str { if v.is_object() && v.encode() != "{}" { v.encode() } else { "" } }
+
+fn Lender.piece(l: Lender, p: std.json.Value, data: str) -> Option<Piece> needs { std.sys.Fs } {
+    match ocb.text_at(p, "type") {
+        "text" => .Some(.Text { text: ocb.text_at(p, "text") }),
+        // Without what the provider signed, a thought is only there to be read.
+        "reasoning" => { let t = view_at(p, "time"); .Some(.Thought { text: ocb.text_at(p, "text"), signature: "", began: ocb.num_at(t, "created"), ended: ocb.num_at(t, "completed") }) },
+        "tool" => {
+            let s = view_at(p, "state")
+            let status = ocb.text_at(s, "status")
+            let given = view_at(s, "input")
+            let content = view_at(s, "content")
+            let state: CallState = match status { "completed" => .Done, "error" => .Failed, _ => .Running }
+            let error = ocb.text_at(view_at(s, "error"), "message")
+            .Some(.Tool {
+                id: ocb.text_at(p, "id"), name: ocb.text_at(p, "name"), args: if given.is_object() { given.encode() } else { "{}" }, state,
+                text: told_text(content), metadata: object_text(view_at(s, "metadata")), error, files: l.keep(content, data), ran: ocb.num_at(view_at(p, "time"), "ran"), ended: ocb.num_at(view_at(p, "time"), "completed"),
+            })
+        },
+        _ => .None,
+    }
+}
+
+/// A message as ocb saves it. `None` for a kind that ocb has no use for, and for one that never came to its end.
+/// What is in files goes into the data folder.
+pub fn Lender.message(l: Lender, v: std.json.Value, data: str) -> Option<Saved> needs { std.sys.Fs } {
+    let time = view_at(v, "time")
+    let m = Saved { id: ocb.text_at(v, "id"), kind: .User, text: ocb.text_at(v, "text"), created: ocb.num_at(time, "created"), completed: ocb.num_at(time, "completed") }
+    if !is_message_id(m.id) { return .None }
+    let model = view_at(v, "model")
+    m.provider = ocb.text_at(model, "providerID")
+    m.model = ocb.text_at(model, "id")
+    m.variant = ocb.variant_at(model)
+    m.agent = ocb.text_at(v, "agent")
+    m.cost = ocb.money_at(v, "cost")
+    m.error = ocb.text_at(view_at(v, "error"), "message")
+    let t = view_at(v, "tokens")
+    let cache = view_at(t, "cache")
+    m.tokens = Tokens { input: ocb.num_at(t, "input"), output: ocb.num_at(t, "output"), reasoning: ocb.num_at(t, "reasoning"), cache_read: ocb.num_at(cache, "read"), cache_write: ocb.num_at(cache, "write") }
+    match ocb.text_at(v, "type") {
+        "user" => { m.files = l.keep(view_at(v, "files"), data) },
+        "synthetic" => { m.kind = .Report; m.about = ocb.text_at(v, "description") },
+        "skill" => { m.kind = .Skill; m.about = ocb.text_at(v, "name"); m.note = ocb.text_at(v, "skill") },
+        "idle" => { m.kind = .Idle; m.note = ocb.text_at(v, "outcome") },
+        "shell" => {
+            if ocb.text_at(v, "status") == "running" { return .None }
+            m.kind = .Shell
+            m.text = ocb.text_at(view_at(v, "output"), "output")
+            if ocb.flag_at(view_at(v, "metadata"), "background") { m.note = REPORTED.clone() }
+            m.ran = .Some(Ran { shell: ocb.text_at(v, "shellID"), command: ocb.text_at(v, "command"), status: ocb.text_at(v, "status"), exit: if v.get_view("exit") is .Some(n) { n.as_u64() } else { .None } })
+        },
+        "compaction" => {
+            if ocb.text_at(v, "status") == "running" { return .None }
+            m.kind = .Compaction
+            m.text = ocb.text_at(v, "summary")
+            m.completed = std.num.max(m.completed, m.created)
+        },
+        "assistant" => {
+            if m.completed == 0 && m.error.is_empty() { return .None }
+            m.kind = .Assistant
+            m.finish = finish_from_opencode(ocb.text_at(v, "finish"))
+            m.first_token = ocb.num_at(time, "firstToken")
+            m.streamed = ocb.num_at(time, "streamed")
+            let parts = view_at(v, "content")
+            for i in 0..(if parts.is_array() { parts.len() } else { 0 }) { if l.piece(parts.at(i) ?? continue, data) is .Some(p) { m.pieces.push(p) } }
+        },
+        _ => return .None,
+    }
+    .Some(m)
+}
+
+/// IDs go into requests and are looked for in files.
+priv fn is_message_id(id: str) -> bool { !id.is_empty() && id.len() <= 100 && id.skip_bytes(0, { c => c == '_' || c == '-' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }) == id.len() }
+
+/// A session's details as OpenCode has them, without where it is.
+pub fn info_from(v: std.json.Value) -> SessionInfo {
+    let time = view_at(v, "time")
+    let model = view_at(v, "model")
+    let agent = ocb.text_at(v, "agent")
+    let revert = ocb.text_at(view_at(v, "revert"), "messageID")
+    SessionInfo {
+        id: ocb.text_at(v, "id"), directory: ocb.text_at(view_at(v, "location"), "directory"), title: ocb.text_at(v, "title"), agent: if agent.is_empty() { "build" } else { agent },
+        provider: ocb.text_at(model, "providerID"), model: ocb.text_at(model, "id"), variant: ocb.variant_at(model), created: ocb.num_at(time, "created"), updated: ocb.num_at(time, "updated"),
+        parent: ocb.text_at(v, "parentID"), archived: ocb.num_at(time, "archived"), fork: ocb.text_at(view_at(v, "fork"), "sessionID"),
+        // The files of that are in snapshots that are not here.
+        revert: if revert.is_empty() { "" } else { "{\"messageID\":${ocb.quote(revert)},\"files\":[]}" },
+    }
+}
+
+/// Writes a session that was read from elsewhere, whole or not at all. `spent` is what it cost by its own account.
+pub fn keep_whole(data: str, info: SessionInfo, messages: Vec<Saved>, spent: Used) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sum = Used {}
+    for m in messages { sum = sum.plus(m.tokens, m.cost) }
+    let none = Tokens {}
+    let records: Vec<LogRecord> = [.Info { info: info.clone() }]
+    for m in messages { records.push(.Message { message: m.clone() }) }
+    if spent.tokens != none || spent.cost > 0 { records.push(.Spent { more: spent, less: sum }) }
+    write_private(session_file(data, info.id)?, write_log(records))?
+    append_log(index_file(data), log_line { mut w => write_log_info(mut w, info) }, true)?
+}
+
+priv fn spent_of(info: std.json.Value) -> Used {
+    let t = view_at(info, "tokens")
+    let cache = view_at(t, "cache")
+    Used { tokens: Tokens { input: ocb.num_at(t, "input"), output: ocb.num_at(t, "output"), reasoning: ocb.num_at(t, "reasoning"), cache_read: ocb.num_at(cache, "read"), cache_write: ocb.num_at(cache, "write") }, cost: ocb.money_at(info, "cost") }
+}
+
+/// `POST /api/session/import {info, messages, location?}`: a session with the ID that it had.
+@cold
+pub fn Hub.on_import(h: Hub, method: str, r: Route, body: std.json.Value) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    if method != "post" { fail no_such(method, r) }
+    let data = h.setup.place.data.clone()
+    let from = view_at(body, "info")
+    let list = view_at(body, "messages")
+    if !from.is_object() || !list.is_array() { fail invalid("That is no session: it has no info and messages") }
+    let info = info_from(from)
+    if !is_session_id(info.id) || info.id.len() > 100 { fail invalid("The session has no ID that can be used") }
+    if h.info(info.id).is_some() || (std.sys.Fs.exists("${sessions_dir(data)}/${info.id}.jsonl") ?? true) { fail Refusal { status: 409, tag: "ConflictError", message: "Session already exists: ${info.id}", about: "\"resource\":${ocb.quote(info.id)}," } }
+    let dir = ocb.text_at(view_at(body, "location"), "directory")
+    if dir.is_empty() { dir = h.setup.place.root.clone() }
+    if !is_folder(dir) { fail invalid("Directory does not exist: $dir") }
+    if !info.parent.is_empty() && h.info(info.parent).is_none() { fail missing("Session", "sessionID", info.parent) }
+    info.directory = std.sys.Fs.resolve(dir) ?? dir
+    info.project = project_of(info.directory).id
+    info.updated = now_ms()
+    if info.created == 0 { info.created = info.updated }
+    let messages: Vec<Saved> = []
+    let seen: Set<str> = Set.new()
+    let l = Lender {}
+    for i in 0..list.len() {
+        let .Some(m) = l.message(list.at(i) ?? continue, data) else { continue }
+        if !seen.insert(m.id.clone()) { fail Refusal { status: 409, tag: "ConflictError", message: "Message IDs repeat in the session: ${info.id}", about: "\"resource\":${ocb.quote(info.id)}," } }
+        messages.push(m)
+    }
+    try { keep_whole(data, info, messages, spent_of(from))? } catch { e => fail unsaved(e) }
+    h.state.with { mut s => s.infos.push(info.clone()) }
+    h.emit("session.created", info.directory, info.id, "{\"sessionID\":${ocb.quote(info.id)},\"title\":${ocb.quote(info.title)},\"agent\":${ocb.quote(info.agent)},\"location\":{\"directory\":${ocb.quote(info.directory)}}}")
+    wrapped(h.session_json(info, Used {}))
+}
+
+// --- Writing ---
+
+/// `GET …/export?sanitize=`: all of a session, with the files that are in it.
+@cold
+fn Hub.export_session(h: Hub, info: SessionInfo, clean: bool) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    let data = h.setup.place.data.clone()
+    let .Some(s) = Parts.load(data, info.id) else { fail missing("Session", "sessionID", info.id) }
+    let spent = Used {}
+    let out: Vec<str> = []
+    for m in s.messages {
+        spent = spent.plus(m.tokens, m.cost)
+        // OpenCode has no such message, but the sum has it.
+        if m.is_only_cost() { continue }
+        if m.kind == .Assistant && m.completed == 0 && m.error.is_empty() { continue }
+        if m.kind == .Compaction && m.error.is_empty() && !has_summary(m) { continue }
+        let w = std.json.Writer.new()
+        write_shown_message(mut w, if clean { redacted(m) } else { m.clone() }, false)
+        out.push(if clean { w.finish() } else { with_contents(w.finish(), m, data) })
+    }
+    let about = s.info.clone()
+    if clean {
+        about.title = redact("session-title", about.id, about.title)
+        about.directory = "/${redact("session-directory", about.id, about.directory)}"
+        about.goal = ""
+        // That is a folder, too.
+        about.project = ""
+        if read_undone(about.revert) is .Some(u) { about.revert = "{\"messageID\":${ocb.quote(u.message)},\"files\":[]}" }
+    }
+    wrapped("{\"info\":${h.session_json(about, spent.all(s.more, s.less))},\"messages\":[${std.text.join(out, ",")}]}")
+}
+
+/// A message with what is in its files, in place of the names that only this computer knows.
+priv fn with_contents(json: str, m: Saved, data: str) -> str needs { std.sys.Fs } {
+    let out = json.clone()
+    for f in m.files {
+        let .Some(bytes) = read_blob(data, f.hash) else { continue }
+        let whole = f.json()
+        out = out.replace(whole, "{\"data\":\"${base64_text(bytes)}\"${whole[whole.find(",\"mime\"") ?? 0..]}")
+    }
+    for p in m.pieces {
+        let .Tool { files, .. } = p else { continue }
+        for f in files { if read_blob(data, f.hash) is .Some(bytes) { out = out.replace("\"uri\":\"media:${f.hash}\"", "\"uri\":\"data:${f.mime};base64,${base64_text(bytes)}\"") } }
+    }
+    out
+}
+
+priv fn base64_text(bytes: [u8]) -> str {
+    let out: Vec<u8> = Vec.filled<u8>(std.enc.base64_encoded_len(bytes.len(), .Standard), 0)
+    let n = std.enc.base64_encode_into(bytes, .Standard, mut out)
+    std.text.from_utf8_lossy(out[0..n])
+}
+
+/// OpenCode's words for what was taken out.
+priv fn redact(kind: str, id: str, text: str) -> str { if text.trim().is_empty() { text.clone() } else { "[redacted:$kind:$id]" } }
+
+/// A message without what anybody said, wrote or read.
+priv fn redacted(m: Saved) -> Saved {
+    let id = m.id.clone()
+    let pieces: Vec<Piece> = []
+    for p in m.pieces {
+        pieces.push(match p {
+            .Text { text } => Piece.Text { text: redact("text", id, text) },
+            .Thought { text, began, ended, .. } => Piece.Thought { text: redact("reasoning", id, text), signature: "", began, ended },
+            .Tool { id: call, name, state, text, metadata, error, ran, ended, .. } => Piece.Tool {
+                id: call.clone(), name: name.clone(), args: "{\"redacted\":${ocb.quote("tool-input:$id")}}", state, text: redact("tool-output", id, text),
+                metadata: if metadata.is_empty() { "" } else { "{\"redacted\":${ocb.quote("tool-metadata:$id")}}" }, error: redact("tool-error", id, error), ran, ended,
+            },
+        })
+    }
+    let kind = match m.kind { .User | .Assistant => "text", .Report => "synthetic", .Compaction => "compaction-summary", .Shell => "shell-output", .Skill => "skill", .Idle => "idle" }
+    let ran: Option<Ran> = if m.ran is .Some(r) { .Some(Ran { command: redact("shell-command", id, r.command), path: "", ..r.clone() }) } else { .None }
+    Saved { text: redact(kind, id, m.text), about: if m.kind == .Skill { m.about.clone() } else { redact("synthetic-description", id, m.about) }, pieces, files: [], ran, error: redact("error", id, m.error), tree_before: "", tree_after: "", changed: [], ..m.clone() }
+}

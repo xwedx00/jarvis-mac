@@ -1,0 +1,494 @@
+namespace engine
+
+// MCP servers. `Settings.mcp` names them. Each one that is on has a task of its own, which starts it or
+// connects to it and stays until that ends. Its tools go on the table with `Hub.set_tools`. How messages
+// travel is in `mcp_link.blood`, what they mean in `mcp_words.blood`, signing in in `mcp_login.blood`.
+//
+// A server that is lost keeps its tools on the table, as in OpenCode, and the next call of one connects
+// again. One that never came is tried again when a session takes a step, less and less often.
+
+/// How a server is, in OpenCode's words.
+@derive(Copy, Eq, Show)
+pub enum McpPhase { Pending, Connected, Disabled, Failed, NeedsAuth }
+
+/// A call under way, for telling whose session a server asks for input in.
+@derive(Eq, Show)
+pub struct McpCaller { pub sid: str, pub slot: u64, pub call: str, pub dir: str }
+
+/// Something that needs a task. Every `Job.Mcp` takes one.
+pub enum McpChore {
+    /// Connects, and stays for as long as that lasts.
+    Start
+    /// Asks for the tools again.
+    List
+    /// Asks for the prompts again.
+    Prompts
+    /// Asks the person something for the server. `id` is its question's, as JSON.
+    Ask { id: str, params: std.json.Value, by: Option<McpCaller> }
+}
+
+pub struct McpServer {
+    pub def: McpDef
+    /// Whether it should run: what the settings say, until the person says something else.
+    pub on: bool
+    pub phase: McpPhase = .Pending
+    /// Why it failed, or needs a sign-in.
+    pub error: str = ""
+    pub title: str = ""
+    /// What it tells models about itself.
+    pub advice: str = ""
+    /// Tools it has that are not offered, each with the reason.
+    pub left_out: Vec<str> = []
+    pub prompts: Vec<McpPrompt> = []
+    /// Whether a task looks after it, whether that is to begin anew, and whether to forget the server after.
+    live: bool = false
+    again: bool = false
+    gone: bool = false
+    /// How often in a row it could not be reached, and when to try again.
+    tries: u64 = 0
+    retry_at: Option<u64> = .None
+    chores: Vec<McpChore> = []
+    callers: Vec<McpCaller> = []
+    now: McpNow = McpNow {}
+}
+
+/// What holds for one connection only.
+pub struct McpNow {
+    link: McpLink = McpLink {}
+    since: u64 = 0
+    /// Whether it says so when its tools change, and whether they are being listed or have changed since.
+    news: bool = false
+    listing: bool = false
+    stale: bool = false
+    /// The first thing it printed that was no message.
+    stray: str = ""
+    /// Its questions that the person has not answered, as the ID it gave and that of the form.
+    asking: Vec<(str, str)> = []
+    /// Why it was ended, when it was not the person.
+    why: Option<McpFault> = .None
+}
+
+/// What is kept about the servers while this runs. It lives in `State`, so look at it under the lock.
+pub struct McpState { pub list: Vec<McpServer> = [] }
+
+/// The limits when the settings name none, as in OpenCode.
+priv const MCP_START_MS: u64 = 30_000
+priv const MCP_LIST_MS: u64 = 30_000
+priv const MCP_CALL_MS: u64 = 43_200_000
+/// How long a step waits for servers that are still connecting, from when they began, and for tools that
+/// just changed.
+priv const MCP_GRACE_NS: u64 = 2_000_000_000
+priv const MCP_NEWS_NS: u64 = 500_000_000
+/// The waits before a server that never came is tried again: 2 s, then four times as long, six times.
+priv const MCP_AGAIN_NS: u64 = 2_000_000_000
+priv const MCP_TRIES: u64 = 6
+/// The most of a server's advice that goes to models.
+priv const MCP_ADVICE: u64 = 20_000
+
+priv fn or_else(ms: u64, usual: u64) -> u64 { if ms == 0 { usual } else { ms } }
+
+/// The name of a server's place among the programs beside the engine.
+priv fn mcp_owner(name: str) -> str { "mcp $name" }
+
+priv fn mcp_maker(name: str) -> Maker { .Mcp { server: name.clone() } }
+
+/// Looks at a server, or changes what is known about it, under the lock. False when there is none.
+pub fn Hub.on_server(h: Hub, name: str, f: (mut McpServer) -> ()) -> bool {
+    h.state.with { mut s =>
+        for x in mut s.servers.list { if x.def.name == name { f(mut x); return true } }
+        false
+    }
+}
+
+/// What the settings say about a server.
+pub fn Hub.server_def(h: Hub, name: str) -> Option<McpDef> {
+    let def: Option<McpDef> = .None
+    h.on_server(name) { mut x => if !x.gone { def = .Some(x.def.clone()) } }
+    def
+}
+
+/// A text of the settings for the person, without the values that were filled into it: one can be a key.
+pub fn Hub.unfilled(h: Hub, text: str) -> str { h.state.with { mut s => s.settings.unfilled(text) } }
+
+/// Tells the task of a server to end.
+fn Hub.end_link(h: Hub, name: str) { h.stop_partner(mcp_owner(name)) }
+
+/// Has a server connect, from the start when it is connected. `anew` forgets how often that failed.
+pub fn Hub.begin_link(h: Hub, name: str, anew: bool, mut todo: Vec<Job>) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let live = false
+    let known = h.on_server(name) { mut x =>
+        x.on = true
+        if anew { x.tries = 0 }
+        live = std.mem.replace(mut x.live, true)
+        x.again = live
+        if live { return }
+        x.phase = .Pending
+        x.now.since = now
+        x.chores.push(.Start)
+    }
+    if live { h.end_link(name) } else if known { todo.push(.Mcp { name: name.clone() }) }
+}
+
+/// Switches a server off, and forgets it with `gone`.
+fn Hub.shut_server(h: Hub, name: str, gone: bool) {
+    h.drop_tools(mcp_maker(name))
+    let live = false
+    h.on_server(name) { mut x =>
+        x.on = false
+        x.gone = gone
+        x.phase = .Disabled
+        x.error = ""
+        x.advice = ""
+        live = x.live
+    }
+    if live { h.end_link(name) }
+    else if gone { h.state.with { mut s => s.servers.list.retain { x => x.def.name != name } } }
+}
+
+/// Adds a job for every server that should run and does not, and stops those that should not.
+pub fn Hub.mcp_jobs(h: Hub, mut todo: Vec<Job>) needs { Io, Parts } {
+    let (defs, had) = h.state.with { mut s => (s.settings.mcp.clone(), [x.def.clone() for x in s.servers.list if !x.gone]) }
+    for old in had { if !defs.any({ d => d.name == old.name }) { h.shut_server(old.name, true); h.tell_server(old.name) } }
+    for d in defs {
+        if had.contains(d) { continue }
+        let known = h.on_server(d.name) { mut x => x.def = d.clone(); x.gone = false }
+        if !known { h.state.with { mut s => s.servers.list.push(McpServer { def: d.clone(), on: !d.off }) } }
+        h.drop_tools(mcp_maker(d.name))
+        if d.off { h.shut_server(d.name, false) } else {
+            h.offer_kept(d.name)
+            h.begin_link(d.name, true, mut todo)
+        }
+        h.tell_server(d.name)
+    }
+}
+
+/// The task of one server.
+pub fn Hub.run_mcp_server(h: Hub, name: str) needs { Io, Parts } {
+    let next: Option<McpChore> = .None
+    h.on_server(name) { mut x => if !x.chores.is_empty() { next = (try std.Vec.remove(mut x.chores, 0)).ok() } }
+    match next {
+        .None => {},
+        .Some(.Start) => h.keep_link(name),
+        .Some(.List) => h.list_again(name),
+        .Some(.Prompts) => if h.partner_slot(mcp_owner(name)) is .Some(slot) { h.take_prompts(name, slot) },
+        .Some(.Ask { id, params, by }) => h.ask_person(name, id, params, by),
+    }
+}
+
+/// Has a task do something for a server. From any task.
+pub fn Hub.server_chore(h: Hub, name: str, chore: McpChore) {
+    if h.on_server(name, { mut x => x.chores.push(chore.clone()) }) { let _ = h.later(.Mcp { name: name.clone() }) }
+}
+
+// --- As long as it runs ---
+
+/// Connects to a server and stays with it, again and again while the person wants that.
+fn Hub.keep_link(h: Hub, name: str) needs { Io, Parts } {
+    let lock = hold_lock(h.setup.place.data, mcp_owner(name))
+    let path = if lock.is_some() { lock_path(h.setup.place.data, mcp_owner(name)) } else { "" }
+    while true {
+        let fault = McpFault { kind: .Broken, text: "Too many programs and sign-ins run at once" }
+        // Its place comes first: whoever wants it to end from now on leaves word there.
+        let place = h.open_partner(mcp_owner(name))
+        if place is .Some(slot) {
+            if h.link_begins(name, path, slot) is .Some(d) {
+                h.tell_server(name)
+                fault = if d.url.is_empty() { h.serve_here(d, slot, path) } else { h.serve_there(d, slot) }
+            }
+        }
+        h.partner_over(mcp_owner(name))
+        if raised(h.quit) || !h.link_ended(name, fault) { break }
+    }
+    h.tell_server(name)
+    if move lock is .Some(fd) { std.sys.Fs.close_quiet(move fd); remove_quiet(path) }
+}
+
+/// What to connect to now, or nothing when it is not wanted any more.
+fn Hub.link_begins(h: Hub, name: str, lock: str, slot: u64) -> Option<McpDef> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let wanted: Option<McpDef> = .None
+    h.on_server(name) { mut x =>
+        // It begins with what is wanted now, so a word to end from a moment ago is heard already.
+        h.slots[slot].set(false)
+        x.again = false
+        if !x.on || x.gone { return }
+        x.phase = .Pending
+        x.now = McpNow { since: now, link: McpLink { def: x.def.clone(), way: if x.def.url.is_empty() { .Lines } else { .Posts }, url: x.def.url.clone(), lock: lock.clone() } }
+        wanted = .Some(x.def.clone())
+    }
+    if raised(h.quit) { .None } else { wanted }
+}
+
+/// Notes how a server is once its task has nothing left to do. True when it is to begin anew.
+fn Hub.link_ended(h: Hub, name: str, fault: McpFault) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    // What a server says may be anything, a key included.
+    let keys = h.keys()
+    let (missing, more) = (false, false)
+    h.on_server(name) { mut x =>
+        more = x.on && x.again
+        if more { return }
+        x.live = false
+        if !x.on { return }
+        let was = x.phase == .Connected
+        let why = x.now.why ?? fault.clone()
+        x.phase = if why.kind == .SignIn { .NeedsAuth } else { .Failed }
+        x.error = hide_keys(why.text, keys)
+        missing = why.kind == .Missing && !was
+        if missing { x.advice = "" }
+        x.tries = if was { 0 } else { x.tries + 1 }
+        // One that was there a moment ago is tried again by the next call.
+        x.retry_at = if why.kind == .SignIn { .None } else if was { .Some(now) }
+            else if why.kind is .Missing | .Broken || x.tries > MCP_TRIES { .None }
+            else { .Some(now + (MCP_AGAIN_NS << (2 * (x.tries - 1)))) }
+    }
+    if missing {
+        h.drop_tools(mcp_maker(name))
+        h.forget_kept(name)
+    }
+    h.state.with { mut s => s.servers.list.retain { x => !x.gone || x.live } }
+    more
+}
+
+/// Ends the connection because of something that was found out elsewhere.
+pub fn Hub.break_link(h: Hub, name: str, why: McpFault) {
+    h.on_server(name) { mut x => if x.now.why.is_none() { x.now.why = .Some(why.clone()) } }
+    h.end_link(name)
+}
+
+/// Says hello to a server and takes in its tools. The rest of its task only listens from then on.
+pub fn Hub.greet(h: Hub, d: McpDef, slot: u64) -> Result<(), McpFault> needs { Io, Parts } {
+    let hello = h.ask_patiently(d.name, "initialize", hello_json(), slot, or_else(d.start_ms, MCP_START_MS))
+    if hello is .Err(e) { return .Err(e.clone()) }
+    let v = std.json.Value.parse(hello.ok() ?? "") ?? std.json.Value.Null
+    let version = ocb.text_at(v, "protocolVersion")
+    if !is_known_version(version) { return .Err(McpFault { kind: .Broken, text: "It speaks a revision of MCP that is not known here: ${if version.is_empty() { "it does not say which" } else { ocb.fit(ocb.tidy(version), 40) }}" }) }
+    let title = if v.get_view("serverInfo") is .Some(i) { ocb.text_at(i, "title").trim().clone() } else { "" }
+    let (has_tools, news) = if v.get_view("capabilities") is .Some(c) && c.get_view("tools") is .Some(t) { (true, ocb.flag_at(t, "listChanged")) } else { (false, false) }
+    h.on_server(d.name) { mut x =>
+        x.now.link.version = version.clone()
+        x.now.news = news
+        x.title = ocb.fit(ocb.tidy(title), 60)
+        x.advice = clipped(ocb.text_at(v, "instructions").trim(), MCP_ADVICE)
+    }
+    h.say(d.name, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    // What changes from now on may be missing in the list.
+    h.on_server(d.name) { mut x => x.now.stale = false }
+    if !has_tools { h.drop_tools(mcp_maker(d.name)); h.keep_tools(d.name, []) }
+    else if h.take_tools(d.name, slot) is .Err(e) { return .Err(e.clone()) }
+    let due = false
+    h.on_server(d.name) { mut x =>
+        x.phase = .Connected
+        x.error = ""
+        x.tries = 0
+        x.retry_at = .None
+        due = x.now.stale && has_tools && !x.now.listing && !x.chores.any({ c => c is .List })
+        if !has_tools { x.now.stale = false }
+    }
+    if due { h.server_chore(d.name, .List) }
+    h.tell_server(d.name)
+    if v.get_view("capabilities") is .Some(c) && c.get_view("prompts").is_some() { h.take_prompts(d.name, slot) } else { h.on_server(d.name) { mut x => x.prompts = [] } }
+    .Ok(())
+}
+
+/// Asks for the tools after the server said that they changed. One task at a time: another change in
+/// the meantime makes it ask once more.
+fn Hub.list_again(h: Hub, name: str) needs { Io, Parts } {
+    let mine = false
+    let gap: u64 = 100
+    h.on_server(name) { mut x => x.now.stale = true; mine = !std.mem.replace(mut x.now.listing, true) }
+    while mine {
+        h.on_server(name) { mut x =>
+            mine = std.mem.replace(mut x.now.stale, false) && x.phase == .Connected
+            x.now.listing = mine
+        }
+        let .Some(slot) = h.partner_slot(mcp_owner(name)) else { return }
+        if !mine { return }
+        // When this fails the tools stay as they were. A server that is gone is noticed by its own task.
+        if h.take_tools(name, slot) is .Err(e) { h.link_fault(name, e) } else { h.tell_server(name) }
+        // Some servers say that their tools changed whenever they are asked for them.
+        h.nap(slot, gap)
+        gap = std.num.min(gap * 2, 10_000)
+    }
+}
+
+// --- What sessions want of them ---
+
+/// Before a step: tries servers again that are due, and gives those that just began a moment to be there.
+pub fn Hub.await_servers(h: Hub, r: Run) needs { Io } {
+    let began = std.sys.Clock.now()
+    let due = h.state.with { mut s => [x.def.name.clone() for x in s.servers.list if x.on && !x.live && x.tries > 0 && x.retry_at is .Some(at) && at <= began] }
+    let todo: Vec<Job> = []
+    for name in due { h.begin_link(name, false, mut todo) }
+    for j in todo { let _ = h.later(j.clone()) }
+    while !h.slots[r.slot].stopped() {
+        let now = std.sys.Clock.now()
+        let waits = h.state.with { mut s => s.servers.list.any({ x => x.keeps_waiting(s.tools, began, now) }) }
+        if !waits { return }
+        h.nap(r.slot, 20)
+    }
+}
+
+/// Whether a step that `began` then had better wait for this server.
+priv fn McpServer.keeps_waiting(x: McpServer, tools: Vec<ExtraTool>, began: u64, now: u64) -> bool {
+    // When a call changed the tools, the model may want the new ones now.
+    if x.phase == .Connected { return (x.now.listing || x.now.stale) && now < began + MCP_NEWS_NS }
+    // One that is tried again has had its moment, and one with tools from last time needs none.
+    x.phase == .Pending && x.tries == 0 && now < x.now.since + MCP_GRACE_NS && !tools.any({ t => t.maker is .Mcp { server } && server == x.def.name })
+}
+
+/// Waits until a server can be called, connecting again when it was lost. Returns why it cannot be.
+pub fn Hub.server_ready(h: Hub, name: str, slot: u64) -> str needs { Io } {
+    let tried = false
+    while !h.slots[slot].stopped() {
+        let now = std.sys.Clock.now()
+        let (phase, error, soon, due): (McpPhase, str, bool, bool) = (.Pending, "", false, false)
+        let known = h.on_server(name) { mut x =>
+            phase = x.phase
+            error = x.error.clone()
+            soon = x.retry_at.is_some()
+            due = x.on && !x.live && x.retry_at is .Some(at) && at <= now
+        }
+        if !known { return "MCP server \"$name\" is not available" }
+        if due && !tried {
+            tried = true
+            let todo: Vec<Job> = []
+            h.begin_link(name, false, mut todo)
+            for j in todo { let _ = h.later(j.clone()) }
+            continue
+        }
+        match phase {
+            .Connected => return "",
+            .Pending => {},
+            .Disabled => return "MCP server \"$name\" is disabled.",
+            .NeedsAuth => return "MCP server \"$name\" needs authentication: $error. Sign in from /mcps.",
+            .Failed => return if soon { "MCP server \"$name\" lost its connection: $error. It reconnects on the next call; try again shortly." } else { "MCP server \"$name\" is not connected: $error. Reconnect it from /mcps." },
+        }
+        h.nap(slot, 20)
+    }
+    INTERRUPTED
+}
+
+/// Runs a call of one of a server's tools. It was allowed already.
+pub fn Hub.run_mcp_tool(h: Hub, r: Run, m: Saved, c: Asked, t: ExtraTool, server: str, args: std.json.Value) -> Ended needs { Io, Parts } {
+    let by = McpCaller { sid: r.sid.clone(), slot: r.slot, call: "${m.id} ${c.id}", dir: r.place.root.clone() }
+    let what = "MCP tool \"${t.own_name}\" on server \"$server\""
+    for last in [false, true] {
+        let why = h.server_ready(server, r.slot)
+        if !why.is_empty() { return Ended.failed("tool.execution", why) }
+        let ms: u64 = 0
+        h.on_server(server) { mut x => x.callers.push(by.clone()); ms = x.def.call_ms }
+        let got = h.ask_server(server, "tools/call", call_json(t.own_name, args, c.id, r.sid), r.slot, or_else(ms, MCP_CALL_MS), .Some(by.clone()))
+        h.on_server(server) { mut x => x.callers.retain { y => y != by } }
+        h.end_questions(by)
+        // It may have said something beside its answer.
+        if h.partner_slot(mcp_owner(server)) is .Some(there) { h.slots[there].ring() }
+        let .Err(e) = got else { return Ended { outcome: mcp_outcome(std.json.Value.parse(got.ok() ?? "") ?? std.json.Value.Null, h.setup.place.data, r.place.room) } }
+        h.link_fault(server, e)
+        match e.kind {
+            // It did not know the session, so it did nothing yet. In all other cases it may have.
+            .Forgotten => if !last { continue },
+            .Stopped => return Ended.stopped(INTERRUPTED),
+            .Lost => return Ended.failed("tool.execution", "$what lost its reply before it finished. It may already have run, and ocb did not repeat it. Check before calling it again."),
+            _ => {},
+        }
+        return Ended.failed("tool.execution", "$what failed: ${if e.kind == .Gone { h.why_it_ended(server, r.slot) } else { e.text }}")
+    }
+    Ended.failed("tool.execution", "$what failed")
+}
+
+/// Takes note when what went wrong with a request ends the connection.
+pub fn Hub.link_fault(h: Hub, name: str, e: McpFault) {
+    if e.kind == .SignIn { h.break_link(name, e) }
+    if e.kind != .Forgotten { return }
+    // Two calls can find out at once. The second one must not end what the first one began.
+    let mine = false
+    h.on_server(name) { mut x =>
+        mine = x.now.link.session == e.session && x.phase == .Connected
+        if mine { x.phase = .Pending; x.again = true }
+    }
+    if mine { h.end_link(name) }
+}
+
+/// Why a server that ended in the middle of a call did. Its own task finds out a moment later.
+fn Hub.why_it_ended(h: Hub, name: str, slot: u64) -> str needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 2_000_000_000
+    while !h.slots[slot].stopped() && std.sys.Clock.now() < until {
+        let said = ""
+        h.on_server(name) { mut x => if x.phase != .Connected { said = x.error.clone() } }
+        if !said.is_empty() { return said }
+        h.nap(slot, 20)
+    }
+    "The connection was closed"
+}
+
+/// What servers want models to know, after the rest of the system prompt. Only those count whose tools
+/// are offered.
+pub fn Hub.with_server_advice(h: Hub, system: str, tools: Vec<ToolSpec>) -> str {
+    let said = h.state.with { mut s =>
+        [(x.def.name.clone(), x.advice.clone()) for x in s.servers.list if !x.advice.is_empty() && s.tools.any({ t => t.maker is .Mcp { server } && server == x.def.name && tools.any({ o => o.name == t.name }) })]
+    }
+    if said.is_empty() { return system.clone() }
+    said.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    let out = "$system\n\n<mcp_instructions>"
+    for (name, advice) in said { out.push("\n  <server name=\"${name.replace("\"", "'")}\">\n    ${advice.replace("\n", "\n    ")}\n  </server>") }
+    out.push("\n</mcp_instructions>")
+    out
+}
+
+// --- For the screen ---
+
+pub fn McpPhase.word(p: McpPhase) -> str {
+    match p { .Pending => "pending", .Connected => "connected", .Disabled => "disabled", .Failed => "failed", .NeedsAuth => "needs_auth" }
+}
+
+/// Whether a server can be signed in to. Not when the settings say which key to send.
+pub fn McpDef.can_sign_in(d: McpDef) -> bool { !d.url.is_empty() && d.sign_in && !d.headers.any({ x => std.text.ascii_lower_str(x.0) == "authorization" }) }
+
+/// A server as OpenCode lists it. `leftOut` is not in OpenCode's list.
+priv fn McpServer.json(x: McpServer) -> str {
+    let error = if x.phase is .Failed | .NeedsAuth { ",\"error\":${ocb.quote(x.error)}" } else { "" }
+    let title = if x.phase == .Connected && !x.title.is_empty() { ",\"title\":${ocb.quote(x.title)}" } else { "" }
+    let sign_in = if x.def.can_sign_in() { ",\"integrationID\":${ocb.quote("$MCP_LOGIN${x.def.name}")}" } else { "" }
+    "{\"name\":${ocb.quote(x.def.name)},\"status\":{\"status\":\"${x.phase.word()}\"$error}$title$sign_in,\"leftOut\":${list_json(x.left_out)}}"
+}
+
+/// Tells the screen that a server or its tools changed. OpenCode only says which.
+pub fn Hub.tell_server(h: Hub, name: str) needs { std.sys.Clock, Parts } {
+    if raised(h.quit) { return }
+    let more = ""
+    h.on_server(name) { mut x => more = ",\"status\":\"${x.phase.word()}\",\"error\":${ocb.quote(if x.phase is .Failed | .NeedsAuth { x.error } else { "" })},\"leftOut\":${list_json(x.left_out)}" }
+    h.emit("mcp.status.changed", h.setup.place.root, "", "{\"server\":${ocb.quote(name)}$more}")
+}
+
+/// What to tell a person about a server that has just changed, when it is something they can act on.
+pub fn server_trouble(d: std.json.Value) -> Option<str> {
+    let name = ocb.text_at(d, "server")
+    let left = ocb.texts_at(d, "leftOut")
+    if !ocb.text_at(d, "note").is_empty() { return .Some(ocb.text_at(d, "note")) }
+    match ocb.text_at(d, "status") {
+        "failed" => .Some("MCP server $name failed: ${ocb.text_at(d, "error")}"),
+        "needs_auth" => .Some("MCP server $name needs a sign-in, which /mcps in ocb starts"),
+        "connected" => if left.is_empty() { .None } else { .Some("MCP server $name has tools that cannot be used: ${std.text.join(left, "; ")}") },
+        _ => .None,
+    }
+}
+
+/// The name of a server that can be signed in to, for the person.
+pub fn Hub.server_login(h: Hub, server: str) -> Option<str> { if h.server_def(server) is .Some(d) && d.can_sign_in() { .Some(server.clone()) } else { .None } }
+
+/// `/api/mcp` and `/api/experimental/mcp/…`. `parts` is what follows `mcp`.
+pub fn Hub.on_mcp(h: Hub, method: str, parts: Vec<str>, r: Route, body: std.json.Value, mut todo: Vec<Job>) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    if parts.is_empty() && method == "get" {
+        let all = h.state.with { mut s => [(x.def.name.clone(), x.json()) for x in s.servers.list if !x.gone] }
+        all.sort_by { a, b => std.text.cmp(a.0, b.0) }
+        return (200, "{\"location\":{\"directory\":${ocb.quote(h.setup.place.root)}},\"data\":[${std.text.join([a.1.clone() for a in all], ",")}]}")
+    }
+    if parts.len() != 2 || method != "post" || !(parts[1] is "connect" | "disconnect") { fail no_such(method, r) }
+    let name = parts[0].clone()
+    if h.server_def(name).is_none() { fail missing("McpServer", "server", name) }
+    if parts[1] == "connect" { h.begin_link(name, true, mut todo) } else { h.shut_server(name, false) }
+    h.tell_server(name)
+    NOTHING
+}

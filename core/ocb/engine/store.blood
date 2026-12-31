@@ -1,0 +1,537 @@
+namespace engine
+
+// Sessions and saved permissions on disk. `store_lines` has the lines of these files, `store_shown` what the
+// screen reads of them and `to_turns` what the models do.
+//
+// Everything is a log: a file of JSON lines that is appended to and flushed. A line replaces the
+// earlier one with the same ID, so a save never rewrites what is there, and a crash loses at most
+// the line being written. Under the data directory:
+//
+//   sessions/ID.jsonl   a session: its info and its messages
+//   index.jsonl         a copy of every session's info, so that listing opens one small file
+//   permissions.jsonl   what "Allow always" saved, for all projects
+//   projects.jsonl      whether each project's own settings may run programs and use keys
+//   snapshots/          what files were before each step, in a folder of git's for each worktree: see `trees.blood`
+//   worktree/           worktrees made here, unless the settings say another place
+
+// --- IDs ---
+
+const ID_CHARS: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+const ID_NOISE: u64 = 11
+/// More reads than any system's clock needs to move on. Only a test's fixed clock uses them all.
+const ID_WAIT: u64 = 1_000
+
+/// The wall time as milliseconds and then 12 bits of a millisecond.
+priv fn id_time() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns.to_u64()
+    (ns / 1_000_000 << 12) | (ns % 1_000_000 * 4096 / 1_000_000)
+}
+
+/// A new ID such as `ses_…` or `msg_…`. Later IDs sort after earlier ones.
+///
+/// As in OpenCode, 26 characters follow the prefix: the time in hexadecimal, then random letters
+/// and digits. OpenCode orders the IDs of one millisecond with a counter, and Blood has no global
+/// to keep one in, so an ID is only handed out once the clock has moved past its time. Whoever
+/// asks next, in any task, then gets a later one.
+pub fn new_id(prefix: str) -> str needs { std.sys.Random, std.sys.Clock } {
+    let time = id_time()
+    let noise = std.sys.Random.bytes(ID_NOISE) ?? std.rand.stream_bytes(std.sys.Clock.now(), ID_NOISE)
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + 27)
+    out.push_str(prefix)
+    if !prefix.ends_with("_") { out.push_byte('_') }
+    for i in 0..15 {
+        out.push_byte("0123456789abcdef".byte(time >> (56 - 4 * i) & 15))
+    }
+    for b in noise { out.push_byte(ID_CHARS.byte(b.to_u64() % 62)) }
+    for _ in 0..ID_WAIT {
+        if id_time() != time { break }
+    }
+    out.into_str_lossy()
+}
+
+/// Session IDs become file names, and they arrive in requests.
+priv fn is_session_id(id: str) -> bool {
+    if !id.starts_with("ses_") || id.len() == 4 { return false }
+    for c in std.bytes.of_str(id) {
+        let ok = c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !ok { return false }
+    }
+    true
+}
+
+// --- Log files ---
+
+/// Below this size replaced records are not worth looking for.
+const LOG_SMALL: u64 = 65_536
+
+priv fn make_log_dirs(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir)? { return }
+    let above = std.path.parent(dir) ?? ""
+    if !above.is_empty() { make_log_dirs(above)? }
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(dir, 0o700)
+    // Another task may have been faster.
+    if made is .Err(e) && !std.sys.Fs.exists(dir)? { fail e }
+}
+
+/// Writes a file that only this user can read, whole or not at all, and makes its folder.
+pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    make_log_dirs(std.path.parent(path) ?? "")?
+    let f = std.sys.AtomicFile.create(path, 0o600)?
+    let written: Result<(), std.sys.IoError> = try f.write_all(bytes)
+    if written is .Err(e) {
+        std.sys.AtomicFile.abort(move f)
+        fail e.clone()
+    }
+    std.sys.AtomicFile.commit(move f)?
+}
+
+/// Whether there is no process with this number any more.
+pub fn is_ended(pid: u64) -> bool needs { std.sys.Process } {
+    // Signal 0 only asks. One of another user may not be asked, but is there.
+    let asked: Result<(), std.os.Errno> = try std.sys.Process.kill(pid, 0)
+    if asked is .Err(e) { e.code != std.os.EPERM } else { false }
+}
+
+/// Opens a log. When it may be made, it and its directories are for this user only.
+priv fn open_log(path: str, make: bool) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !make { return std.sys.Fs.open(path, .ReadWrite)? }
+    make_log_dirs(std.path.parent(path) ?? "")?
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o600)?
+}
+
+/// Whether `path` still names the open file.
+priv fn is_log_in_place(path: str, fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let named: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(there) = named else { return false }
+    there.file_id() == std.sys.Fs.stat_fd(fd)?.file_id()
+}
+
+/// Opens a log that nobody else can write to until it is closed.
+priv fn open_log_locked(path: str, make: bool) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    loop {
+        let fd = open_log(path, make)?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .Exclusive)?
+        // Compacting replaces the file. A line added to the old one while waiting would be lost.
+        if is_log_in_place(path, fd)? { return fd }
+        std.sys.Fs.close_quiet(move fd)
+        continue
+    }
+}
+
+/// Where the last whole line ends. What follows is a line that a crash cut short: it is written over,
+/// and what is left of it has no end either, so it stays unread.
+priv fn end_of_log(fd: std.os.Fd, size: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if size == 0 || std.sys.Fs.read_exact_at(fd, size - 1, 1)?[0] == '\n' { return size }
+    let all = std.sys.Fs.read_exact_at(fd, 0, size)?
+    if std.bytes.rfind_byte(all, '\n') is .Some(at) { at + 1 } else { 0 }
+}
+
+/// Whether a file that grew has just passed 64 KB, 128 KB, 256 KB and so on. Looking for replaced
+/// records only then keeps the cost of saving in proportion to what is saved.
+priv fn passed_a_doubling(before: u64, after: u64) -> bool {
+    after >= LOG_SMALL && before.leading_zeros() != after.leading_zeros()
+}
+
+/// Rewrites a log without its replaced records when they are at least half of it.
+priv fn compact_log(path: str, fd: std.os.Fd, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kept = write_log(read_log(std.sys.Fs.read_exact_at(fd, 0, size)?))
+    // This writes a new file, flushes it and renames it into place, so a crash leaves one or the other.
+    if kept.len() * 2 <= size { std.sys.Fs.write(path, kept.into_vec())? }
+}
+
+/// Adds one line and flushes it. Fails when there is no such log and none may be made.
+priv fn append_log(path: str, line: [u8], make: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = open_log_locked(path, make)?
+    defer std.sys.Fs.close_quiet(move fd)
+    try { add_line(path, fd, line)? } catch { e => fail std.sys.IoError { kind: e.kind, path: path.clone() } }
+}
+
+/// Adds a line to a log that is locked.
+priv fn add_line(path: str, fd: std.os.Fd, line: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    let at = end_of_log(fd, size)?
+    let _ = std.sys.Fs.write_at(fd, at, line)?
+    std.sys.Fs.sync(fd, .Ordered)?
+    let grown = at + line.len()
+    if passed_a_doubling(at, grown) { compact_log(path, fd, grown)? }
+}
+
+priv fn load_log(path: str) -> Vec<LogRecord> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) ?? return []
+    defer std.sys.Fs.close_quiet(move fd)
+    // Piece by piece: the file and what is in it need not be in memory both.
+    let log = LogSoFar {}
+    each_line(fd, { _, line => log.add(line) }) ?? return []
+    log.all()
+}
+
+// --- Sessions ---
+
+priv fn sessions_dir(data: str) -> str { std.path.join(data, "sessions") }
+priv fn index_file(data: str) -> str { std.path.join(data, "index.jsonl") }
+
+priv fn session_file(data: str, sid: str) -> str fails { std.sys.IoError } {
+    if !is_session_id(sid) { fail std.sys.IoError { kind: .Invalid, path: sid.clone() } }
+    std.path.join(sessions_dir(data), "$sid.jsonl")
+}
+
+/// Saves a session's info. Only this makes the session's file: a program that goes on with a session
+/// another one deleted must not bring half of it back.
+pub fn save_info(data: str, info: SessionInfo) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let line = log_line { mut w => write_log_info(mut w, info) }
+    append_log(session_file(data, info.id)?, line, true)?
+    append_log(index_file(data), line, true)?
+}
+
+/// Adds a message, or replaces the one with the same ID.
+pub fn save_message(data: str, sid: str, m: Saved) needs { std.sys.Fs } fails { std.sys.IoError } {
+    append_log(session_file(data, sid)?, log_line { mut w => write_log_message(mut w, m) }, false)?
+}
+
+/// Takes a message and all after it out of a session. What they cost was spent all the same.
+pub fn cut_messages(data: str, sid: str, from: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = session_file(data, sid)?
+    let fd = open_log_locked(path, false)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Some(o) = read_outline(fd, sid)? else { return }
+    let at = o.entries.find_index({ e => e.id == from }) ?? return
+    let more = o.more
+    for e in o.entries.slice(at, o.entries.len()) { more = more.plus(used_tokens(e.tokens), e.cost) }
+    let lines = if more == o.more { std.bytes.Bytes.new() } else { log_line { mut w => write_log_spent(mut w, more, o.less) } }
+    lines.push_bytes(log_line({ mut w => write_log_cut(mut w, from) }).view_of())
+    add_line(path, fd, lines.view_of())?
+}
+
+/// Copies a session: its messages before the one named, or all of them. How many there were. The copy has the
+/// messages' IDs, and what they cost is not counted again.
+pub fn copy_session(data: str, sid: str, info: SessionInfo, before: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from = std.sys.Fs.open(session_file(data, sid)?, .Read)?
+    defer std.sys.Fs.close_quiet(move from)
+    let .Some(o) = read_outline(from, sid)? else { fail std.sys.io(.NotFound, sid) }
+    let n = if before.is_empty() { o.entries.len() } else { o.entries.find_index({ e => e.id == before }) ?? o.entries.len() }
+    // One that is being written is not whole yet.
+    if n > 0 && n == o.entries.len() {
+        let last = o.entries[n - 1]
+        if record_of(std.sys.Fs.read_exact_at(from, last.at, last.len)?) is .Some(.Message(m)) && m.kind is .Assistant | .Compaction && m.completed == 0 && m.error.is_empty() { n -= 1 }
+    }
+    if n == 0 { return 0 }
+    let path = session_file(data, info.id)?
+    let part = "$path.part"
+    remove_quiet(part)
+    let to = open_log(part, true)?
+    defer std.sys.Fs.close_quiet(move to)
+    errdefer remove_quiet(part)
+    std.sys.Fs.write_all(to, log_line { mut w => write_log_info(mut w, info) })?
+    let less = Used {}
+    for e in o.entries.slice(0, n) {
+        let line = std.sys.Fs.read_exact_at(from, e.at, e.len)?
+        line.push('\n')
+        std.sys.Fs.write_all(to, line)?
+        less = less.plus(used_tokens(e.tokens), e.cost)
+    }
+    std.sys.Fs.write_all(to, log_line { mut w => write_log_spent(mut w, Used {}, less) })?
+    std.sys.Fs.sync(to, .Ordered)?
+    std.sys.Fs.rename(part, path)?
+    append_log(index_file(data), log_line { mut w => write_log_info(mut w, info) }, true)?
+    n
+}
+
+/// Keeps a prompt until it is delivered, which is when `save_message` saves it.
+pub fn save_queued(data: str, sid: str, q: Queued) needs { std.sys.Fs } fails { std.sys.IoError } {
+    append_log(session_file(data, sid)?, log_line { mut w => write_log_queued(mut w, q) }, false)?
+}
+
+/// The prompts that were accepted and not delivered, oldest first.
+pub fn queued_prompts(data: str, sid: str) -> Vec<Queued> needs { std.sys.Fs } {
+    let out: Vec<Queued> = []
+    let fd = std.sys.Fs.open(session_file(data, sid) ?? return out, .Read) ?? return out
+    defer std.sys.Fs.close_quiet(move fd)
+    let delivered: Set<str> = Set.new()
+    each_line(fd) { _, line =>
+        // Most of a session is long replies, which have nothing to say about this.
+        if !line.starts_with("{\"type\":\"queued\"") && !line.starts_with("{\"type\":\"user\"") && !line.starts_with("{\"type\":\"report\"") { return }
+        let .Some(r) = record_of(line) else { return }
+        match r {
+            .Waiting(q) => {
+                out.retain { o => o.prompt.id != q.prompt.id }
+                if !delivered.contains(q.prompt.id) { out.push(q.clone()) }
+            },
+            .Message(m) => {
+                out.retain { o => o.prompt.id != m.id }
+                let _ = delivered.insert(m.id.clone())
+            },
+            .Info(_) | .Rule(_) | .Trust(_) | .Spent { .. } | .Cut(_) => {},
+        }
+    } ?? ()
+    out
+}
+
+/// How much of the end of a session is looked through first for its info, which every step repeats.
+const INFO_WINDOW: u64 = 65_536
+
+/// The info a session's file holds now.
+priv fn newest_info(fd: std.os.Fd) -> Option<SessionInfo> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    let window = INFO_WINDOW
+    while true {
+        let from = if size > window { size - window } else { 0 }
+        // The first line of a part is cut, and then does not start like one.
+        if last_info(std.sys.Fs.read_exact_at(fd, from, size - from)?) is .Some(i) { return .Some(i) }
+        if from == 0 { break }
+        window *= 8
+    }
+    .None
+}
+
+/// The last whole line with an info. A session has one for each step, so only that one is parsed.
+priv fn last_info(bytes: [u8]) -> Option<SessionInfo> {
+    let end = std.bytes.rfind_byte(bytes, '\n') ?? return .None
+    while true {
+        let start = if std.bytes.rfind_byte(bytes[..end], '\n') is .Some(at) { at + 1 } else { 0 }
+        let line = bytes[start..end]
+        if line.starts_with("{\"type\":\"info\"") && record_of(line) is .Some(.Info(i)) { return .Some(i) }
+        if start == 0 { return .None }
+        end = start - 1
+    }
+    .None
+}
+
+/// Changes a session's info and gives it as it is then. It starts from what the file says at that
+/// moment, not from what this program remembers: another one may work on the session too. `.None`
+/// when the session is gone.
+pub fn edit_info(data: str, sid: str, e: Edit, now: u64) -> Option<SessionInfo> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = session_file(data, sid)?
+    let fd = open_log_locked(path, false) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        other => fail other,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Some(info) = newest_info(fd)? else { return .None }
+    e.apply(mut info, now)
+    let line = log_line { mut w => write_log_info(mut w, info) }
+    add_line(path, fd, line)?
+    append_log(index_file(data), line, true)?
+    .Some(info)
+}
+
+/// A session's conversation. `queued_prompts` has what is still to come.
+pub fn load_session(data: str, sid: str) -> Option<Session> needs { std.sys.Fs } {
+    let records = load_log(session_file(data, sid) ?? return .None)
+    if records.is_empty() { return .None }
+    let s = Session { info: SessionInfo { id: sid.clone(), directory: "", agent: "" }, messages: [] }
+    for r in move records {
+        match move r {
+            .Info(i) => { s.info = i },
+            .Message(m) => s.messages.push(move m),
+            .Spent { more, less } => { s.more = more; s.less = less },
+            .Waiting(_) | .Rule(_) | .Trust(_) | .Cut(_) => {},
+        }
+    }
+    // Some file systems ignore case, and would open another session's file.
+    if s.info.id == sid { .Some(s) } else { .None }
+}
+
+// --- A session without all of its text ---
+
+// A long session is many megabytes, and what was in memory once is not given back to the system. So
+// a page of it for the screen, and the sum of its tokens, are read without ever holding all of it.
+
+const READ_PIECE: u64 = 65_536
+
+/// Gives each whole line of a file and its place, holding little more than the longest of them.
+priv fn each_line(fd: std.os.Fd, f: (u64, [u8]) -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    let held = std.bytes.Bytes.new()
+    // Where `held` starts in the file, and how much of the file was read.
+    let start: u64 = 0
+    let read: u64 = 0
+    while read < size {
+        let seen = held.len()
+        held.push_bytes(std.sys.Fs.read_exact_at(fd, read, std.num.min(READ_PIECE, size - read))?)
+        read = start + held.len()
+        let from: u64 = 0
+        let end = std.bytes.find_byte(held.view_of(), seen, held.len(), '\n')
+        while end < held.len() {
+            f(start + from, held.view_of()[from..end])
+            from = end + 1
+            end = std.bytes.find_byte(held.view_of(), from, held.len(), '\n')
+        }
+        held.consume(from)
+        start += from
+    }
+}
+
+priv fn read_outline(fd: std.os.Fd, sid: str) -> Option<Outline> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Outline { info: SessionInfo { id: sid.clone(), directory: "", agent: "" }, entries: [] }
+    let places: Map<str, u64> = Map.new()
+    let any = false
+    each_line(fd) { at, line =>
+        let head: Option<LogHead> = try std.json.decode_bytes<LogHead>(line)
+        let .Some(h) = head else { return }
+        match h.kind {
+            "info" => {
+                any = true
+                out.info = SessionInfo {
+                    id: h.id.clone(), directory: h.directory.clone(), title: h.title.clone(), agent: h.agent.clone(),
+                    provider: h.provider.clone(), model: h.model.clone(), created: h.created, updated: h.updated, parent: h.parent.clone(),
+                    project: h.project.clone(), variant: h.variant.clone(), archived: h.archived, fork: h.fork.clone(), origin: h.origin.clone(), revert: h.revert.clone(), goal: h.goal.clone(),
+                }
+            },
+            "user" | "report" | "assistant" | "compaction" | "shell" | "skill" | "idle" => {
+                any = true
+                let e = Entry { id: h.id.clone(), by_user: !(h.kind is "assistant" | "compaction"), at, len: line.len(), tokens: h.tokens, cost: h.cost }
+                if places.lookup(h.id) is .Some(i) { out.entries[i] = move e } else {
+                    places.insert(h.id.clone(), out.entries.len())
+                    out.entries.push(move e)
+                }
+            },
+            "spent" => { out.more = Used { tokens: used_tokens(h.tokens), cost: h.cost }; out.less = Used { tokens: used_tokens(h.less_tokens), cost: h.less_cost } },
+            "cut" => {
+                let from = places.lookup(h.id) ?? return
+                out.entries.truncate(from)
+                places.clear()
+                for i in 0..from { places.insert(out.entries[i].id.clone(), i) }
+            },
+            _ => {},
+        }
+    }?
+    // Some file systems ignore case, and would open another session's file.
+    if any && out.info.id == sid { .Some(out) } else { .None }
+}
+
+/// Opens a session's file to read it. `.None` when there is no such session.
+priv fn with_session<T>(data: str, sid: str, f: (std.os.Fd, Outline) -> T) -> Option<T> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(session_file(data, sid) ?? return .None, .Read) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Some(o) = (read_outline(fd, sid) ?? .None) else { return .None }
+    .Some(f(fd, o))
+}
+
+/// A session's info, which stands near the end of its file. `None` when there is no such session.
+pub fn session_info(data: str, sid: str) -> Option<SessionInfo> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(session_file(data, sid) ?? return .None, .Read) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    // Some file systems ignore case, and would open another session's file.
+    if (newest_info(fd) ?? .None) is .Some(i) { return if i.id == sid { .Some(i.clone()) } else { .None } }
+    let .Some((info, _)) = session_totals(data, sid) else { return .None }
+    .Some(info)
+}
+
+/// A session's info, and what it used.
+pub fn session_totals(data: str, sid: str) -> Option<(SessionInfo, Used)> needs { std.sys.Fs } {
+    with_session(data, sid) { _, o =>
+        let sum = Used {}
+        for e in o.entries { sum = sum.plus(used_tokens(e.tokens), e.cost) }
+        (o.info.clone(), sum.all(o.more, o.less))
+    }
+}
+
+/// The page of a session that `messages_json` gives, reading only the messages on it.
+pub fn session_page(data: str, sid: str, newest_first: bool, limit: u64, after: str, live: bool = true) -> str needs { std.sys.Fs } {
+    with_session(data, sid) { fd, o =>
+        let newest = o.entries.len()
+        while newest > 0 && o.entries[newest - 1].by_user { newest -= 1 }
+        page_json([e.id.clone() for e in o.entries], newest_first, limit, after) { mut w, i =>
+            let e = o.entries[i]
+            let line = std.sys.Fs.read_exact_at(fd, e.at, e.len) ?? return
+            if record_of(line) is .Some(.Message(m)) { write_shown_message(mut w, m, i + 1 == newest, live) }
+        }
+    } ?? messages_json([], newest_first, limit, after)
+}
+
+/// Removes a session and all its messages for good, its title in the index included.
+pub fn delete_session(data: str, sid: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = session_file(data, sid)?
+    if std.sys.Fs.exists(path)? {
+        // The lock waits for a save that is under way.
+        let fd = open_log_locked(path, false)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let held: Vec<str> = []
+        each_line(fd) { _, line =>
+            if std.bytes.find(line, 0, line.len(), "\"files\":[") == line.len() { return }
+            let .Some(r) = record_of(line) else { return }
+            if r is .Message(m) { held.append_cloned(files_in([m.clone()])) }
+            if r is .Waiting(q) { held.append_cloned(files_in([q.prompt.clone()])) }
+        }?
+        std.sys.Fs.remove(path)?
+        if !held.is_empty() { drop_blobs(data, held) }
+    }
+    if !std.sys.Fs.exists(index_file(data))? { return }
+    let fd = open_log_locked(index_file(data), true)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let records = read_log(std.sys.Fs.read_exact_at(fd, 0, std.sys.Fs.size(fd)?)?)
+    let before = records.len()
+    records.retain { r => log_key(r) != "info $sid" }
+    if records.len() < before { std.sys.Fs.write(index_file(data), write_log(records).into_vec())? }
+}
+
+/// The IDs that have a file.
+priv fn stored_ids(data: str) -> Set<str> needs { std.sys.Fs } {
+    let out: Set<str> = Set.new()
+    for e in std.sys.Fs.list(sessions_dir(data)) ?? [] {
+        if !e.name.ends_with(".jsonl") { continue }
+        let id: view str = e.name[0..e.name.len() - 6]
+        if is_session_id(id) { let _ = out.insert(id.to_owned()) }
+    }
+    out
+}
+
+/// The info of every session. The index is only a copy, so a session it misses, after a crash or
+/// when the index was deleted, is read from its own file and added.
+priv fn all_infos(data: str) -> Vec<SessionInfo> needs { std.sys.Fs } {
+    let missing = stored_ids(data)
+    let out: Vec<SessionInfo> = []
+    for r in move load_log(index_file(data)) {
+        if r is .Info(i) && missing.remove(i.id) { out.push(i) }
+    }
+    let added: Vec<LogRecord> = []
+    for id in missing.items_view() {
+        let .Some(info) = session_info(data, id) else { continue }
+        out.push(info.clone())
+        added.push(.Info(info))
+    }
+    if !added.is_empty() { append_log(index_file(data), write_log(added), true) ?? () }
+    out
+}
+
+/// Sessions of one directory, or of all when it is empty, last used first: by `updated`, which the caller sets. A
+/// `limit` of 0 means all of them.
+pub fn list_sessions(data: str, directory: str, limit: u64) -> Vec<SessionInfo> needs { std.sys.Fs } {
+    let out = all_infos(data)
+    if !directory.is_empty() { out.retain({ i => i.directory == directory }) }
+    out.sort_by { a, b => if a.updated == b.updated { b.id.cmp(a.id) } else { b.updated.cmp(a.updated) } }
+    if limit > 0 { out.truncate(limit) }
+    out
+}
+
+// --- Saved permissions ---
+
+priv fn rules_file(data: str) -> str { std.path.join(data, "permissions.jsonl") }
+
+// --- Projects that may use their own settings ---
+
+priv fn trust_file(data: str) -> str { std.path.join(data, "projects.jsonl") }
+
+/// Something that another folder in the same place would not share.
+priv fn folder_id(root: str) -> str needs { std.sys.Fs } {
+    let id = file_id_at(root) ?? return ""
+    "${id.dev}:${id.low}"
+}
+
+/// What the person said about a project's own settings.
+pub fn saved_answer(data: str, root: str) -> Answer needs { std.sys.Fs } {
+    let path = trust_file(data)
+    if !(std.sys.Fs.exists(path) ?? false) { return .Nothing }
+    let id = folder_id(root)
+    for r in move load_log(path) { if r is .Trust(t) && t.root == root && t.id == id && !id.is_empty() {
+        // One from before anybody kept what it was about is about nothing.
+        return if !t.yes { .No } else if t.prints.is_empty() { .Nothing } else { .Yes { prints: t.prints.clone() } }
+    } }
+    .Nothing
+}
+
+pub fn save_answer(data: str, root: str, a: Answer) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let t = SavedTrust { root: root.clone(), id: folder_id(root), yes: a is .Yes { .. }, prints: if a is .Yes { prints } { prints.clone() } else { [] } }
+    append_log(trust_file(data), log_line { mut w => write_log_trust(mut w, t) }, true)?
+}

@@ -1,0 +1,362 @@
+namespace engine
+
+// What is asked of a session: /api/session and all below it.
+
+fn Hub.on_session(h: Hub, method: str, r: Route, body: std.json.Value, mut todo: Vec<Job>) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    let n = r.parts.len()
+    if n == 1 {
+        return match method {
+            "get" => h.sessions(r),
+            "post" => h.create(body)?,
+            _ => fail no_such(method, r),
+        }
+    }
+    let sid = r.parts[1].clone()
+    if sid == "import" { return h.on_import(method, r, body)? }
+    let known = h.info(sid)
+    if known.is_none() { known = h.adopt(sid)? }
+    let .Some(info) = known else { fail missing("Session", "sessionID", sid) }
+    if h.is_gone(sid) { fail missing("Session", "sessionID", sid) }
+    let below = r.parts.slice(2, n)
+    if h.turn_path(method, info, below, r, body, mut todo)? is .Some(a) { return a.clone() }
+    if h.past_path(method, info, below, r, body, mut todo)? is .Some(a) { return a.clone() }
+    if h.choose_path(method, info, below, r, body, mut todo)? is .Some(a) { return a.clone() }
+    if h.words_path(method, info, below, r, body, mut todo)? is .Some(a) { return a.clone() }
+    let what = if n > 2 { r.parts[2].clone() } else { "" }
+    if method == "get" && n <= 3 {
+        return match what {
+            "" => h.session(info),
+            "message" => (200, h.messages(sid, r)),
+            "inbox" => h.inbox(sid),
+            "permission" => h.asks_of(sid),
+            "form" => h.forms_of(sid),
+            _ => fail no_such(method, r),
+        }
+    }
+    if method == "delete" {
+        if n == 2 { try { h.remove_tree(info)? } catch { e => fail unsaved(e) }; return NOTHING }
+        if n == 4 && what == "form" { return h.end_form(sid, r.parts[3], .Cancelled { message: r.get("message") })? }
+        fail no_such(method, r)
+    }
+    if method != "post" || n < 3 { fail no_such(method, r) }
+    if n == 5 && r.parts[4] == "reply" {
+        if what == "permission" { return h.reply_ask(sid, r.parts[3], body)? }
+        if what == "form" { return h.reply_form(sid, r.parts[3], body)? }
+    }
+    if n != 3 { fail no_such(method, r) }
+    match what {
+        "prompt" => h.prompt(info, h.read_prompt(info, body)?, ocb.text_at(body, "delivery") == "queue", mut todo)?,
+        "command" => h.command(info, body, mut todo)?,
+        "cut" => { h.state.with { mut s => for l in s.lives { if l.sid == sid { h.slots[l.slot].halt.store(true, .Release) } } }; NOTHING },
+        "compact" => h.ask_compaction(info, mut todo)?,
+        "interrupt" => (200, "{\"interrupted\":${h.stop_tree(sid, r.get("resume") == "true")}}"),
+        "model" => h.switch_model(info, body)?,
+        "agent" => h.switch_agent(info, body)?,
+        _ => fail no_such(method, r),
+    }
+}
+
+/// A session as OpenCode lists it. `busy` is only there while it works.
+fn Hub.session_json(h: Hub, i: SessionInfo, used: Used) -> str {
+    let since = h.state.with { mut s =>
+        for l in s.lives { if l.sid == i.id { return l.since } }
+        0
+    }
+    let when = if since > 0 { "\"busy\":$since" } else { "\"idle\":${i.updated}" }
+    let title = if i.title.is_empty() { "" } else { ",\"title\":${ocb.quote(i.title)}" }
+    let model = if i.model.is_empty() { "" } else { ",\"model\":${model_json_with(i.provider, i.model, i.variant)}" }
+    let parent = if i.parent.is_empty() { "" } else { ",\"parentID\":${ocb.quote(i.parent)}" }
+    let copied = if i.fork.is_empty() { "" } else { ",\"fork\":{\"sessionID\":${ocb.quote(i.fork)}}" }
+    let archived = if i.archived == 0 { "" } else { ",\"archived\":${i.archived}" }
+    let more = "${if whole_object(i.revert) is .Some(x) { ",\"revert\":$x" } else { "" }}${if whole_object(i.goal) is .Some(x) { ",\"goal\":$x" } else { "" }}${if i.origin.is_empty() { "" } else { ",\"origin\":${ocb.quote(i.origin)}" }}"
+    "{\"id\":${ocb.quote(i.id)}$parent$copied,\"projectID\":${ocb.quote(if i.project.is_empty() { "global" } else { i.project })},\"agent\":${ocb.quote(i.agent)}$model,\"cost\":${ocb.money_json(used.cost)},\"tokens\":${tokens_json(used.tokens)},\"time\":{\"created\":${i.created},\"updated\":${i.updated},$when$archived}$title$more,\"location\":{\"directory\":${ocb.quote(i.directory)}}}"
+}
+
+/// Which sessions are asked for. What is empty does not matter.
+pub struct Sought {
+    pub directory: str = ""
+    pub project: str = ""
+    /// `null` for those that no other session started.
+    pub parent: str = ""
+    /// A part of the title, in small letters.
+    pub search: str = ""
+    pub archived: Option<bool> = .None
+    pub most: u64 = 50
+}
+
+fn Sought.fits(q: Sought, i: SessionInfo) -> bool {
+    if !q.directory.is_empty() && i.directory != q.directory { return false }
+    if !q.parent.is_empty() && i.parent != (if q.parent == "null" { "" } else { q.parent }) { return false }
+    if q.archived is .Some(on) && on != (i.archived > 0) { return false }
+    q.search.is_empty() || ocb.lower(i.title).contains(q.search)
+}
+
+/// `GET /api/session?directory=&project=&parentID=&search=&archived=&limit=`: the last used first. Without a folder or a
+/// project those of all projects, and with them those that the person has in OpenCode.
+fn Hub.sessions(h: Hub, r: Route) -> (u16, str) needs { Io, Parts } {
+    let archived = r.get("archived")
+    let q = Sought {
+        directory: r.get("directory"), project: r.get("project"), parent: r.get("parentID"), search: ocb.lower(r.get("search").trim()),
+        archived: if archived.is_empty() { .None } else { .Some(archived == "true") }, most: std.text.parse_u64(r.get("limit")) ?? 50,
+    }
+    // Which project a folder belongs to, for sessions from before that was kept.
+    let folders: Map<str, str> = Map.new()
+    let of = Parts.list(h.setup.place.data, q.directory, if q.parent.is_empty() && q.search.is_empty() && q.archived.is_none() && q.project.is_empty() { q.most } else { 0 })
+    of.append_move(h.foreign_sessions(q))
+    of.sort_by { a, b => if a.updated == b.updated { b.id.cmp(a.id) } else { b.updated.cmp(a.updated) } }
+    let out: Vec<str> = []
+    for i in of {
+        if out.len() == q.most { break }
+        if !q.fits(i) || h.is_gone(i.id) { continue }
+        if !q.project.is_empty() {
+            let id = if !i.project.is_empty() { i.project.clone() } else { folders.lookup(i.directory) ?? { let found = project_of(i.directory).id; folders.insert(i.directory.clone(), found.clone()); found } }
+            if id != q.project { continue }
+        }
+        // Reading every session for its tokens would make the list slow.
+        out.push(h.session_json(i, Used {}))
+    }
+    (200, "{\"data\":[${std.text.join(out, ",")}],\"cursor\":{}}")
+}
+
+/// One session, as its file has it now, with the tokens it used.
+fn Hub.session(h: Hub, known: SessionInfo) -> (u16, str) needs { Io, Parts } {
+    let .Some((info, sum)) = Parts.totals(h.setup.place.data, known.id) else { return wrapped(h.session_json(known, Used {})) }
+    h.state.with { mut state => note_info(mut state, info) }
+    let json = h.session_json(info, sum)
+    // Not in OpenCode, whose windows share one server.
+    if h.works_elsewhere(info.id) { json = "${json[..json.len() - 1]},\"elsewhere\":true}" }
+    wrapped(json)
+}
+
+fn Hub.messages(h: Hub, sid: str, r: Route) -> str needs { std.sys.Fs, Parts } {
+    // A cursor says by itself which way it goes on, and after which message.
+    let cursor = r.get("cursor")
+    let dot = cursor.find(".") ?? cursor.len()
+    let after = cursor[std.num.min(dot + 1, cursor.len())..cursor.len()].clone()
+    let newest_first = if cursor.is_empty() { r.get("order") == "desc" } else { cursor.starts_with("desc.") }
+    // After a crash its last message is still as if it were being written.
+    let live = h.state.with({ mut s => s.lives.any({ l => l.sid == sid }) || s.commands.list.any({ c => c.sid == sid && c.runs() }) }) || h.works_elsewhere(sid)
+    Parts.page(h.setup.place.data, sid, newest_first, std.text.parse_u64(r.get("limit")) ?? 50, after, live)
+}
+
+/// The prompts and reports that wait for the running step to end, or for the next prompt.
+fn Hub.inbox(h: Hub, sid: str) -> (u16, str) needs { Io, Parts } {
+    let items: Vec<str> = []
+    let promised = h.state.with { mut s => s.arriving.clone() }
+    for q in Parts.queued(h.setup.place.data, sid) {
+        let m = q.prompt
+        // What a subagent at work, here or in another window, is still going to say.
+        if m.kind == .Report && (promised.contains(m.id) || !is_orphan(q)) { continue }
+        items.push("{\"id\":${ocb.quote(m.id)},\"sessionID\":${ocb.quote(sid)},\"time\":{\"created\":${m.created}},${payload_json(m)},\"delivery\":\"${if q.later { "queue" } else { "steer" }}\"}")
+    }
+    wrapped("[${std.text.join(items, ",")}]")
+}
+
+fn Hub.asks_of(h: Hub, sid: str) -> (u16, str) {
+    let items: Vec<str> = h.state.with { mut s => [a.json() for a in s.asks if a.sid == sid && a.verdict.is_none()] }
+    wrapped("[${std.text.join(items, ",")}]")
+}
+
+fn Hub.forms_of(h: Hub, sid: str) -> (u16, str) {
+    let items: Vec<str> = h.state.with { mut s => [f.json.clone() for f in s.forms if f.sid == sid && f.end.is_none()] }
+    wrapped("[${std.text.join(items, ",")}]")
+}
+
+fn Hub.is_gone(h: Hub, sid: str) -> bool {
+    h.state.with { mut s =>
+        for l in s.lives { if l.sid == sid { return l.gone } }
+        false
+    }
+}
+
+/// Reads `{"model":{"id":…,"providerID":…}}` as provider and ID.
+fn Hub.model_of(h: Hub, body: std.json.Value) -> Option<(str, str)> fails { Refusal } {
+    let .Some(m) = body.get_view("model") else { return .None }
+    if m.is_null() { return .None }
+    let provider = ocb.text_at(m, "providerID")
+    let id = ocb.text_at(m, "id")
+    if id.is_empty() { fail invalid("The model has no id") }
+    if h.provider(provider).is_none() { fail missing("Provider", "providerID", provider) }
+    .Some((provider, id))
+}
+
+/// The thinking level in `{"model":{…,"variant":…}}`, or nothing for the usual one.
+priv fn level_of(body: std.json.Value) -> str { if body.get_view("model") is .Some(m) { ocb.variant_at(m) } else { "" } }
+
+fn Hub.create(h: Hub, body: std.json.Value) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    let dir = if body.get_view("location") is .Some(l) { ocb.text_at(l, "directory") } else { "" }
+    if dir.is_empty() { dir = h.setup.place.root.clone() }
+    if !(std.sys.Fs.exists(dir) ?? false) { fail Refusal { status: 404, tag: "LocationNotFoundError", message: "Directory not found: $dir", about: "\"location\":{\"directory\":${ocb.quote(dir)}}," } }
+    let agent = ocb.text_at(body, "agent")
+    let now = now_ms()
+    agent = h.known_agent(if agent.is_empty() { h.first_agent() } else { agent })?
+    let asked = h.model_of(body)?
+    let (provider, model) = asked.clone() ?? h.model_of_agent(agent) ?? h.usual_model() ?? ("", "")
+    // An ID of the person's own, as `--session` can give one.
+    let own = ocb.text_at(body, "id")
+    if !own.is_empty() && (!is_session_id(own) || own.len() > 100) { fail invalid("Expected a string starting with \"ses\"") }
+    if !own.is_empty() && h.info(own).is_some() { fail Refusal { status: 409, tag: "ConflictError", message: "Session already exists: $own" } }
+    let info = SessionInfo {
+        id: if own.is_empty() { Parts.new_id("ses") } else { own }, archived: if ocb.flag_at(body, "archived") { now } else { 0 }, directory: dir.clone(), project: project_of(dir).id, title: ocb.text_at(body, "title"),
+        agent, provider, model, variant: if asked.is_some() { level_of(body) } else { h.usual_level(agent, provider, model) }, created: now, updated: now,
+    }
+    try { h.make_session(info)? } catch { e => fail unsaved(e) }
+    wrapped(h.session_json(info, Used {}))
+}
+
+/// Saves a new session and says that it is there.
+pub fn Hub.make_session(h: Hub, info: SessionInfo) needs { std.sys.Clock, Parts } fails { std.sys.IoError } {
+    Parts.save_info(h.setup.place.data, info)?
+    h.state.with { mut s => s.infos.push(info.clone()) }
+    let model_part = if info.model.is_empty() { "" } else { ",\"model\":${model_json_with(info.provider, info.model, info.variant)}" }
+    let parent = if info.parent.is_empty() { "" } else { ",\"parentID\":${ocb.quote(info.parent)},\"title\":${ocb.quote(info.title)},\"agent\":${ocb.quote(info.agent)}" }
+    let slug = info.id.replace("_", "-")
+    h.emit("session.created", info.directory, info.id, "{\"sessionID\":${ocb.quote(info.id)}$parent,\"slug\":${ocb.quote(slug)},\"version\":${ocb.quote(ocb.VERSION)},\"projectID\":\"global\",\"location\":{\"directory\":${ocb.quote(info.directory)}},\"subpath\":\"\"$model_part}")
+}
+
+// --- Work for a session ---
+
+priv fn too_many() -> Refusal { Refusal { status: 503, tag: "ServiceUnavailableError", message: "Too many sessions are working. Wait for one to finish." } }
+
+/// Announces an item and hands it to the session's run.
+fn Hub.admit(h: Hub, info: SessionInfo, id: str, item: str, work: Item, mut todo: Vec<Job>) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    let delivery = if work is .Prompt { later, .. } && later { "queue" } else { "steer" }
+    h.emit("session.inbox.enqueued", info.directory, info.id, "{\"inboxID\":${ocb.quote(id)},\"sessionID\":${ocb.quote(info.id)},\"item\":{$item,\"delivery\":\"$delivery\"}}")
+    match h.enqueue(info.id, work) {
+        .Queued => {},
+        .Starts { slot } => todo.push(.Run { sid: info.id.clone(), slot }),
+        .Full => {
+            h.emit("session.inbox.cancelled", info.directory, info.id, inbox_json(info.id, id))
+            fail too_many()
+        },
+    }
+    wrapped("{\"id\":${ocb.quote(id)},\"sessionID\":${ocb.quote(info.id)},\"time\":{\"created\":${now_ms()}},$item,\"delivery\":\"$delivery\"}")
+}
+
+/// Puts a prompt on disk before it is accepted, so that it outlives a crash and a full disk is told at once.
+fn Hub.keep_prompt(h: Hub, sid: str, said: Saved, later: bool) needs { Io, Parts } fails { Refusal } {
+    if !h.expect(sid, said.id) { fail too_many() }
+    let saved: Result<(), std.sys.IoError> = try Parts.save_queued(h.setup.place.data, sid, Queued { prompt: said.clone(), pid: std.sys.Process.pid().to_u64(), later })
+    let .Err(e) = saved else { return }
+    h.state.with { mut s => s.arriving.retain({ a => a != said.id }) }
+    if e.kind is .NotFound { fail missing("Session", "sessionID", sid) }
+    fail unsaved(e)
+}
+
+/// What a waiting prompt or report says, as OpenCode's inbox has it.
+priv fn payload_json(m: Saved) -> str {
+    if m.kind != .Report { return "\"type\":\"user\",\"payload\":{\"text\":${ocb.quote(m.text)}${files_field(m.files)}}" }
+    let about = if m.about.is_empty() { "" } else { ",\"description\":${ocb.quote(m.about)}" }
+    "\"type\":\"synthetic\",\"payload\":{\"text\":${ocb.quote(m.text)}$about}"
+}
+
+/// Saves a prompt or a report, announces it and hands it to the session's run. `later` says that it waits until
+/// all the work is done.
+pub fn Hub.take_in(h: Hub, info: SessionInfo, said: Saved, later: bool, mut todo: Vec<Job>) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    // While prompts are undone nothing goes on by itself: a report waits for the redo or for the next prompt.
+    if said.kind == .Report && h.is_undone(info.id) {
+        try { Parts.save_queued(h.setup.place.data, info.id, Queued { prompt: said.clone(), pid: std.sys.Process.pid().to_u64() })? } catch { e => fail unsaved(e) }
+        return NOTHING
+    }
+    h.keep_prompt(info.id, said, later)?
+    h.admit(info, said.id, payload_json(said), .Prompt { said: said.clone(), later }, mut todo)?
+}
+
+/// Refuses work for a session that another copy of this program is working on.
+fn Hub.only_here(h: Hub, sid: str) needs { std.sys.Fs } fails { Refusal } {
+    if h.works_elsewhere(sid) { fail Refusal { status: 409, tag: "ConflictError", message: "Another window of ocb is working on this session. Go on there, or wait until it is done" } }
+}
+
+pub fn Hub.prompt(h: Hub, info: SessionInfo, said: Saved, later: bool, mut todo: Vec<Job>) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    if said.text.trim().is_empty() && said.files.is_empty() { fail invalid("The prompt is empty") }
+    h.only_here(info.id)?
+    // What was undone is gone for good with the next prompt.
+    let rest = h.settle_undo(info)?
+    let m = Saved { id: Parts.new_id("msg"), created: now_ms(), ..said.clone() }
+    h.show_hooks(m.id)
+    let taken = h.take_in(rest, m, later, mut todo)?
+    let name_it = h.state.with { mut s =>
+        if !info.title.is_empty() || s.naming.contains(info.id) || s.settings.untitled { return false }
+        s.naming.push(info.id.clone())
+        true
+    }
+    if name_it { todo.push(.Title { sid: info.id.clone(), text: title_input(m.text) }) }
+    taken
+}
+
+fn Hub.command(h: Hub, info: SessionInfo, body: std.json.Value, mut todo: Vec<Job>) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    let name = ocb.text_at(body, "name")
+    let .Some(text) = command_prompt(name, ocb.text_at(body, "text"), info.directory) else { fail missing("Command", "command", name) }
+    let said = h.read_prompt(info, body)?
+    let _ = h.prompt(info, Saved { text, ..said }, ocb.text_at(body, "delivery") == "queue", mut todo)?
+    NOTHING
+}
+
+fn Hub.ask_compaction(h: Hub, info: SessionInfo, mut todo: Vec<Job>) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    h.only_here(info.id)?
+    let rest = h.settle_undo(info)?
+    let id = Parts.new_id("msg")
+    h.admit(rest, id, "\"type\":\"compaction\",\"payload\":{}", .Compact { id: id.clone() }, mut todo)?
+}
+
+fn Hub.switch_model(h: Hub, info: SessionInfo, body: std.json.Value) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    let .Some((provider, id)) = h.model_of(body)? else { fail invalid("No model was given") }
+    let level = level_of(body)
+    try { let _ = h.edit_info(info.id, Edit { provider: provider.clone(), model: id.clone(), variant: .Some(level.clone()) })? } catch { e => fail unsaved(e) }
+    let before = if info.model.is_empty() { "" } else { ",\"previous\":${model_json_with(info.provider, info.model, info.variant)}" }
+    h.note_switch(info, "session.model.selected", "\"model\":${model_json_with(provider, id, level)}$before", "")
+    NOTHING
+}
+
+fn Hub.switch_agent(h: Hub, info: SessionInfo, body: std.json.Value) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    let agent = h.known_agent(ocb.text_at(body, "agent"))?
+    try { let _ = h.edit_info(info.id, Edit { agent: agent.clone() })? } catch { e => fail unsaved(e) }
+    h.note_switch(info, "session.agent.selected", "\"agent\":${ocb.quote(agent)},\"previous\":${ocb.quote(info.agent)}", "")
+    NOTHING
+}
+
+/// What messages of this kind have as their `note`: they say that a session went on with another agent, model or folder.
+/// The event and its fields are in `changed`, and `about` says it in words for an older build.
+pub const SWITCHED: str = "switched"
+
+/// Whether anything was said in a session. Only one that was hardly used has to be read for that.
+fn Hub.was_used(h: Hub, info: SessionInfo) -> bool needs { Io, Parts } {
+    if info.updated == info.created { return false }
+    let size: Option<std.sys.Stat> = try std.sys.Fs.stat("${sessions_dir(h.setup.place.data)}/${info.id}.jsonl")
+    size is .Some(st) && st.len > LOG_SMALL || Parts.load(h.setup.place.data, info.id) is .Some(s) && !s.messages.is_empty()
+}
+
+/// Tells that something about a session was switched, and keeps that in it for whoever reads it later. `text` is for the
+/// model. OpenCode names the message after the event.
+pub fn Hub.note_switch(h: Hub, info: SessionInfo, kind: str, fields: str, text: str) needs { Io, Parts } {
+    let news = h.event(kind, info.directory, info.id, "{\"sessionID\":${ocb.quote(info.id)},$fields}")
+    let id = if news is .Event { json } { ocb.text_at(std.json.Value.parse(json) ?? std.json.Value.Null, "id") } else { "" }
+    let v = std.json.Value.parse("{$fields}") ?? std.json.Value.Null
+    // Before anything was said there is nothing to tell apart.
+    if id.starts_with("evt_") && h.was_used(info) && !ocb.switch_words(kind, v).is_empty() {
+        Parts.save_message(h.setup.place.data, info.id, Saved { id: "msg_${id[4..]}", kind: .Report, note: SWITCHED.clone(), about: ocb.switch_words(kind, v).replace("\0", ""), changed: [kind.clone(), "{$fields}"], text: text.clone(), created: now_ms() }) ?? ()
+    }
+    h.put(news)
+}
+
+// --- Answers from the person ---
+
+fn Hub.reply_ask(h: Hub, sid: str, id: str, body: std.json.Value) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    let decision = ocb.text_at(body, "decision")
+    if !(decision is "once" | "always" | "reject") { fail invalid("The decision must be once, always or reject") }
+    let found = true
+    try { found = h.reply(sid, id, decision, ocb.text_at(body, "message"))? } catch { e => fail unsaved(e) }
+    if !found { fail Refusal { status: 404, tag: "PermissionNotFoundError", message: "Permission request not found: $id", about: "\"requestID\":${ocb.quote(id)}," } }
+    NOTHING
+}
+
+fn Hub.reply_form(h: Hub, sid: str, id: str, body: std.json.Value) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    let answer = if body.get_view("answer") is .Some(a) { a.encode() } else { "null" }
+    h.end_form(sid, id, .Answered { answer })?
+}
+
+fn Hub.end_form(h: Hub, sid: str, id: str, end: FormEnd) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    let .Some(fault) = h.settle_form(sid, id, end) else { fail missing("Form", "id", id) }
+    if !fault.is_empty() { fail Refusal { status: 400, tag: "FormInvalidAnswerError", message: fault, about: "\"id\":${ocb.quote(id)}," } }
+    NOTHING
+}

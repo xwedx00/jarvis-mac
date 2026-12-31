@@ -1,0 +1,63 @@
+namespace engine
+
+// Which of this program's own tools a model is offered, beside those that are always there: those that read the web, and
+// the one for patches, which some models get in place of `edit` and `write`.
+
+/// Puts the tools of `Maker.Turn` on the table. Done with each step, and next to nothing when they are there.
+pub fn Hub.turn_tools(h: Hub) needs { std.sys.Clock, Parts } {
+    if h.state.with({ mut s => s.tools.any({ t => t.maker == .Turn }) }) || !Parts.runs_commands() { return }
+    let year = "${std.time.utc(std.sys.Clock.wall()).date.year}"
+    let _ = h.set_tools(.Turn, [
+        ExtraTool { name: PATCH, own_name: PATCH, maker: .Turn, about: PATCH_ABOUT, schema: PATCH_SCHEMA, action: "edit", asks: false },
+        ExtraTool { name: WEBFETCH, own_name: WEBFETCH, maker: .Turn, about: WEBFETCH_ABOUT, schema: WEBFETCH_SCHEMA, acts_on: "url", asks: false, reads: true },
+        ExtraTool { name: WEBSEARCH, own_name: WEBSEARCH, maker: .Turn, about: websearch_about(year), schema: WEBSEARCH_SCHEMA, acts_on: "query", asks: false, reads: true },
+    ])
+}
+
+/// Whether a model changes files by patches: OpenAI's from GPT-5 on were taught to.
+pub fn uses_patch(model: str) -> bool { let id = ocb.lower(model); id.contains("gpt-") && !id.contains("oss") && !id.contains("gpt-4") }
+
+/// Changes which tools a model is offered: other ones for some models, and those that go with a setting. They stand in
+/// the order of their names, as in OpenCode.
+pub fn Hub.fit_tools(h: Hub, r: Run, info: SessionInfo, mut tools: Vec<ToolSpec>) needs { std.sys.Fs, Parts } {
+    if !Parts.runs_commands() { return }
+    let small = h.small_for(r.place.root)
+    let patches = uses_patch(info.model)
+    let searches = h.may_search(r.place.root)
+    let own = h.state.with { mut s => [t.name.clone() for t in s.tools if t.maker == .Turn] }
+    tools.retain { t =>
+        match t.name {
+            "edit" | "write" => !patches,
+            "patch" => patches || !own.contains(t.name),
+            "websearch" => searches || !own.contains(t.name),
+            "todowrite" => small.todo,
+            _ => true,
+        }
+    }
+    for t in mut tools { if t.name == SHELL { t.about = shell_about(shell_name(choose_shell(small.shell, h.setup.env, false))) } }
+    tools.sort_by { a, b => std.text.cmp(a.name, b.name) }
+}
+
+/// What a tool of `Maker.Turn` wants to do, for the rules. `None` when `name` is not one of them.
+pub fn turn_wants(name: str, args: std.json.Value, place: Place) -> Option<Vec<Want>> needs { std.sys.Fs } {
+    match name {
+        "patch" => .Some(patch_wants(args, place)),
+        "webfetch" => .Some([web_want(arg_text(args, "url") ?? return .Some([]))]),
+        "websearch" => .Some([Want { action: WEBSEARCH, on: [[arg_text(args, "query") ?? return .Some([])]] }]),
+        _ => .None,
+    }
+}
+
+/// Runs a tool of `Maker.Turn`.
+pub fn Hub.run_turn_tool(h: Hub, r: Run, m: Saved, c: Asked, t: ExtraTool, args: std.json.Value, given: Gate) -> Ended needs { Io, Parts } {
+    match t.own_name {
+        "patch" => {
+            let (outcome, written) = run_patch(args, r.place, .Some(given.clone())) catch { ToolFault { text, metadata } => return Ended { outcome: Outcome { text, metadata, failed: true } } }
+            for path in written { h.file_changed(r.place, path, .Some(r.slot)) }
+            Ended { outcome }
+        },
+        "webfetch" => h.run_webfetch(r, m, args),
+        "websearch" => h.run_websearch(r, m, c, args),
+        _ => Ended.failed("tool.execution", "Unknown tool: ${c.name}"),
+    }
+}

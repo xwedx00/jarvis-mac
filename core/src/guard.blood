@@ -1,0 +1,584 @@
+namespace jarvis
+
+// Decides who gets the memory and the processor of the Mac. It is only arithmetic on what it is told: the readings, the
+// work, the settings and its own short memory. It starts and stops nothing itself, which is why every course of events
+// can be played through in a test (core/test/sim_mac_tests.blood).
+//
+// The idea: the model gives way, step by step, and nothing is stopped as long as something else helps. The steps, in
+// this order: a smaller cache of Qwen, a rest after each token, builds into the background, unused dev servers paused,
+// Dory instead of a crawling Qwen, helpers frozen, the largest tool paused, the model put to sleep.
+//
+// One thing is different from what one would think: Dory needs MORE memory than Qwen with its smallest cache (about 2.7
+// against 2.0 GB), because all of Dory has to be in memory. So the change to Dory never frees memory from there. It helps
+// when Qwen crawls and reads much from the SSD, and it is only made when there is room for it.
+
+@derive(Copy, Eq, Show)
+pub enum Load { None, Big, Small }
+
+@derive(Copy, Eq, Show)
+pub enum ToolKind { Build, Server, Other }
+
+/// A running tool: a process group.
+pub struct Tool {
+    pub pid: i32
+    pub name: str
+    /// Whose it is, and how important that one is. More is more important; `main` has the most.
+    pub agent: str = "main"
+    pub priority: u64 = 100
+    pub kind: ToolKind = .Other
+    /// How long nobody has used it. Only for servers.
+    pub idle_ms: u64 = 0
+}
+
+pub struct Helper { pub id: str, pub priority: u64 = 0 }
+
+/// What goes on in the program.
+pub struct Work {
+    pub tools: Vec<Tool> = []
+    /// Helpers that work, not those that are frozen.
+    pub helpers: Vec<Helper> = []
+    /// The model that is loaded and answers, and its process.
+    pub model: Load = .None
+    pub engine: i32 = 0
+    /// Whether a model is being loaded or is leaving.
+    pub changing: bool = false
+    /// Whether somebody wants an answer of a model: a turn runs or waits.
+    pub wanted: bool = false
+    /// Whether these are words of the user.
+    pub user_waits: bool = false
+    /// The memory that a tool is known to need which waits for its start.
+    pub next_mb: u64 = 0
+}
+
+/// The settings, and what is known about the two models.
+pub struct Limits {
+    pub on: bool = true
+    pub target: u64 = 600
+    pub critical: u64 = 300
+    pub least_cache: u64 = 260
+    pub most_cache: u64 = 3264
+    /// Qwen without its cache: K/V blocks, fixed layers, buffers. 5.0 GB with a cache of 3,264 MiB (engine/README.md).
+    pub big_mb: u64 = 1750
+    pub small_mb: u64 = 2750
+    pub has_big: bool = true
+    pub has_small: bool = true
+    pub while_building: str = "slower"
+    pub build_priority: bool = true
+    pub workers: u64 = 2
+    pub server_idle_ms: u64 = 300_000
+    pub freeze: bool = true
+    pub pause: bool = true
+    pub disk_mb: u64 = 3000
+}
+
+pub fn limits_of(s: Settings) -> Limits {
+    Limits {
+        on: s.flag("guard.on"), target: s.number("guard.target_mb"), critical: std.num.min(s.number("guard.critical_mb"), s.number("guard.target_mb")),
+        least_cache: std.num.min(s.number("guard.smallest_cache_mib"), s.number("engine.cache_mib")), most_cache: s.number("engine.cache_mib"),
+        has_small: s.flag("small.enabled"), while_building: s.text("guard.while_building"), build_priority: s.flag("guard.build_priority"),
+        workers: s.number("guard.workers"), server_idle_ms: s.number("guard.server_idle_s") * 1000, freeze: s.flag("guard.freeze_helpers"),
+        pause: s.flag("guard.pause_tools"), disk_mb: s.number("guard.disk_mb"),
+    }
+}
+
+@derive(Eq, Show)
+pub enum Act {
+    /// For the engine of Qwen.
+    Cache(u64)
+    Rest(u64)
+    /// Loads this model instead of the present one; `None` puts the model to sleep.
+    Use(Load)
+    Calm(i32)
+    Uncalm(i32)
+    Pause(i32)
+    Resume(i32)
+    Freeze(str)
+    Thaw(str)
+    /// A tool that can't go on on this Mac, paused until the user decides.
+    Stuck(i32)
+}
+
+/// Something that was decided, and why, in words for the screen.
+pub struct Plan {
+    pub acts: Vec<Act> = []
+    pub why: str = ""
+}
+
+@derive(Copy, Eq, Show)
+priv enum Cause { Idle, Room, Disk, User }
+
+struct Paused {
+    pid: i32
+    since: u64
+    /// Why it stands still.
+    cause: Cause
+    stuck: bool = false
+}
+
+/// What is remembered of a tool: its size a moment ago, how often it was paused, and when it may go on.
+@derive(Copy)
+struct Record { pid: i32, mb: u64 = 0, grows: u64 = 0, times: u64 = 0, not_before: u64 = 0 }
+
+pub struct Guard {
+    pub cache: u64 = 3264
+    pub rest: u64 = 0
+    pub disk_low: bool = false
+    paused: Vec<Paused> = []
+    records: Vec<Record> = []
+    frozen: Vec<str> = []
+    calmed: Vec<i32> = []
+    /// When something was changed, and when the cache was cut, in the last minute.
+    changes: Vec<u64> = []
+    cuts: Vec<u64> = []
+    at: u64 = 0
+    /// Memory that a model is about to give back, what it had then, and until when that is believed.
+    promised: u64 = 0
+    had: u64 = 0
+    promised_until: u64 = 0
+    /// Until when the model may still be filling a larger cache.
+    fills_until: u64 = 0
+    /// Available memory together with the model's, and how fast that falls, in MB a second.
+    pool: u64 = 0
+    falling: u64 = 0
+    /// When a step against a shortage was taken last.
+    step: u64 = 0
+    /// Since when each of these holds, 0 when it doesn't.
+    calm: u64 = 0
+    tight: u64 = 0
+    low: u64 = 0
+    crawls: u64 = 0
+    unwanted: u64 = 0
+    busy: u64 = 0
+    building: u64 = 0
+    answered: u64 = 0
+    /// Nothing runs and nothing waits.
+    quiet: u64 = 0
+    /// Dory had to leave for want of room, so it isn't tried again before this.
+    no_small: u64 = 0
+}
+
+const MINUTE: u64 = 60_000
+/// Six changes a minute are the limit, the last ones are kept for emergencies. Only when less than 250 MB are available there
+/// may be more, because then the Mac is about to freeze.
+const FOR_COMFORT: u64 = 3
+const MOST_CHANGES: u64 = 6
+/// With less cache than this Qwen crawls. A guess until it was measured on the Mac.
+const CRAWL_MIB: u64 = 900
+/// On a full disk macOS can't swap, and then programs die.
+const DISK_FULL_MB: u64 = 700
+/// Available memory in which macOS itself begins to stutter.
+const FLOOR_MB: u64 = 250
+
+/// `since` when the condition goes on, `now` when it has just begun, 0 when it doesn't hold.
+priv fn held(since: u64, now: u64, on: bool) -> u64 { if !on { 0 } else if since == 0 { now } else { since } }
+
+priv fn lasted(since: u64, now: u64, ms: u64) -> bool { since != 0 && now.saturating_sub(since) >= ms }
+
+priv fn mb_of(r: Readings, pid: i32) -> u64 { if r.groups.find_index({ x => x.pid == pid }) is .Some(i) { r.groups[i].mb } else { 0 } }
+
+pub fn Guard.is_paused(g: Guard, pid: i32) -> bool { g.paused.any({ p => p.pid == pid }) }
+pub fn Guard.is_frozen(g: Guard, id: str) -> bool { g.frozen.contains(id) }
+priv fn Guard.is_active(g: Guard, t: Tool) -> bool { !g.is_paused(t.pid) }
+
+/// One word for the screen.
+pub fn Guard.level(g: Guard, w: Work, l: Limits) -> str {
+    if w.model == .None { "parked" }
+    else if g.cache <= l.least_cache + 128 || w.model == .Small || g.paused.any({ p => p.cause == .Room }) { "tight" }
+    else if g.cache + 768 < l.most_cache && !w.tools.is_empty() { "shared" }
+    else { "free" }
+}
+
+/// How many workers a build should use that starts now.
+pub fn workers(r: Readings, w: Work, l: Limits) -> u64 {
+    if w.model == .None && !w.wanted { r.cores } else if w.tools.any({ t => t.kind == .Build }) { std.num.max(1, l.workers / 2) } else { l.workers }
+}
+
+/// The user or a tool needs a paused server again. True when it has to be resumed.
+pub fn Guard.wake(mut g: Guard, pid: i32) -> bool {
+    let was = g.is_paused(pid)
+    g.paused.retain { p => p.pid != pid }
+    was
+}
+
+/// The user lets a stuck tool go on. The caller resumes it.
+pub fn Guard.release(mut g: Guard, pid: i32) {
+    g.records.retain { x => x.pid != pid }
+    let _ = g.wake(pid)
+}
+
+/// Whether something that needs so much may start now. As long as it is false, `Work.next_mb` makes room for it; after
+/// 15 s it should start anyway. An error is a reason not to start it at all.
+pub fn Guard.may_start(g: Guard, r: Readings, w: Work, l: Limits, needs_mb: u64) -> Result<bool, str> {
+    if !l.on { return .Ok(true) }
+    if g.disk_low && needs_mb >= 500 { return .Err("only ${r.disk_free_mb} MB are free on the disk") }
+    .Ok(r.available_mb >= needs_mb + l.critical)
+}
+
+/// What a leaving or shrinking model has promised to give back and hasn't yet.
+priv fn Guard.outstanding(g: Guard, now: u64, engine: u64) -> u64 { if now >= g.promised_until { 0 } else { g.promised.saturating_sub(g.had.saturating_sub(engine)) } }
+
+priv fn Guard.promise(mut g: Guard, now: u64, engine: u64, mb: u64) {
+    g.promised = mb
+    g.had = engine
+    g.promised_until = now + 5000
+}
+
+/// Forgets what has ended.
+priv fn Guard.forget(mut g: Guard, w: Work, now: u64) {
+    g.paused.retain { p => w.tools.any({ t => t.pid == p.pid }) }
+    g.records.retain { x => w.tools.any({ t => t.pid == x.pid }) }
+    g.calmed.retain { x => w.tools.any({ t => t.pid == x }) }
+    g.changes.retain { t => now.saturating_sub(t) < MINUTE }
+    g.cuts.retain { t => now.saturating_sub(t) < MINUTE }
+}
+
+/// What this moment looks like.
+struct Now {
+    now: u64
+    /// Available, with what is promised.
+    avail: u64
+    /// How much is missing to the target, or how much is there beyond it.
+    lack: u64
+    room: u64
+    urgent: bool
+    engine: u64
+    /// Tools that run: builds and other work, without servers.
+    working: u64
+    builds: u64
+}
+
+priv fn Guard.look(mut g: Guard, r: Readings, w: Work, l: Limits) -> Now {
+    let now = r.at
+    let gap = now.saturating_sub(g.at)
+    let engine = if w.model == .Small && !w.changing { std.num.max(l.small_mb, mb_of(r, w.engine)) } else { mb_of(r, w.engine) }
+    let pool = r.available_mb + mb_of(r, w.engine)
+    // The first look, or the Mac has slept: what was before says nothing any more.
+    if g.at == 0 || gap > 10_000 {
+        g.falling = 0
+        g.calm = 0; g.tight = 0; g.low = 0; g.crawls = 0; g.busy = 0; g.building = 0; g.unwanted = 0
+    } else if w.changing { g.falling /= 2 }
+    else if gap > 0 { g.falling = std.num.max(g.pool.saturating_sub(pool) * 1000 / gap, g.falling / 2) }
+    g.pool = pool
+    g.at = now
+    for t in w.tools {
+        let mb = mb_of(r, t.pid)
+        if g.records.find_index({ x => x.pid == t.pid }) is .Some(i) {
+            g.records[i].grows = std.num.max(mb.saturating_sub(g.records[i].mb), g.records[i].grows / 2)
+            g.records[i].mb = mb
+        } else { g.records.push(Record { pid: t.pid, mb, grows: mb }) }
+    }
+    // A larger cache fills only bit by bit. What it will still take isn't there for anybody else.
+    let filled = l.big_mb + g.cache
+    let coming = if w.model == .Big && !w.changing && now < g.fills_until { filled.saturating_sub(engine) } else { 0 }
+    let avail = (r.available_mb + g.outstanding(now, mb_of(r, w.engine))).saturating_sub(coming)
+    // Dory can't shrink, so a buffer for it would only stop the builds sooner.
+    let target = if w.model == .Small { std.num.min(l.target, l.critical + 100) } else { l.target }
+    let lack = target.saturating_sub(avail)
+    let working: u64 = 0
+    let builds: u64 = 0
+    for t in w.tools { if g.is_active(t) && t.kind != .Server { working += 1; if t.kind == .Build { builds += 1 } } }
+    g.low = held(g.low, now, r.available_mb < l.critical)
+    let soon = avail < 2 * g.falling + FLOOR_MB
+    let urgent = avail < l.critical || lasted(g.low, now, 2000) || (r.pressure == .Critical && avail < l.target + 200) || (lack > 0 && soon)
+    g.tight = held(g.tight, now, lack > 64 || urgent)
+    g.calm = held(g.calm, now, lack == 0 && !urgent && !(r.pressure != .Normal && avail < l.target + 200))
+    g.busy = held(g.busy, now, r.cpu >= 90)
+    g.building = held(g.building, now, builds > 0)
+    g.quiet = held(g.quiet, now, working == 0 && !g.paused.any({ p => p.cause == .Room && !p.stuck }))
+    g.unwanted = held(g.unwanted, now, !w.wanted && !w.user_waits)
+    g.answered = held(g.answered, now, !w.user_waits)
+    g.crawls = held(g.crawls, now, w.model == .Big && !w.changing && g.cache <= CRAWL_MIB && w.wanted)
+    Now { now, avail, lack, room: avail.saturating_sub(target), urgent, engine, working, builds }
+}
+
+/// What should change now. Call it about once a second.
+pub fn decide(mut g: Guard, r: Readings, w: Work, l: Limits) -> Plan {
+    g.forget(w, r.at)
+    if !l.on { return g.let_go(l) }
+    let m = g.look(r, w, l)
+    let d = g.choose(r, w, l, m)
+    if !d.acts.is_empty() { g.changes.push(m.now) }
+    d
+}
+
+/// Undoes everything, for somebody who switches the guard off.
+priv fn Guard.let_go(mut g: Guard, l: Limits) -> Plan {
+    let acts: Vec<Act> = []
+    for p in g.paused { acts.push(.Resume(p.pid)) }
+    for id in g.frozen { acts.push(.Thaw(id.clone())) }
+    for pid in g.calmed { acts.push(.Uncalm(pid)) }
+    if g.rest != 0 { acts.push(.Rest(0)) }
+    if g.cache != l.most_cache { acts.push(.Cache(l.most_cache)) }
+    g = Guard { cache: l.most_cache }
+    if acts.is_empty() { Plan {} } else { Plan { acts, why: "the guard is switched off" } }
+}
+
+priv fn Guard.choose(mut g: Guard, r: Readings, w: Work, l: Limits, m: Now) -> Plan {
+    g.disk_low = r.disk_free_mb < l.disk_mb + (if g.disk_low { 500 } else { 0 })
+    if r.disk_free_mb < DISK_FULL_MB && m.working > 0 {
+        let acts = g.pause_all(w, m.now, .Disk)
+        return Plan { acts, why: "only ${r.disk_free_mb} MB are free on the disk; I paused what writes to it" }
+    }
+    if w.user_waits && w.model == .None && !w.changing { return g.wake_up(w, l, m) }
+    // Enough was changed. Only what would freeze the Mac counts now.
+    if g.changes.len() >= MOST_CHANGES && r.available_mb >= FLOOR_MB { return Plan {} }
+    if m.lack > 64 || m.urgent {
+        let d = g.make_room(r, w, l, m, 0)
+        if !d.acts.is_empty() || m.urgent { return d }
+    }
+    let spare = g.changes.len() < (if lasted(g.quiet, m.now, 8000) { MOST_CHANGES - 1 } else { FOR_COMFORT })
+    if w.next_mb > 0 && w.model == .Big && !w.changing && g.cache > l.least_cache && m.avail < w.next_mb + l.critical { return g.make_room(r, w, l, m, w.next_mb + l.critical - m.avail) }
+    if w.user_waits && r.cpu >= 90 {
+        let acts = g.calm_builds(w, l)
+        if !acts.is_empty() { return Plan { acts, why: "you spoke; builds give way to the model" } }
+    }
+    if !spare || w.changing { return Plan {} }
+    if m.builds > 0 && !w.user_waits && l.while_building == "stop" && w.model != .None && lasted(g.building, m.now, 3000) { return g.change_model(.None, w, l, m, "the model rests while something is built, as you have set") }
+    // Loading Dory takes everything that Qwen had, and a little more when Qwen was small.
+    let fits_small = l.has_small && w.model == .Big && m.avail + m.engine >= l.small_mb + l.critical + 200 && g.falling < 20 && m.now >= g.no_small
+    if fits_small && m.builds > 0 && !w.user_waits && ((l.while_building == "small" && lasted(g.building, m.now, 3000)) || lasted(g.crawls, m.now, 20_000)) {
+        return g.change_model(.Small, w, l, m, "a build needs the memory; the small model answers meanwhile")
+    }
+    if w.wanted && lasted(g.busy, m.now, 3000) {
+        let acts = g.calm_builds(w, l)
+        if !acts.is_empty() { return Plan { acts, why: "every core is busy; builds give way to the model" } }
+    }
+    if !g.calmed.is_empty() && lasted(g.unwanted, m.now, 30_000) {
+        let acts: Vec<Act> = [Act.Uncalm(x) for x in g.calmed]
+        g.calmed.clear()
+        return Plan { acts, why: "the model has nothing to do; builds get all cores" }
+    }
+    g.recover(w, l, m)
+}
+
+/// Puts the builds that run into the background.
+priv fn Guard.calm_builds(mut g: Guard, w: Work, l: Limits) -> Vec<Act> {
+    let acts: Vec<Act> = []
+    if !l.build_priority { return acts }
+    for t in w.tools { if t.kind == .Build && !g.is_paused(t.pid) && !g.calmed.contains(t.pid) { acts.push(.Calm(t.pid)); g.calmed.push(t.pid) } }
+    acts
+}
+
+/// Pauses everything that works.
+priv fn Guard.pause_all(mut g: Guard, w: Work, now: u64, cause: Cause) -> Vec<Act> {
+    let acts: Vec<Act> = []
+    for t in w.tools { if !g.is_paused(t.pid) && t.kind != .Server { acts.push(.Pause(t.pid)); g.paused.push(Paused { pid: t.pid, since: now, cause }) } }
+    acts
+}
+
+/// The largest cache that leaves the target free, with the model not loaded.
+priv fn cache_for(avail: u64, l: Limits) -> u64 { std.num.clamp(avail.saturating_sub(l.big_mb + l.target), l.least_cache, l.most_cache) / 4 * 4 }
+
+/// The user speaks and no model is loaded.
+priv fn Guard.wake_up(mut g: Guard, w: Work, l: Limits, m: Now) -> Plan {
+    let big_least = l.big_mb + l.least_cache
+    let acts = g.calm_builds(w, l)
+    if l.has_big && m.avail >= big_least + l.critical {
+        return g.then(move acts, g.change_model(.Big, w, l, m, "you spoke; the model wakes up"))
+    }
+    // There isn't enough room. What works stands still until the answer is there, so that nothing takes more.
+    acts = g.pause_all(w, m.now, .User)
+    let to: Load = if l.has_small && (!l.has_big || m.avail >= l.small_mb + 100) { .Small } else { .Big }
+    let d = g.change_model(to, w, l, m, "you spoke; the running work waits until I have answered")
+    for a in d.acts { acts.push(a.clone()) }
+    Plan { acts, why: d.why.clone() }
+}
+
+priv fn Guard.change_model(mut g: Guard, to: Load, w: Work, l: Limits, m: Now, why: str) -> Plan {
+    let acts: Vec<Act> = []
+    let held_now = if w.model == .None { 0 } else { m.engine }
+    if to == .Big {
+        // The smallest cache is ready soonest; it grows afterwards.
+        g.cache = if w.user_waits { l.least_cache } else { cache_for(m.avail + held_now, l) }
+        g.fills_until = m.now + 30_000
+        acts.push(.Cache(g.cache))
+    }
+    acts.push(.Use(to))
+    if to == .None { g.promise(m.now, m.engine, m.engine); if w.model == .Small { g.no_small = m.now + 5 * MINUTE } }
+    g.step = m.now
+    Plan { acts, why: why.clone() }
+}
+
+/// Memory is short. Takes the mildest step that helps.
+priv fn Guard.make_room(mut g: Guard, r: Readings, w: Work, l: Limits, m: Now, more: u64) -> Plan {
+    let acts: Vec<Act> = []
+    let need = m.lack + more + std.num.min(3 * g.falling, 1500)
+    let left = need
+    let why = "memory is short"
+    if w.model == .Big && !w.changing && g.cache > l.least_cache && (m.urgent || g.changes.len() <= FOR_COMFORT) {
+        // Each further cut within a minute is larger, so that a slow leak doesn't cause a hundred small ones.
+        let cut = std.num.max(need, 512u64 << std.num.min(g.cuts.len(), 3))
+        let new = if g.cache < l.least_cache + cut + 256 { l.least_cache } else { (g.cache - cut) / 4 * 4 }
+        let freed = std.num.min(g.cache - new, m.engine.saturating_sub(l.big_mb + new))
+        left = need.saturating_sub(freed)
+        g.promise(m.now, m.engine, g.outstanding(m.now, m.engine) + freed)
+        g.cache = new
+        g.cuts.push(m.now)
+        acts.push(.Cache(new))
+        if new == l.least_cache && g.rest == 0 && !w.user_waits { g.rest = 50; acts.push(.Rest(50)) }
+        why = "other programs need memory; the model gets slower"
+        if !m.urgent || left == 0 || m.avail + freed >= l.critical + 2 * g.falling { g.step = m.now; return Plan { acts, why } }
+    }
+    // The next steps cost more. They wait until it is clear that the last one wasn't enough.
+    let since = m.now.saturating_sub(g.step)
+    if acts.is_empty() && (if m.urgent { since < 2000 && !(g.falling >= 100 && since >= 1000) } else { since < 4000 || !lasted(g.tight, m.now, 4000) || g.changes.len() > FOR_COMFORT }) { return Plan { acts, why } }
+    g.step = m.now
+    // Servers that nobody uses.
+    let before = acts.len()
+    for t in w.tools {
+        if t.kind == .Server && !g.is_paused(t.pid) && t.idle_ms >= (if m.urgent { 10_000 } else { l.server_idle_ms }) {
+            acts.push(.Pause(t.pid))
+            g.paused.push(Paused { pid: t.pid, since: m.now, cause: .Idle })
+        }
+    }
+    if acts.len() > before {
+        why = "memory is short; servers that nobody uses are paused"
+        if !m.urgent || g.falling < 50 { return Plan { acts, why } }
+    }
+    // A model that nobody needs.
+    let can_sleep = w.model != .None && !w.changing && !w.user_waits
+    if can_sleep && lasted(g.unwanted, m.now, 30_000) { return g.then(move acts, g.change_model(.None, w, l, m, "memory is short and I have nothing to do; the model sleeps")) }
+    if m.working >= 2 && l.pause {
+        // One is enough unless the others go on eating what is left.
+        let names: Vec<str> = []
+        let still = g.falling
+        while names.len() + 1 < m.working {
+            let .Some(i) = g.victim(w) else { break }
+            let t = w.tools[i]
+            if g.records.find_index({ x => x.pid == t.pid }) is .Some(k) { still = still.saturating_sub(g.records[k].grows) }
+            let _ = g.pause_tool(t, m.now)
+            names.push("`${t.name}`")
+            acts.push(.Pause(t.pid))
+            if l.freeze && t.agent != "main" && w.helpers.any({ h => h.id == t.agent }) && !g.is_frozen(t.agent) { g.frozen.push(t.agent.clone()); acts.push(.Freeze(t.agent.clone())) }
+            if !m.urgent || still < 30 || m.avail >= l.critical + 5 * still { break }
+        }
+        if !names.is_empty() { return Plan { acts, why: "memory is short; ${std.text.join(names, ", ")} ${if names.len() == 1 { "waits" } else { "wait" }} until there is room" } }
+    }
+    if can_sleep { return g.then(move acts, g.change_model(.None, w, l, m, "memory is short; the model sleeps until there is room")) }
+    // Nothing is left but the last tool. macOS can compress what stands still.
+    if m.urgent && l.pause && !w.changing {
+        if g.victim(w) is .Some(i) {
+            let t = w.tools[i]
+            let times = g.pause_tool(t, m.now)
+            acts.push(.Pause(t.pid))
+            if times >= 4 || mb_of(r, t.pid) * 10 >= r.total_mb * 6 {
+                for k in 0..g.paused.len() { if g.paused[k].pid == t.pid { g.paused[k].stuck = true } }
+                acts.push(.Stuck(t.pid))
+                return Plan { acts, why: "`${t.name}` needs more memory than this Mac has (${mb_of(r, t.pid)} MB now); it is paused until you decide" }
+            }
+            return Plan { acts, why: "memory is short; `${t.name}` waits for a moment" }
+        }
+    }
+    Plan { acts, why }
+}
+
+priv fn Guard.then(g: Guard, move acts: Vec<Act>, d: Plan) -> Plan {
+    for a in d.acts { acts.push(a.clone()) }
+    Plan { acts, why: d.why.clone() }
+}
+
+/// The tool to pause: in an avalanche the one that grows, otherwise the largest of the lowest priority.
+priv fn Guard.victim(g: Guard, w: Work) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_score: u64 = 0
+    for i in 0..w.tools.len() {
+        let t = w.tools[i]
+        if g.is_paused(t.pid) || t.kind == .Server { continue }
+        let .Some(k) = (g.records.find_index { x => x.pid == t.pid }) else { continue }
+        let x = g.records[k]
+        // Pausing something small helps nobody.
+        let large: u64 = if x.mb >= 200 || x.grows >= 50 { 1 } else { 0 }
+        let score = 1 + large * 100_000_000 + (if g.falling >= 200 { x.grows * 10_000 } else { (1000 - std.num.min(t.priority, 1000)) * 50_000 }) + x.mb
+        if score > best_score { best_score = score; best = .Some(i) }
+    }
+    best
+}
+
+/// Notes a pause. Each one of the same tool lasts twice as long.
+priv fn Guard.pause_tool(mut g: Guard, t: Tool, now: u64) -> u64 {
+    g.paused.push(Paused { pid: t.pid, since: now, cause: .Room })
+    let .Some(k) = (g.records.find_index { x => x.pid == t.pid }) else { return 1 }
+    g.records[k].times += 1
+    g.records[k].not_before = now + (10_000u64 << std.num.min(g.records[k].times - 1, 5))
+    g.records[k].times
+}
+
+/// There is room: takes back one step, the last one first.
+priv fn Guard.recover(mut g: Guard, w: Work, l: Limits, m: Now) -> Plan {
+    let last = if g.changes.is_empty() { 0 } else { g.changes[g.changes.len() - 1] }
+    let quick = m.working == 0 && !g.paused.any({ p => p.cause == .Room })
+    let wait: u64 = if quick { 2000 } else { 5000u64 << std.num.min(g.cuts.len(), 2) }
+    if !lasted(g.calm, m.now, wait) || m.now.saturating_sub(last) < std.num.min(wait, 5000) { return Plan {} }
+    let acts: Vec<Act> = []
+    for p in g.paused { if p.cause == .Disk && !g.disk_low { acts.push(.Resume(p.pid)) } }
+    if !acts.is_empty() {
+        g.paused.retain { p => p.cause != .Disk }
+        return Plan { acts, why: "there is room on the disk again; the work goes on" }
+    }
+    // What waited for an answer to the user goes on as if it had waited for room, so that not all come back at once.
+    if lasted(g.answered, m.now, 8000) { for p in mut g.paused { if p.cause == .User { p.cause = .Room } } }
+    let spare = m.avail.saturating_sub(l.critical) + (if w.model == .Big { g.cache.saturating_sub(l.least_cache) } else { 0 })
+    let names: Vec<str> = []
+    while g.next_to_resume(w, m.now) is .Some(i) {
+        let t = w.tools[i]
+        let .Some(k) = (g.records.find_index { x => x.pid == t.pid }) else { break }
+        let x = g.records[k]
+        // It takes back what macOS has compressed meanwhile, and goes on growing.
+        let takes = 500 + x.mb / 2
+        let alone = m.working == 0 && names.is_empty()
+        if spare < takes && !alone { break }
+        // Alone and it was too much before: this time it gets the model's memory as well.
+        if spare < takes && x.times >= 2 && w.model != .None && !w.user_waits { acts = g.change_model(.None, w, l, m, "").acts.clone() }
+        spare = spare.saturating_sub(takes)
+        g.paused.retain { p => p.pid != t.pid }
+        names.push("`${t.name}`")
+        acts.push(.Resume(t.pid))
+        if g.is_frozen(t.agent) { let a = t.agent.clone(); g.frozen.retain { id => id != a }; acts.push(.Thaw(a)) }
+    }
+    if !names.is_empty() { return Plan { acts, why: "${std.text.join(names, ", ")} ${if names.len() == 1 { "goes" } else { "go" }} on" } }
+    if g.paused.any({ p => p.cause == .Room && !p.stuck }) { return Plan {} }
+    if !g.frozen.is_empty() && !g.paused.any({ p => p.cause == .Room && !p.stuck }) {
+        for id in g.frozen { acts.push(.Thaw(id.clone())) }
+        g.frozen.clear()
+        return Plan { acts, why: "the helpers go on" }
+    }
+    let idle: u64 = 0
+    for p in g.paused { if p.cause == .Idle { idle += 1 } }
+    if idle > 0 && m.builds == 0 && (m.room >= 300 || (w.model == .Big && g.cache >= l.least_cache + 1024)) {
+        for p in g.paused { if p.cause == .Idle { acts.push(.Resume(p.pid)) } }
+        g.paused.retain { p => p.cause != .Idle }
+        return Plan { acts, why: "there is room; the servers go on" }
+    }
+    let forbidden = m.builds > 0 && l.while_building == "stop"
+    if w.model == .None && !forbidden && (w.wanted || m.working == 0) {
+        if l.has_big && m.avail >= l.big_mb + l.least_cache + l.target { return g.change_model(.Big, w, l, m, "there is room again; the model wakes up") }
+        if l.has_small && w.wanted && m.avail >= l.small_mb + l.target { return g.change_model(.Small, w, l, m, "there is room for the small model") }
+        return Plan {}
+    }
+    if w.model == .Small && l.has_big && !w.user_waits && m.builds == 0 && (!w.wanted || lasted(g.calm, m.now, 30_000)) && m.avail + m.engine >= l.big_mb + l.target + std.num.min(1500, l.most_cache) {
+        return g.change_model(.Big, w, l, m, "there is room again; the large model takes over")
+    }
+    // While something runs, small steps up only cost changes that are missing later.
+    if w.model != .Big || g.cache >= l.most_cache || m.room < (if m.working == 0 { 384 } else { 640 }) { return Plan {} }
+    let step = if m.working == 0 { m.room - 128 } else { std.num.min(m.room - 128, 1024) }
+    g.cache = std.num.min(l.most_cache, g.cache + step) / 4 * 4
+    g.fills_until = m.now + 20_000
+    acts.push(.Cache(g.cache))
+    if g.rest != 0 { g.rest = 0; acts.push(.Rest(0)) }
+    Plan { acts, why: "there is room again; the model gets faster" }
+}
+
+/// The paused tool that goes on first: the most important, and of those the smallest.
+priv fn Guard.next_to_resume(g: Guard, w: Work, now: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_score: u64 = 0
+    for i in 0..w.tools.len() {
+        let t = w.tools[i]
+        if !g.paused.any({ p => p.pid == t.pid && p.cause == .Room && !p.stuck }) { continue }
+        let .Some(k) = (g.records.find_index { x => x.pid == t.pid }) else { continue }
+        if now < g.records[k].not_before { continue }
+        let score = 1 + std.num.min(t.priority, 1000) * 100_000 + (90_000 - std.num.min(g.records[k].mb, 90_000))
+        if score > best_score { best_score = score; best = .Some(i) }
+    }
+    best
+}

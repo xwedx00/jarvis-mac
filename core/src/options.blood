@@ -1,0 +1,67 @@
+namespace jarvis
+
+pub struct Options {
+    pub port: u64 = 4747
+    pub home: str = ""
+    pub workspace: str = ""
+    pub engine_url: str = ""
+    pub screen: str = ""
+    pub print_url: bool = false
+    pub doctor: bool = false
+    pub help: bool = false
+    pub version: bool = false
+}
+
+pub fn read_options(args: Vec<str>) -> Result<Options, str> {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        let value = ""
+        if a.starts_with("--") && a.contains("=") {
+            let at = a.find("=") ?? 0
+            value = a[at + 1..].clone()
+            a = a[..at].clone()
+        } else if a is "--port" | "--home" | "--workspace" | "--engine-url" | "--screen" {
+            i += 1
+            if i >= args.len() { return .Err("$a needs a value") }
+            value = args[i].clone()
+        }
+        match a {
+            "--port" => { o.port = number_of(value); if o.port == 0 || o.port > 65_535 { return .Err("--port has to be 1 to 65535") } },
+            "--home" => { o.home = value },
+            "--workspace" => { o.workspace = value },
+            "--engine-url" => { o.engine_url = value },
+            "--screen" => { o.screen = value },
+            "--print-url" => { o.print_url = true },
+            "doctor" => { o.doctor = true },
+            "--version" => { o.version = true },
+            "--help" | "-h" | "help" => { o.help = true },
+            _ => { return .Err("I don't know `$a`") },
+        }
+        i += 1
+    }
+    .Ok(o)
+}
+
+const HELP: str = "jarvis [doctor] [options]
+
+  --port N            where the screen is served, 4747 unless given
+  --home DIR          instead of ~/.jarvis
+  --workspace DIR     where agents work
+  --engine-url URL    use an engine that already runs, and never start or stop one
+  --screen DIR        the folder with the interface
+  --print-url         print the address with its token
+  doctor              check the setup and say what is missing"
+
+/// `http://127.0.0.1:8080` as an address. Only this computer's own names, because the conversation goes there.
+pub fn engine_address(url: str) -> Result<std.sys.SocketAddr, str> {
+    let rest = if url.starts_with("http://") { url[7..].clone() } else { return .Err("the address of the engine has to start with http://") }
+    let host = rest[..rest.find("/") ?? rest.len()].clone()
+    let colon = host.rfind(":") ?? host.len()
+    let port = if colon < host.len() { number_of(host[colon + 1..]) } else { 80 }
+    let name = host[..colon].clone()
+    if port == 0 || port > 65_535 { return .Err("$url has no usable port") }
+    let ip = std.sys.Ipv4Addr.parse(if name == "localhost" { "127.0.0.1" } else { name }) ?? return .Err("$name isn't an address that I understand; use 127.0.0.1")
+    .Ok(std.sys.SocketAddr.v4(ip, port.to_u16()))
+}

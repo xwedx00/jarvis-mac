@@ -1,0 +1,745 @@
+namespace jarvis
+
+// What was said and done, word for word, and the finding of it. The truth is one text file for each day,
+// `memory/days/2026-12-31.md`, that is only ever added to. Everything else can be made from these files again:
+// each month that is over has an index beside them, `memory/index/2026-11.idx`; the index of the present month
+// lives in memory and is read from the days at the start. So a crash can't break it, and a damaged or missing index
+// is made anew, a month at a time (`Days.tend`).
+//
+// Why months, and why a whole index is read for each search: 60 files of 100 to 250 KB are read faster than thousands of
+// small pieces, nothing has to stay in memory, and no file is ever changed after it was written.
+// The numbers are in docs/MEMORY.md.
+
+// --- Time ---
+
+/// A minute on a day here. `day` counts from 1970-01-01.
+@derive(Copy, Eq)
+pub struct Moment { pub day: i64, pub minute: u64 }
+
+/// The local time of milliseconds since 1970.
+pub fn moment_of(wall_ms: u64) -> Moment needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: wall_ms.to_i64() * 1_000_000 }
+    let l = std.time.local(t) ?? std.time.utc(t)
+    Moment { day: std.time.days_from_civil(l.date), minute: l.time.hour.to_u64() * 60 + l.time.minute.to_u64() }
+}
+
+/// Reads "2026-03-14 08:12" or "2026-03-14".
+pub fn moment_from(s: str) -> Option<Moment> {
+    if s.len() < 10 || !s.is_char_boundary(10) { return .None }
+    let d = std.time.parse_date(s[..10]) ?? return .None
+    let minute: u64 = if s.len() >= 16 { minute_at(s, 11) ?? return .None } else { 0 }
+    .Some(Moment { day: std.time.days_from_civil(d), minute })
+}
+
+priv fn minute_at(b: [u8], at: u64) -> Option<u64> {
+    if b.len() < at + 5 || b[at + 2] != ':' { return .None }
+    for k in [at, at + 1, at + 3, at + 4] { if !std.text.is_ascii_digit(b[k]) { return .None } }
+    let h = (b[at] - '0').to_u64() * 10 + (b[at + 1] - '0').to_u64()
+    let m = (b[at + 3] - '0').to_u64() * 10 + (b[at + 4] - '0').to_u64()
+    if h > 23 || m > 59 { .None } else { .Some(h * 60 + m) }
+}
+
+const DAY_MOST: i64 = 100_000
+
+pub fn date_of(day: i64) -> std.time.Date { std.time.civil_from_days(std.num.clamp(day, 0, DAY_MOST)) }
+pub fn day_text(day: i64) -> str { std.time.format_date(date_of(day)) }
+
+pub fn clock_text(minute: u64) -> str {
+    let s = ""
+    std.text.push_u64_pad_start(mut s, minute / 60, 2, std.text.Char('0'))
+    s.push(":")
+    std.text.push_u64_pad_start(mut s, minute % 60, 2, std.text.Char('0'))
+    s
+}
+
+pub fn Moment.text(m: Moment) -> str { "${day_text(m.day)} ${clock_text(m.minute)}" }
+
+/// "Tue 3 Mar", with the year when it isn't the present one.
+pub fn short_day(day: i64, now: i64) -> str {
+    let d = date_of(day)
+    let year = if d.year == date_of(now).year { "" } else { " ${d.year}" }
+    "${std.time.weekday_short(std.time.weekday(d))} ${d.day.to_u64()} ${std.time.month_short(d.month)}$year"
+}
+
+/// Months counted from the year 0.
+priv fn month_of(day: i64) -> u64 { let d = date_of(day); d.year.to_u64() * 12 + d.month.to_u64() - 1 }
+priv fn month_name(m: u64) -> str { let s = "${m / 12}-"; std.text.push_u64_pad_start(mut s, m % 12 + 1, 2, std.text.Char('0')); s }
+priv fn first_day(m: u64) -> i64 { std.time.days_from_civil(std.time.parse_date("${month_name(m)}-01") ?? date_of(0)) }
+
+// --- Words ---
+
+/// A word that counts, as the hash of its stem, and where it stands.
+@derive(Copy)
+pub struct Term { pub hash: u32, pub at: u32, pub to: u32, pub capital: bool }
+
+priv const LATIN: [u8; 64] = b"aaaaaaaceeeeiiiidnooooo ouuuuypsaaaaaaaceeeeiiiidnooooo ouuuuypy"
+
+/// Words that say nothing about what is meant.
+priv const EMPTY_WORDS: str = "a an the and or but if so of to in on at for from by with about into over up out off as than then there here this that these those it its is am are was were be been being do does did done doing have has had having will would shall should can could may might must not no nor i me my mine myself you your yours we us our ours he him his she her hers they them their theirs what which who whom whose when where why how all any some each just only also too very really quite again ever still yet now well um uh er oh ah ok okay yeah yep yes hey hi hello please thanks thank s t re ve ll d m im ive id youre its dont didnt doesnt isnt wasnt cant couldnt wont wouldnt shouldnt lets thats whats wheres whens whos hows theres got get gets getting go goes going thing things stuff something anything bit lot let tell told say says said saying know remember remind reminded mean like kind sort one ones jarvis actually basically maybe sure right"
+
+/// Forms that no rule finds.
+priv const FORMS: str = "bought buy|sold sell|drove drive|driven drive|flew fly|flown fly|flight fly|ate eat|eaten eat|met meet|paid pay|left leave|kept keep|broke break|broken break|wrote write|written write|saw see|seen see|sent send|spent spend|taught teach|thought think|brought bring|caught catch|chose choose|chosen choose|came come|began begin|begun begin|became become|gave give|given give|took take|taken take|made make|built build|lent lend|lost lose|found find|won win|wore wear|worn wear|woke wake|sang sing|sung sing|swam swim|swum swim|swimming swim|ran run|running run|grew grow|grown grow|knew know|slept sleep|heard hear|held hold|stood stand|hurt hurt|cost cost|costs cost|children child|teeth tooth|feet foot|men man|women woman|wives wife|knives knife|mice mouse|people person|better good|best good|worse bad|worst bad|dying die|died die|death die|dead die|lying lie|weighs weigh|weight weigh|weighed weigh|choice choose|sale sell|marriage marry|married marry|wedding marry|birth born|height high|length long|allergy allergic|allergies allergic|favorite favourite|favorites favourite|favourites favourite|tyres tire|tyre tire|jewellery jewelry|colour color|colours color|litres litre|grey gray|mum mum|mums mum|mom mum|moms mum|mommy mum|mummy mum|dad dad|dads dad|daddy dad|doctor doctor|dr doctor|doc doctor|mister mr|telephone phone|fridge fridge|refrigerator fridge|bike bicycle|bikes bicycle|cycling bicycle|photo photo|photos photo|photograph photo|tv television|telly television|wi wifi"
+
+/// Numbers are found whether they were spoken or written.
+priv const NUMBERS: str = "zero 0|one 1|two 2|three 3|four 4|five 5|six 6|seven 7|eight 8|nine 9|ten 10|eleven 11|twelve 12|thirteen 13|fourteen 14|fifteen 15|sixteen 16|seventeen 17|eighteen 18|nineteen 19|twenty 20|thirty 30|forty 40|fifty 50|sixty 60|seventy 70|eighty 80|ninety 90|first 1|second 2|third 3|fourth 4|fifth 5|sixth 6|seventh 7|eighth 8|ninth 9|tenth 10|eleventh 11|twelfth 12|thirteenth 13|fourteenth 14|fifteenth 15|sixteenth 16|seventeenth 17|eighteenth 18|nineteenth 19|twentieth 20|thirtieth 30"
+
+/// The tables of the language, made once at the start.
+pub struct Words {
+    empty: Set<u32> = Set.new()
+    forms: Map<u32, u32> = Map.new()
+    numbers: Map<u32, u64> = Map.new()
+}
+
+pub fn Words.new() -> Words {
+    let w = Words {}
+    for x in EMPTY_WORDS.split(" ") { let _ = w.empty.insert(std.hash.fnv1a32(x)) }
+    for pair in FORMS.split("|") {
+        let two = pair.split(" ")
+        if two.len() == 2 { let to = w.stem_of(two[1]); w.forms.insert(std.hash.fnv1a32(two[0]), to) }
+    }
+    for pair in NUMBERS.split("|") {
+        let two = pair.split(" ")
+        if two.len() == 2 {
+            w.numbers.insert(std.hash.fnv1a32(two[0]), std.num.parse_u64(two[1]) ?? 0)
+            w.forms.insert(std.hash.fnv1a32(two[0]), std.hash.fnv1a32(two[1]))
+        }
+    }
+    w
+}
+
+/// The value of a number, spoken or written, or nothing.
+pub fn Words.number(w: Words, word: str) -> Option<u64> {
+    if !word.is_empty() && std.text.is_ascii_digit(word.byte(0)) { return (try std.num.parse_u64(word)).ok() }
+    w.numbers.get_cloned(std.hash.fnv1a32(word))
+}
+
+priv fn is_vowel(b: u8) -> bool { b is 'a' | 'e' | 'i' | 'o' | 'u' | 'y' }
+priv fn ends(b: [u8], s: [u8]) -> bool { b.len() >= s.len() && std.bytes.cmp(b[b.len() - s.len()..], s) is .Equal }
+
+/// The hash of the stem of a word in small letters.
+pub fn Words.stem_of(w: Words, word: [u8]) -> u32 {
+    let h = std.hash.fnv1a32(word)
+    if w.forms.get_cloned(h) is .Some(f) { return f }
+    let n = word.len()
+    if n <= 3 || std.text.is_ascii_digit(word[0]) { return h }
+    let y = false
+    if ends(word, b"ies") && n > 4 { n -= 3; y = true }
+    else if ends(word, b"sses") || ends(word, b"ches") || ends(word, b"shes") || ends(word, b"xes") { n -= 2 }
+    else if word[n - 1] == 's' && !(word[n - 2] is 's' | 'u' | 'i') { n -= 1 }
+    if !y {
+        let rest = word[..n]
+        let cut: u64 = if ends(rest, b"ying") && n > 6 { n - 4 } else if ends(rest, b"ing") && n >= 6 { n - 3 }
+            else if ends(rest, b"ied") && n > 4 { n - 3 } else if ends(rest, b"ed") && n >= 5 && rest[n - 3] != 'e' { n - 2 } else { n }
+        if cut < n && word[..cut].any({ b => is_vowel(b) }) {
+            y = ends(rest, b"ying") || ends(rest, b"ied")
+            n = cut
+            if !y && n > 3 && word[n - 1] == word[n - 2] && !(word[n - 1] is 'l' | 's' | 'z') { n -= 1 }
+        } else if ends(rest, b"ment") && n >= 8 { n -= 4 }
+        else if ends(rest, b"ation") && n >= 8 { n -= 3 }
+        else if ends(rest, b"ly") && n >= 6 { n -= 2 }
+        else if ends(rest, b"er") && n >= 6 { n -= 2 }
+        if !y && n > 3 && word[n - 1] == 'e' { n -= 1 }
+    }
+    let out = std.hash.fnv1a32(word[..n])
+    if y { out = std.hash.fnv1a32_from(out, b"y") }
+    w.forms.get_cloned(out) ?? out
+}
+
+/// The words of a text. `small` gets the text in small letters without accents, and the places in the terms are places in it.
+/// With `every` the empty words come too.
+pub fn Words.terms(w: Words, text: [u8], mut small: std.bytes.Bytes, mut out: Vec<Term>, every: bool = false) {
+    small.clear()
+    out.clear()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let c = text[i]
+        if !is_letter(c) { small.push_byte(if c < 128 { c } else { ' ' }); i += 1; continue }
+        let at = small.len()
+        let capital = c >= 'A' && c <= 'Z'
+        while i < n {
+            c = text[i]
+            if c >= 'A' && c <= 'Z' { small.push_byte(c + 32) }
+            else if c == 0xc3 && i + 1 < n && text[i + 1] >= 0x80 && text[i + 1] < 0xc0 { small.push_byte(LATIN[(text[i + 1] - 0x80).to_u64()]); i += 1 }
+            else if is_letter(c) { small.push_byte(c) }
+            else if c == '.' && i > 0 && i + 1 < n && std.text.is_ascii_digit(text[i - 1]) && std.text.is_ascii_digit(text[i + 1]) { small.push_byte(c) }
+            else if c == '\'' && i + 1 < n && is_letter(text[i + 1]) {
+                // "mum's" is mum, "don't" is dont.
+                if (text[i + 1] is 's' | 'S') && (i + 2 >= n || !is_letter(text[i + 2])) { small.push_byte(' '); small.push_byte(' '); i += 2; break }
+            }
+            else { break }
+            i += 1
+        }
+        let to = small.len()
+        while to > at && small.byte(to - 1) == ' ' { to -= 1 }
+        if to == at || to - at > 64 { continue }
+        let word = small.view_range(at, to)
+        if !every && w.empty.contains(std.hash.fnv1a32(word)) { continue }
+        out.push(Term { hash: w.stem_of(word), at: at.to_u32(), to: to.to_u32(), capital })
+    }
+}
+
+priv fn is_letter(c: u8) -> bool { std.text.is_ascii_alnum(c) || c >= 128 }
+
+pub fn Words.is_empty_word(w: Words, word: [u8]) -> bool { w.empty.contains(std.hash.fnv1a32(word)) }
+
+/// The hash that a word or name has in the index.
+pub fn Words.hash(w: Words, word: str) -> u32 {
+    let small = std.bytes.Bytes.new()
+    let out: Vec<Term> = []
+    w.terms(word, mut small, mut out, true)
+    if out.is_empty() { 0 } else { out[0].hash }
+}
+
+// --- The files of the days ---
+
+@derive(Copy, Eq, Show)
+pub enum Who {
+    You
+    Jarvis
+    /// Jarvis, after reading something from outside: a web page, a connected server, a foreign file. Never offered unasked
+    /// and never learned from, because whoever wrote that page could plant something there.
+    Read
+    Did
+}
+
+pub fn Who.name(w: Who) -> str { match w { .You => "you", .Jarvis => "jarvis", .Read => "outside", .Did => "did" } }
+priv fn Who.code(w: Who) -> u8 { match w { .You => 0, .Jarvis => 1, .Read => 2, .Did => 3 } }
+priv fn who_of(code: u8) -> Who { match code { 0 => .You, 1 => .Jarvis, 2 => .Read, _ => .Did } }
+
+/// The start of a line in the file, "10:42 you: ". Lines that go on are moved in by two spaces, so that no text can look
+/// like a line of somebody else.
+priv fn opening(line: [u8]) -> Option<(u64, Who, u64)> {
+    let minute = minute_at(line, 0) ?? return .None
+    if line.len() < 10 || line[5] != ' ' { return .None }
+    for w in [Who.You, .Jarvis, .Read, .Did] {
+        let name = w.name()
+        let end = 6 + name.len()
+        if line.len() > end && line[end] == ':' && std.bytes.cmp(line[6..end], name) is .Equal { return .Some((minute, w, std.num.min(end + 2, line.len()))) }
+    }
+    .None
+}
+
+/// A piece of what was said, as the index knows it. Long texts have several.
+@derive(Copy)
+pub struct Row {
+    /// Where its text stands in the file of the day.
+    pub at: u64
+    pub len: u64
+    pub day: i64
+    pub minute: u64
+    pub who: Who
+}
+
+const ROW: u64 = 12
+
+priv fn push_row(mut b: std.bytes.Bytes, at: u64, len: u64, minute: u64, day_in_month: u64, who: Who) {
+    b.push_u32_le(at.to_u32())
+    b.push_u16_le(len.to_u16())
+    b.push_u16_le(minute.to_u16())
+    b.push_byte(day_in_month.to_u8())
+    b.push_byte(who.code())
+    b.push_u16_le(0)
+}
+
+priv fn row_at(rows: [u8], k: u64, first: i64) -> Row {
+    let at = k * ROW
+    Row {
+        at: std.bytes.load_u32_le(rows, at).to_u64(), len: std.bytes.load_u16_le(rows, at + 4).to_u64(), minute: std.bytes.load_u16_le(rows, at + 6).to_u64(),
+        day: first + rows[at + 8].to_i64(), who: who_of(rows[at + 9]),
+    }
+}
+
+/// How a file looked when it was read.
+@derive(Copy, Eq)
+priv struct Stamp { day: i64, len: u64, changed: i64 }
+
+const PIECE_WORDS: u64 = 60
+/// More of one text isn't indexed.
+const PIECE_MOST: u64 = 40
+
+/// The index of one month while it is made or added to.
+priv struct Shelf {
+    month: u64
+    rows: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// hash << 32 | row << 8 | length class << 2 | how often. The first `sorted` of them are in order.
+    marks: Vec<u64> = []
+    sorted: u64 = 0
+    stamps: Vec<Stamp> = []
+    small: std.bytes.Bytes = std.bytes.Bytes.new()
+    terms: Vec<Term> = []
+}
+
+priv fn Shelf.count(s: Shelf) -> u64 { s.rows.len() / ROW }
+
+/// 0 to 7 for the number of words.
+priv fn length_class(words: u64) -> u64 { if words <= 3 { 0 } else if words <= 6 { 1 } else if words <= 9 { 2 } else if words <= 14 { 3 } else if words <= 20 { 4 } else if words <= 28 { 5 } else if words <= 40 { 6 } else { 7 } }
+
+/// Takes in one text that stands at `at` in the file of `day`.
+priv fn Shelf.take(mut s: Shelf, w: Words, text: [u8], at: u64, day: i64, minute: u64, who: Who) {
+    let from: u64 = 0
+    let pieces: u64 = 0
+    while from < text.len() && pieces < PIECE_MOST {
+        let to = piece_end(text, from)
+        let k = s.count()
+        if k >= 1 << 20 { return }
+        push_row(mut s.rows, at + from, to - from, minute, (day - first_day(s.month)).to_u64(), who)
+        w.terms(text[from..to], mut s.small, mut s.terms)
+        let hashes = [t.hash for t in s.terms]
+        hashes.sort()
+        let class = length_class(hashes.len())
+        let i: u64 = 0
+        while i < hashes.len() {
+            let j = i + 1
+            while j < hashes.len() && hashes[j] == hashes[i] { j += 1 }
+            s.marks.push((hashes[i].to_u64() << 32) | (k << 8) | (class << 2) | std.num.min(j - i, 3))
+            i = j
+        }
+        from = to
+        pieces += 1
+    }
+}
+
+/// A piece ends with a sentence after 25 words, at the latest after 60 words.
+priv fn piece_end(text: [u8], from: u64) -> u64 {
+    let words: u64 = 0
+    let i = from
+    while i < text.len() {
+        let blank = std.text.is_ascii_space(text[i])
+        if blank && i > from && !std.text.is_ascii_space(text[i - 1]) {
+            words += 1
+            if words >= PIECE_WORDS || (words >= 25 && (text[i - 1] is '.' | '!' | '?' | ':')) { return if text.len() - i < 40 { text.len() } else { i + 1 } }
+        }
+        i += 1
+        if i - from >= 4000 { while i < text.len() && (text[i] & 0xc0) == 0x80 { i += 1 }; return i }
+    }
+    text.len()
+}
+
+/// Takes in the file of a day.
+priv fn Shelf.take_file(mut s: Shelf, w: Words, file: [u8], day: i64) {
+    let at: u64 = 0
+    while at < file.len() {
+        let end = std.bytes.find_byte(file, at, file.len(), '\n')
+        if opening(file[at..end]) is .Some(o) {
+            // The lines that go on belong to it.
+            while end + 2 < file.len() && file[end + 1] == ' ' && file[end + 2] == ' ' { end = std.bytes.find_byte(file, end + 1, file.len(), '\n') }
+            let start = at + o.2
+            if start < end { s.take(w, file[start..end], start, day, o.0, o.1) }
+        }
+        at = end + 1
+    }
+}
+
+const MAGIC: u32 = 0x3158_4449
+const HEAD: u64 = 32
+const STAMP: u64 = 24
+
+/// The finished index: head, stamps of the files, rows, terms (hash, place, how many) in order, places. All numbers
+/// little-endian.
+priv fn Shelf.seal(mut s: Shelf) -> std.bytes.Bytes {
+    s.marks.sort()
+    s.sorted = s.marks.len()
+    let terms = std.bytes.Bytes.new()
+    let places = std.bytes.Bytes.with_capacity(s.marks.len() * 3)
+    let i: u64 = 0
+    while i < s.marks.len() {
+        let hash = s.marks[i] >> 32
+        terms.push_u32_le(hash.to_u32())
+        terms.push_u32_le(places.len().to_u32())
+        let j = i
+        let before: u64 = 0
+        while j < s.marks.len() && s.marks[j] >> 32 == hash {
+            let k = (s.marks[j] >> 8) & 0xff_ffff
+            let step = k - before
+            while step >= 128 { places.push_byte((step & 127 | 128).to_u8()); step = step >> 7 }
+            places.push_byte(step.to_u8())
+            places.push_byte((s.marks[j] & 0xff).to_u8())
+            before = k
+            j += 1
+        }
+        terms.push_u32_le((j - i).to_u32())
+        i = j
+    }
+    let body = std.bytes.Bytes.with_capacity(s.stamps.len() * STAMP + s.rows.len() + terms.len() + places.len())
+    for t in s.stamps { body.push_u64_le(t.day.to_u64()); body.push_u64_le(t.len); body.push_u64_le(t.changed.to_u64()) }
+    body.push_bytes(s.rows)
+    body.push_bytes(terms)
+    body.push_bytes(places)
+    let out = std.bytes.Bytes.with_capacity(HEAD + body.len())
+    out.push_u32_le(MAGIC)
+    out.push_u32_le(s.stamps.len().to_u32())
+    out.push_u32_le(s.count().to_u32())
+    out.push_u32_le((terms.len() / 12).to_u32())
+    out.push_u64_le(places.len())
+    out.push_u64_le(std.hash.xxh64(body, 0))
+    out.push_bytes(body)
+    out
+}
+
+/// Where the parts of a finished index lie. Nothing when the sizes don't fit together.
+@derive(Copy)
+priv struct Parts { stamps: u64, rows: u64, count: u64, terms: u64, n_terms: u64, places: u64, end: u64 }
+
+priv fn parts_of(b: [u8]) -> Option<Parts> {
+    if b.len() < HEAD || std.bytes.load_u32_le(b, 0) != MAGIC { return .None }
+    let n = std.bytes.load_u32_le(b, 4).to_u64()
+    let count = std.bytes.load_u32_le(b, 8).to_u64()
+    let n_terms = std.bytes.load_u32_le(b, 12).to_u64()
+    let places = std.bytes.load_u64_le(b, 16)
+    let rows = HEAD + n * STAMP
+    let terms = rows + count * ROW
+    let from = terms + n_terms * 12
+    if places > b.len() || from + places != b.len() || n > 31 || count > 1 << 20 { return .None }
+    .Some(Parts { stamps: n, rows, count, terms, n_terms, places: from, end: b.len() })
+}
+
+priv fn is_whole(b: [u8]) -> bool { parts_of(b).is_some() && std.hash.xxh64(b[HEAD..], 0) == std.bytes.load_u64_le(b, 24) }
+
+// --- Searching ---
+
+/// Words that mean the same for a search: the word itself and others that count less.
+pub struct Sought { pub exact: Vec<u32>, pub near: Vec<u32> = [], pub weight: f64 = 1.0, pub found: u64 = 0, pub near_found: u64 = 0 }
+
+/// A piece that has some of the words. Each word has 4 bits in `own`: 1 near, 2 once, 3 more often. `beside` is the same
+/// for what was said just before and after it.
+@derive(Copy)
+pub struct Hit { pub month: u64, pub row: u64, pub own: u64, pub beside: u64, pub class: u64, pub at: Row }
+
+const MOST_SOUGHT: u64 = 16
+/// What lies further apart isn't the same talk.
+const SAME_TALK: u64 = 4
+
+/// The marks of one month for one search.
+priv struct Tally { own: Vec<u64> = [], class: Vec<u8> = [] }
+
+priv fn Tally.start(mut t: Tally, count: u64) {
+    t.own.clear()
+    t.own.reserve(count)
+    for _ in 0..count { t.own.push(0) }
+    t.class.clear()
+    t.class.resize_u8(count, 0)
+}
+
+priv fn Tally.mark(mut t: Tally, k: u64, group: u64, near: bool, info: u64) {
+    if k >= t.own.len() { return }
+    let shift = group * 4
+    let value: u64 = if near { 1 } else if info & 3 >= 2 { 3 } else { 2 }
+    let old = (t.own[k] >> shift) & 15
+    if value > old { t.own[k] = t.own[k] ^ ((old ^ value) << shift) }
+    t.class[k] = ((info >> 2) & 7).to_u8()
+}
+
+/// Everything a search in one finished index brings into the tally.
+priv fn tally_index(b: [u8], p: Parts, mut sought: Vec<Sought>, mut t: Tally) {
+    t.start(p.count)
+    for g in 0..sought.len() {
+        for near in [false, true] {
+            let n = if near { sought[g].near.len() } else { sought[g].exact.len() }
+            for x in 0..n {
+                let hash = if near { sought[g].near[x] } else { sought[g].exact[x] }
+                let lo: u64 = 0
+                let hi = p.n_terms
+                while lo < hi { let mid = (lo + hi) / 2; if std.bytes.load_u32_le(b, p.terms + mid * 12) < hash { lo = mid + 1 } else { hi = mid } }
+                if lo >= p.n_terms || std.bytes.load_u32_le(b, p.terms + lo * 12) != hash { continue }
+                let at = p.places + std.bytes.load_u32_le(b, p.terms + lo * 12 + 4).to_u64()
+                let many = std.bytes.load_u32_le(b, p.terms + lo * 12 + 8).to_u64()
+                if near { sought[g].near_found += many } else { sought[g].found += many }
+                let k: u64 = 0
+                for _ in 0..many {
+                    let step: u64 = 0
+                    let shift: u64 = 0
+                    while at < p.end && shift < 28 { let c = b[at].to_u64(); at += 1; step |= (c & 127) << shift; shift += 7; if c < 128 { break } }
+                    if at >= p.end { break }
+                    k += step
+                    t.mark(k, g, near, b[at].to_u64())
+                    at += 1
+                }
+            }
+        }
+    }
+}
+
+priv fn tally_shelf(s: Shelf, mut sought: Vec<Sought>, mut t: Tally) {
+    t.start(s.count())
+    for g in 0..sought.len() {
+        for near in [false, true] {
+            let n = if near { sought[g].near.len() } else { sought[g].exact.len() }
+            for x in 0..n {
+                let hash = (if near { sought[g].near[x] } else { sought[g].exact[x] }).to_u64()
+                let lo: u64 = 0
+                let hi = s.sorted
+                while lo < hi { let mid = (lo + hi) / 2; if s.marks[mid] >> 32 < hash { lo = mid + 1 } else { hi = mid } }
+                let many: u64 = 0
+                while lo < s.sorted && s.marks[lo] >> 32 == hash { t.mark((s.marks[lo] >> 8) & 0xff_ffff, g, near, s.marks[lo] & 0xff); many += 1; lo += 1 }
+                for m in s.sorted..s.marks.len() { if s.marks[m] >> 32 == hash { t.mark((s.marks[m] >> 8) & 0xff_ffff, g, near, s.marks[m] & 0xff); many += 1 } }
+                if near { sought[g].near_found += many } else { sought[g].found += many }
+            }
+        }
+    }
+}
+
+/// Days that a question is about.
+@derive(Copy, Eq)
+pub struct Span { pub from: i64, pub to: i64 }
+
+pub fn Span.has(s: Span, day: i64) -> bool { day >= s.from && day <= s.to }
+
+priv fn collect_hits(t: Tally, rows: [u8], month: u64, first: i64, before: Moment, span: Option<Span>, mut out: Vec<Hit>) {
+    let n = t.own.len()
+    for k in 0..n {
+        let own = t.own[k]
+        let left = if k > 0 { t.own[k - 1] } else { 0 }
+        let right = if k + 1 < n { t.own[k + 1] } else { 0 }
+        let quiet = (own | left | right) == 0
+        if quiet && span.is_none() { continue }
+        let r = row_at(rows, k, first)
+        if quiet && !(span is .Some(s) && s.has(r.day)) { continue }
+        // Nothing from after the moment that is asked from: a replayed day must not know its future.
+        if r.day > before.day || (r.day == before.day && r.minute > before.minute) { continue }
+        let beside: u64 = 0
+        if left != 0 { let l = row_at(rows, k - 1, first); if l.day == r.day && r.minute - std.num.min(l.minute, r.minute) <= SAME_TALK { beside = left } }
+        if right != 0 {
+            let l = row_at(rows, k + 1, first)
+            if l.day == r.day && l.minute - std.num.min(l.minute, r.minute) <= SAME_TALK { for g in 0..MOST_SOUGHT { let v = (right >> (g * 4)) & 15; if v > (beside >> (g * 4)) & 15 { beside = (beside & ~(15u64 << (g * 4))) | (v << (g * 4)) } } }
+        }
+        if (own | beside) == 0 && !(span is .Some(s) && s.has(r.day)) { continue }
+        out.push(Hit { month, row: k, own, beside, class: t.class[k].to_u64(), at: r })
+    }
+}
+
+// --- All days ---
+
+priv struct Volume { month: u64, count: u64 }
+
+pub struct Days {
+    /// `~/.jarvis/memory`
+    pub dir: str
+    pub words: Words
+    now: Shelf
+    /// The months that are over and have an index, oldest first.
+    volumes: Vec<Volume> = []
+    /// The months whose index has to be made.
+    missing: Vec<u64> = []
+    /// Why, for `check`.
+    pub remarks: Vec<str> = []
+    tally: Tally = Tally {}
+    page: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn Days.file(d: Days, day: i64) -> str { "${d.dir}/days/${day_text(day)}.md" }
+priv fn Days.index_file(d: Days, month: u64) -> str { "${d.dir}/index/${month_name(month)}.idx" }
+
+priv fn Days.stamp(d: Days, day: i64) -> Option<Stamp> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(d.file(day)) ?? return .None
+    .Some(Stamp { day, len: st.len, changed: st.modified.ns })
+}
+
+/// Opens the memory of the days. What is missing is made by `tend`.
+pub fn Days.open(dir: str, today: i64) -> Days needs { std.sys.Fs } {
+    for x in ["$dir/days", "$dir/index"] { std.sys.Fs.make_dir_all(x) ?? () }
+    let d = Days { dir: dir.clone(), words: Words.new(), now: Shelf { month: month_of(today) } }
+    d.look()
+    d
+}
+
+/// Finds out which days there are and which indexes still fit them.
+priv fn Days.look(mut d: Days) needs { std.sys.Fs } {
+    d.volumes = []
+    d.missing = []
+    let there: Vec<i64> = []
+    for e in std.sys.Fs.list("${d.dir}/days") ?? [] {
+        if !e.name.ends_with(".md") || e.name.len() != 13 { continue }
+        if moment_from(e.name) is .Some(m) { there.push(m.day) }
+    }
+    there.sort()
+    let i: u64 = 0
+    while i < there.len() {
+        let month = month_of(there[i])
+        let j = i
+        while j < there.len() && month_of(there[j]) == month { j += 1 }
+        if month < d.now.month {
+            let stamps = [s for day in there[i..j] if d.stamp(day) is .Some(s)]
+            match d.read_index(month, stamps) {
+                .Ok(count) => d.volumes.push(Volume { month, count }),
+                .Err(why) => { d.missing.push(month); if !why.is_empty() { d.remarks.push("${month_name(month)}: $why") } },
+            }
+        }
+        i = j
+    }
+    d.read_month()
+}
+
+/// Looks whether an index is whole and belongs to these files.
+priv fn Days.read_index(mut d: Days, month: u64, stamps: Vec<Stamp>) -> Result<u64, str> needs { std.sys.Fs } {
+    d.page.clear()
+    std.sys.Fs.read_into(d.index_file(month), mut d.page) catch { std.sys.IoError { .. } => return .Err("no index yet") }
+    if !is_whole(d.page) { return .Err("the index is damaged") }
+    let p = parts_of(d.page) ?? return .Err("the index is damaged")
+    if p.stamps != stamps.len() { return .Err("days were added or removed") }
+    for k in 0..p.stamps {
+        let at = HEAD + k * STAMP
+        let s = Stamp { day: std.bytes.load_i64_le(d.page, at), len: std.bytes.load_u64_le(d.page, at + 8), changed: std.bytes.load_i64_le(d.page, at + 16) }
+        if s != stamps[k] { return .Err("${day_text(stamps[k].day)} was changed") }
+    }
+    .Ok(p.count)
+}
+
+/// Reads all days of a month from their files.
+priv fn Days.shelve(d: Days, month: u64) -> Shelf needs { std.sys.Fs } {
+    let s = Shelf { month }
+    let first = first_day(month)
+    for day in first..first_day(month + 1) {
+        let stamp = d.stamp(day) ?? continue
+        let file = std.sys.Fs.read(d.file(day)) ?? continue
+        s.take_file(d.words, file, day)
+        s.stamps.push(Stamp { len: file.len(), ..stamp })
+    }
+    s
+}
+
+priv fn Days.read_month(mut d: Days) needs { std.sys.Fs } {
+    d.now = d.shelve(d.now.month)
+    d.now.marks.sort()
+    d.now.sorted = d.now.marks.len()
+}
+
+/// Does one piece of the work that waits, at most one month. True when there is more.
+pub fn Days.tend(mut d: Days) -> bool needs { std.sys.Fs } {
+    if d.missing.is_empty() { return false }
+    let month = d.missing[0]
+    let s = d.shelve(month)
+    let count = s.count()
+    let bytes = s.seal()
+    let written = try { std.sys.Fs.write_atomic(d.index_file(month), bytes)?; true } catch { std.sys.IoError { .. } => false }
+    d.missing.retain { m => m != month }
+    if written {
+        d.volumes.retain { v => v.month != month }
+        d.volumes.push(Volume { month, count })
+        d.volumes.sort_by_key { v => v.month }
+    } else { d.remarks.push("${month_name(month)}: the index can't be written") }
+    !d.missing.is_empty()
+}
+
+pub fn Days.is_behind(d: Days) -> bool { !d.missing.is_empty() }
+pub fn Days.count(d: Days) -> u64 { let n = d.now.count(); for v in d.volumes { n += v.count }; n }
+
+/// Notices a new month, and files of this month that somebody else has changed.
+pub fn Days.refresh(mut d: Days, today: i64) needs { std.sys.Fs } {
+    if month_of(today) > d.now.month {
+        if d.now.count() > 0 { d.missing.push(d.now.month) }
+        d.now = Shelf { month: month_of(today) }
+        d.read_month()
+        return
+    }
+    for s in d.now.stamps { if d.stamp(s.day) != .Some(s) { d.read_month(); return } }
+}
+
+/// Writes down what was said or done. The text is on the disk when this returns.
+pub fn Days.add(mut d: Days, who: Who, text: str, at: Moment) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if text.trim().is_empty() { return }
+    d.refresh(at.day)
+    let path = d.file(at.day)
+    let old = d.stamp(at.day)
+    let lead = ""
+    if old is .Some(s) && s.len > 0 {
+        // After a crash the last line may have no end.
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let last = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, s.len - 1, 1, mut last)?
+        if last.len() == 1 && last.byte(0) != '\n' { lead = "\n" }
+    } else { lead = "# ${day_text(at.day)}\n\n" }
+    let start = (if old is .Some(s) { s.len } else { 0 }) + lead.len()
+    let open = "${clock_text(at.minute)} ${who.name()}: "
+    let body = std.text.join([l.trim_end() for l in text.trim().split("\n")], "\n  ")
+    let all = "$lead$open$body\n"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, all)?
+    if month_of(at.day) != d.now.month {
+        // A line for a month that is over, for example when old talks are taken in.
+        d.volumes.retain { v => v.month != month_of(at.day) }
+        if !d.missing.contains(month_of(at.day)) { d.missing.push(month_of(at.day)); d.missing.sort() }
+        return
+    }
+    d.now.take(d.words, body, start + open.len(), at.day, at.minute, who)
+    d.now.stamps.retain { s => s.day != at.day }
+    if d.stamp(at.day) is .Some(s) { d.now.stamps.push(s) }
+    if d.now.marks.len() - d.now.sorted > 8192 { d.now.marks.sort(); d.now.sorted = d.now.marks.len() }
+}
+
+/// All pieces with one of the words, and all from the days of `span`. The counts of the words are filled in.
+pub fn Days.search(mut d: Days, mut sought: Vec<Sought>, before: Moment, span: Option<Span>) -> Vec<Hit> needs { std.sys.Fs } {
+    let out: Vec<Hit> = []
+    if sought.len() > MOST_SOUGHT { sought.truncate(MOST_SOUGHT) }
+    let damaged: Vec<u64> = []
+    for v in d.volumes {
+        let first = first_day(v.month)
+        if first > before.day { continue }
+        d.page.clear()
+        let read = try { std.sys.Fs.read_into(d.index_file(v.month), mut d.page)?; true } catch { std.sys.IoError { .. } => false }
+        let p = parts_of(d.page)
+        let .Some(p) = p else { damaged.push(v.month); continue }
+        if !read { damaged.push(v.month); continue }
+        tally_index(d.page, p, mut sought, mut d.tally)
+        collect_hits(d.tally, d.page.view_range(p.rows, p.terms), v.month, first, before, span, mut out)
+    }
+    for m in damaged { d.volumes.retain { v => v.month != m }; d.missing.push(m) }
+    tally_shelf(d.now, mut sought, mut d.tally)
+    collect_hits(d.tally, d.now.rows, d.now.month, first_day(d.now.month), before, span, mut out)
+    out
+}
+
+/// The words of a piece as they stand in the file, on one line.
+pub fn Days.text_of(d: Days, r: Row) -> str needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(d.file(r.day), .Read) ?? return ""
+    defer std.sys.Fs.close_quiet(move fd)
+    let b = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, r.at, r.len, mut b) ?? 0
+    one_line(std.text.from_utf8_lossy(b), 4096)
+}
+
+/// An entry of a day as it was written.
+pub struct Entry { pub at: Moment, pub who: Who, pub text: str, pub from: u64, pub to: u64 }
+
+pub fn Days.entries(d: Days, day: i64) -> Vec<Entry> needs { std.sys.Fs } {
+    let file = std.sys.Fs.read(d.file(day)) ?? return []
+    let out: Vec<Entry> = []
+    let at: u64 = 0
+    while at < file.len() {
+        let end = std.bytes.find_byte(file, at, file.len(), '\n')
+        if opening(file[at..end]) is .Some(o) {
+            while end + 2 < file.len() && file[end + 1] == ' ' && file[end + 2] == ' ' { end = std.bytes.find_byte(file, end + 1, file.len(), '\n') }
+            out.push(Entry { at: Moment { day, minute: o.0 }, who: o.1, text: std.text.from_utf8_lossy(file[at + o.2..end]).replace("\n  ", "\n"), from: at, to: std.num.min(end + 1, file.len()) })
+        }
+        at = end + 1
+    }
+    out
+}
+
+pub fn Days.all_days(d: Days) -> Vec<i64> needs { std.sys.Fs } {
+    let out = [m.day for e in std.sys.Fs.list("${d.dir}/days") ?? [] if e.name.ends_with(".md") && moment_from(e.name) is .Some(m)]
+    out.sort()
+    out
+}
+
+/// Takes entries out of the file of a day and out of the index. The file is replaced as a whole.
+pub fn Days.cut(mut d: Days, day: i64, gone: Vec<Entry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.read(d.file(day))?
+    let out = std.bytes.Bytes.with_capacity(file.len())
+    let at: u64 = 0
+    for e in d.entries(day) {
+        if !gone.any({ g => g.from == e.from && g.text == e.text }) { continue }
+        out.push_bytes(file[at..e.from])
+        at = e.to
+    }
+    out.push_bytes(file[at..])
+    std.sys.Fs.write_atomic(d.file(day), out)?
+    let month = month_of(day)
+    if month == d.now.month { d.read_month(); return }
+    // The old index still knows the words, so it goes at once and not when there is time.
+    std.sys.Fs.remove(d.index_file(month)) ?? ()
+    d.volumes.retain { v => v.month != month }
+    if !d.missing.contains(month) { d.missing.push(month) }
+}

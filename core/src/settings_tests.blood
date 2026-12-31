@@ -1,0 +1,47 @@
+namespace jarvis
+
+test "settings" {
+    let s = Settings {}
+    assert s.number("max_agents") == 6 && s.flag("resume") && s.text("mode") == "ask" && s.real("small.top_p") == 0.95
+    assert s.merge("{\"mode\":\"auto\",\"commands\":{\"seconds\":5},\"scheduler.turns_in_a_row\":2}").is_ok()
+    assert s.text("mode") == "auto" && s.number("commands.seconds") == 5 && s.number("scheduler.turns_in_a_row") == 2
+    for bad in ["[]", "{\"mode\":\"x\"}", "{\"max_agents\":\"6\"}", "{\"max_agents\":-1}", "{\"max_agents\":1.5}", "{\"small.loops\":5}", "{\"nope\":1}", "{\"guard\":{\"nope\":1}}", "{\"voice\":false,\"nope\":1}"] { assert s.merge(bad).is_err() }
+    assert s.flag("voice")
+    let t = Settings {}
+    assert t.merge(s.json()).is_ok()
+    assert t.json() == s.json()
+    for r in s.rules { assert r.fault(r.usual) == "" && !r.about.is_empty() }
+    assert s.rules.len() == TABLE.split("\n").len()
+}
+
+test "a schema adds to the table and overrides it" {
+    let raw = "{\"settings\":[{\"key\":\"small.loops\",\"type\":\"integer\",\"default\":3,\"min\":1,\"max\":4,\"help\":\"x\"},{\"key\":\"screen.look\",\"type\":\"string\",\"default\":\"dark\",\"choices\":[\"dark\",{\"value\":\"light\"}]}]}"
+    let s = Settings { rules: rules_of(raw) }
+    assert s.number("small.loops") == 3 && s.text("screen.look") == "dark" && s.number("max_agents") == 6
+    assert s.merge("{\"screen.look\":\"light\"}").is_ok() && s.merge("{\"screen.look\":\"pink\"}").is_err()
+    assert rules_of("{broken").len() == rules_of("").len()
+}
+
+test "the file keeps what it doesn't understand, and changes of others" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, Kernel } {
+        let d = std.r#test.TempDir.with_prefix("jarvis-settings")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let dir = d.path().clone()
+        std.sys.write_text(settings_file(dir), "{\"later\":{\"a\":[1,2]},\"guard\":{\"target_mb\":700,\"new_one\":1},\"max_agents\":999}")?
+        let wrong: Vec<str> = []
+        let s = load_settings(dir, mut wrong)
+        assert wrong.len() == 1 && s.number("guard.target_mb") == 700 && s.number("max_agents") == 6
+        let other = load_settings(dir, mut wrong)
+        assert other.change(dir, "{\"voice\":false}").is_ok()
+        assert s.flag("voice") && s.refresh(dir, mut wrong) && !s.flag("voice") && !s.refresh(dir, mut wrong)
+        // `s` doesn't know of this change yet and must not undo it.
+        assert other.change(dir, "{\"small\":{\"loops\":4}}").is_ok()
+        assert s.change(dir, "{\"max_agents\":3}").is_ok() && s.number("small.loops") == 4
+        let text = std.sys.Fs.read_text(settings_file(dir))?
+        assert text.contains("\"later\": {\"a\":[1,2]}") && text.contains("\"guard.new_one\": 1") && !text.contains("999")
+        assert s.change(dir, "{\"voice\":null,\"small.loops\":null}").is_ok() && s.flag("voice") && s.number("small.loops") == 2
+        assert s.change(dir, "{\"nope\":null}").is_err() && s.change(dir, "{\"voice\":1}").is_err()
+        std.sys.write_text(settings_file(dir), "{broken")?
+        assert s.refresh(dir, mut wrong) && s.number("max_agents") == 3 && s.change(dir, "{\"voice\":false}").is_err()
+    }
+}

@@ -1,0 +1,166 @@
+namespace engine
+
+// Permission to run tools: what the person allowed for good, and questions while a call waits.
+
+@derive(Eq, Show)
+pub enum Verdict {
+    Allowed
+    /// With `feedback` the model hears why and goes on; without, the turn stops.
+    Rejected { feedback: str }
+}
+
+/// A call waiting for the person.
+pub struct Ask {
+    pub id: str
+    pub sid: str
+    pub slot: u64
+    pub message: str
+    pub call: str
+    pub directory: str
+    pub gate: Gate
+    pub verdict: Option<Verdict> = .None
+}
+
+pub fn Ask.json(a: Ask) -> str {
+    let save = if a.gate.save.is_empty() { "" } else { ",\"save\":${list_json(a.gate.save)}" }
+    let source = "{\"type\":\"tool\",\"messageID\":${ocb.quote(a.message)},\"id\":${ocb.quote(a.call)}}"
+    "{\"id\":${ocb.quote(a.id)},\"sessionID\":${ocb.quote(a.sid)},\"action\":${ocb.quote(a.gate.action)},\"resources\":${list_json(a.gate.resources)}$save,\"metadata\":${object_or_empty(a.gate.metadata)},\"source\":$source}"
+}
+
+/// What came of asking for permission.
+pub enum Leave {
+    /// Nothing had to be asked.
+    Free
+    /// The person allowed exactly this, after a wait.
+    Given
+    Refused { why: str }
+    Stopped { why: str }
+}
+
+pub const INTERRUPTED: str = UNFINISHED_CALL
+
+/// Asks for everything that a call needs leave for, one after the other.
+pub fn Hub.permit(h: Hub, r: Run, message: str, call: str, gate: Gate) -> Leave needs { std.sys.Clock, std.sys.Fs, Parts } {
+    let all: Vec<Gate> = [Gate { then: [], ..gate.clone() }]
+    all.append_cloned(gate.then)
+    let given = false
+    for g in all {
+        match h.permit_one(r, message, call, g) {
+            .Free => {},
+            .Given => { given = true },
+            .Refused { why } => return .Refused { why },
+            .Stopped { why } => return .Stopped { why },
+        }
+    }
+    if given { .Given } else { .Free }
+}
+
+/// `--auto` first, then the saved rules, then the person. The rules are read each time, because
+/// another window may have saved some meanwhile.
+priv fn Hub.permit_one(h: Hub, r: Run, message: str, call: str, gate: Gate) -> Leave needs { std.sys.Clock, std.sys.Fs, Parts } {
+    if gate.action.is_empty() || (h.setup.auto && !ocb.flag_at(std.json.Value.parse(gate.metadata) ?? std.json.Value.Null, "required")) { return .Free }
+    let dir = r.place.root.clone()
+    // Ours: some things are asked about every time.
+    let strict = h.setup.helm.is_some() && gate.action == "shell" && !jarvis.never_free(ocb.text_at(std.json.Value.parse(gate.metadata) ?? std.json.Value.Null, "command"), dir, r.place.home).is_empty()
+    if !strict && allowed(gate, saved_rules(r.place.data, dir)) { return .Free }
+    let ask = Ask { id: Parts.new_id("per"), sid: r.sid.clone(), slot: r.slot, message: message.clone(), call: call.clone(), directory: dir.clone(), gate: gate.clone() }
+    let id = ask.id.clone()
+    let shown = ask.json()
+    h.state.with { mut s => s.asks.push(move ask) }
+    h.emit("permission.asked", dir, r.sid, shown)
+    while true {
+        let stopped = h.slots[r.slot].stopped()
+        let said = h.state.with { mut s => take_verdict(mut s, id, stopped) }
+        if said is .Some(v) {
+            return match v {
+                .Allowed => .Given,
+                .Rejected { feedback } => if feedback.is_empty() { .Stopped { why: "The user declined this tool call" } } else { .Refused { why: feedback.clone() } },
+            }
+        }
+        if stopped { return .Stopped { why: INTERRUPTED } }
+        h.slots[r.slot].wait(1_000)
+    }
+    .Stopped { why: INTERRUPTED }
+}
+
+/// Takes the question away once it is answered, or when nobody waits for it any more.
+priv fn take_verdict(mut s: State, id: str, give_up: bool) -> Option<Verdict> {
+    for i in 0..s.asks.len() {
+        if s.asks[i].id != id { continue }
+        let v = s.asks[i].verdict.clone()
+        if v.is_some() || give_up { let _ = std.Vec.remove(mut s.asks, i) ?? return .None }
+        return v
+    }
+    .None
+}
+
+/// Settles a question. False when it is not waiting. An "always" that cannot be saved still allows
+/// what is waiting, and the failure goes back to the person.
+pub fn Hub.reply(h: Hub, sid: str, id: str, decision: str, feedback: str) -> bool needs { std.sys.Clock, std.sys.Fs, Parts } fails { std.sys.IoError } {
+    let .Some(first) = h.waiting_ask(sid, id) else { return false }
+    let rules: Vec<(str, str)> = if decision == "always" { [(first.gate.action.clone(), p.clone()) for p in first.gate.save] } else { [] }
+    // Before the verdict, so that the next call already finds the rules.
+    let unsaved: Option<std.sys.IoError> = .None
+    for (action, pattern) in rules {
+        try { save_rule(h.setup.place.data, first.directory, action, pattern, Parts.new_id("psv"))? } catch { e => { unsaved = .Some(e) } }
+    }
+    // The rules are for the whole project, which other sessions can work in from another folder.
+    let same: Vec<str> = if rules.is_empty() { [] } else { h.folders_of_project(first.directory) }
+    let settled = h.state.with { mut s => settle_with(mut s, first, rules, same, decision, feedback) }
+    if settled.is_empty() { return false }
+    for a in settled { h.emit("permission.replied", a.directory, a.sid, "{\"sessionID\":${ocb.quote(a.sid)},\"requestID\":${ocb.quote(a.id)},\"reply\":\"$decision\"}") }
+    // After the verdict, so that a declined call says it was declined, and after the news of it.
+    if decision == "reject" && feedback.is_empty() { let _ = h.state.with { mut s => h.stop(mut s, sid, false) } }
+    for a in settled { h.slots[a.slot].ring() }
+    if unsaved is .Some(e) { fail e.clone() }
+    true
+}
+
+/// Takes away the questions of a call that has ended, such as one that a plugin asked while its tool ran.
+pub fn Hub.end_asks(h: Hub, sid: str, call: str) needs { std.sys.Clock, Parts } {
+    let gone = h.state.with { mut s =>
+        let out: Vec<Ask> = []
+        for a in mut s.asks {
+            if a.sid != sid || a.call != call || a.verdict.is_some() { continue }
+            a.verdict = .Some(.Rejected { feedback: "The call has ended" })
+            out.push(a.clone())
+        }
+        out
+    }
+    for a in gone {
+        h.emit("permission.replied", a.directory, a.sid, "{\"sessionID\":${ocb.quote(a.sid)},\"requestID\":${ocb.quote(a.id)},\"reply\":\"reject\"}")
+        h.slots[a.slot].ring()
+    }
+}
+
+/// The folders of all questions that are asked in the same project as this folder is in.
+fn Hub.folders_of_project(h: Hub, dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let all = h.state.with { mut s => [a.directory.clone() for a in s.asks] }
+    let id = project_of(dir).id
+    [d.clone() for d in all if d == dir || project_of(d).id == id]
+}
+
+fn Hub.waiting_ask(h: Hub, sid: str, id: str) -> Option<Ask> {
+    h.state.with { mut s =>
+        for a in s.asks { if a.id == id && a.sid == sid && a.verdict.is_none() { return .Some(a.clone()) } }
+        .None
+    }
+}
+
+/// Gives a question its verdict, and the others it settles too: a rejection ends every question of
+/// the same step, and new rules may cover questions of any session.
+priv fn settle_with(mut s: State, first: Ask, rules: Vec<(str, str)>, same: Vec<str>, decision: str, feedback: str) -> Vec<Ask> {
+    let out: Vec<Ask> = []
+    for i in 0..s.asks.len() {
+        let a = s.asks[i].clone()
+        let too = match decision {
+            "reject" => a.sid == first.sid && a.message == first.message,
+            "always" => same.contains(a.directory) && allowed(a.gate, rules),
+            _ => false,
+        }
+        if a.verdict.is_some() || !(too || a.id == first.id) { continue }
+        s.asks[i].verdict = .Some(if decision == "reject" { .Rejected { feedback: feedback.clone() } } else { .Allowed })
+        out.push(move a)
+    }
+    out
+}

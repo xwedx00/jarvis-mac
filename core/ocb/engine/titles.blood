@@ -1,0 +1,103 @@
+namespace engine
+
+// Naming a session.
+
+/// Names a session after its first prompt, with the model of the agent `title` when the settings give it
+/// one. A session without a title still works, and the next prompt tries again. `text` is what that one says, for when
+/// no prompt is saved yet.
+@cold
+pub fn Hub.name_session(h: Hub, sid: str, text: str) needs { Io, Parts } {
+    // Whoever waits for the title finds it once nobody is at it any more.
+    defer h.state.with { mut s => s.naming.retain({ n => n != sid }) }
+    let first = if Parts.load(h.setup.place.data, sid) is .Some(s) { first_said(s) } else { "" }
+    let title = h.ask_title(sid, if first.is_empty() { text } else { title_input(first) })
+    if title.is_empty() || raised(h.quit) { return }
+    // A title that came meanwhile wins.
+    let .Some(info) = h.info(sid) else { return }
+    if !info.title.is_empty() { return }
+    // A title that cannot be saved is not shown either. The run reports that saving fails.
+    if h.edit_info(sid, Edit { title: title.clone() }) ?? false { h.emit("session.renamed", info.directory, sid, "{\"sessionID\":${ocb.quote(sid)},\"title\":${ocb.quote(title)}}") }
+}
+
+/// What the person said first in a session, or nothing.
+fn first_said(s: Session) -> str {
+    for m in s.messages { if m.kind == .User && !m.text.trim().is_empty() { return m.text.clone() } }
+    ""
+}
+
+fn Hub.ask_title(h: Hub, sid: str, text: str) -> str needs { Io, Parts } {
+    let .Some(info) = h.info(sid) else { return "" }
+    for (p, model, _) in h.title_models(info) {
+        let call = ModelCall {
+            model: model.clone(), system: TITLE_SYSTEM, tools: [], session: info.affinity(),
+            turns: [Turn { who: .User, blocks: [.Text { text: title_prompt(text) }] }],
+        }
+        let said = ""
+        let m = Saved { id: "", kind: .Assistant, provider: p.id.clone(), model: model.clone() }
+        let end: Result<(), ModelError> = try Parts.stream(p, call, h.quit, { d =>
+            if d is .Text { text: more } { said.push(more) }
+            if d is .Usage { tokens } { m.tokens = m.tokens.latest(tokens) }
+        })
+        h.price(p, mut m)
+        h.keep_cost(sid, "title", m.cost)
+        // The small model may not be there for this key. Then the session's own does it.
+        if end.is_ok() || raised(h.quit) { return clean_title(said) }
+    }
+    ""
+}
+
+/// Whether a message only says what something cost that is no part of the conversation, and ends no run.
+pub fn Saved.is_only_cost(m: Saved) -> bool { m.kind == .Idle && m.cost > 0 && !(m.note is "succeeded" | "failed" | "interrupted") }
+
+/// Notes what something cost that is no part of the conversation: a title, or an answer beside it. Only the sum of the
+/// session finds it.
+fn Hub.keep_cost(h: Hub, sid: str, what: str, cost: u64) needs { Io, Parts } {
+    if cost == 0 { return }
+    let m = Saved { id: Parts.new_id("msg"), kind: .Idle, note: what.clone(), created: now_ms(), completed: now_ms(), cost }
+    // First of all, so that a run which reads the session now knows it either from here or from there.
+    h.state.with { mut s => for l in mut s.lives { if l.sid == sid { l.aside.push((m.id.clone(), cost)) } } }
+    Parts.save_message(h.setup.place.data, sid, m) ?? ()
+    if Parts.totals(h.setup.place.data, sid) is .Some((_, sum)) { h.emit("session.usage.updated", "", sid, "{\"sessionID\":${ocb.quote(sid)},\"cost\":${ocb.money_json(sum.cost)},\"tokens\":${tokens_json(sum.tokens)}}") }
+}
+
+/// The families that are small enough for a title, the best first, as in OpenCode.
+priv const SMALL_FAMILIES: [str; 4] = ["gpt-luna", "gemini-flash-lite", "gemini-flash", "claude-haiku"]
+/// The levels that think the least, in the order in which one is taken.
+priv const LEAST_LEVELS: [str; 3] = ["none", "minimal", "low"]
+
+/// The models that can name a session, each with its thinking level: the one of the agent `title` or a small one of the
+/// session's provider, and then the session's own. They are told to think as little as they can.
+fn Hub.title_models(h: Hub, info: SessionInfo) -> Vec<(Provider, str, str)> needs { Io, Parts } {
+    let out: Vec<(Provider, str, str)> = []
+    let (provider, model) = if info.model.is_empty() { h.usual_model() ?? return out } else { (info.provider.clone(), info.model.clone()) }
+    let given = h.lent_model(info.directory, "title", h.quit)
+    if given is .Some((p, id)) {
+        let level = if p.more.level.is_empty() { least_level(h.model(p.id, id).variants) } else { "" }
+        out.push((if level.is_empty() { p.clone() } else { h.fitted(p, id, level) }, id.clone(), level))
+    }
+    let .Some(own) = h.provider(provider) else { return out }
+    if own.key.is_empty() { return out }
+    let ready: Provider = (try h.with_login(own, h.quit)).ok() ?? return out
+    if given.is_none() {
+        let all = h.state.with { mut s => [m.clone() for m in s.models if m.provider == provider && m.request.is_empty() && SMALL_FAMILIES.any({ f => f == m.family })] }
+        for f in SMALL_FAMILIES {
+            let .Some(i) = all.find_index({ m => m.family == f }) else { continue }
+            let level = least_level(all[i].variants)
+            out.push((h.fitted(ready, all[i].id, level), all[i].id.clone(), level))
+            break
+        }
+    }
+    let known = h.model(provider, model).variants
+    // `low` can be more than a model does by itself, so it is only taken in place of a higher one.
+    let least = least_level(known)
+    let chosen = known.find_index({ v => v.id == info.variant })
+    let level = if least == "low" && !(chosen is .Some(i) && i > (known.find_index({ v => v.id == "low" }) ?? 0)) { info.variant.clone() } else if least.is_empty() { info.variant.clone() } else { least }
+    if level == "persistent" { level = "" }
+    out.push((h.fitted(ready, model, level), model, level))
+    out
+}
+
+priv fn least_level(list: Vec<Variant>) -> str {
+    for id in LEAST_LEVELS { if list.any({ v => v.id == id }) { return id.clone() } }
+    ""
+}

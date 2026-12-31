@@ -1,0 +1,614 @@
+namespace engine
+
+// What a project and a person tell every model: AGENTS.md, the files and pages that `instructions` names, the skills
+// and the references there are, and what day it is.
+//
+// Of each session it is kept what its model was told at first, so that the beginning of every request stays the same
+// and the provider can use what it has cached. What changes after that is told in a message of its own. A compaction
+// starts anew.
+
+/// Where a model is told it works.
+pub struct Surroundings {
+    pub root: str
+    pub date: str
+    pub platform: str
+    pub git: bool
+    pub home: str = ""
+    /// The repository it is in.
+    pub top: str = ""
+    /// A folder for what is needed for a while, or nothing.
+    pub temp: str = ""
+}
+
+/// A file or page with instructions.
+@derive(Eq, Show, std.Json)
+pub struct Rules { pub path: str, pub text: str }
+
+/// Something that a model is told of by its name, as the lines that say it.
+@derive(Eq, Show, std.Json)
+priv struct ToldItem { id: str, lines: str }
+
+/// What the agent of a session has a model do as long as it is the one, and what is said when it no longer is.
+@derive(Eq, Show, std.Json)
+priv struct ToldAgent { id: str, during: str, after: str }
+
+/// All that a model is told and that can change.
+@derive(Eq, Show, std.Json)
+pub struct Told {
+    references: Vec<ToldItem> = []
+    skills: Vec<ToldItem> = []
+    pub rules: Vec<Rules> = []
+    date: str = ""
+    agent: Option<ToldAgent> = .None
+    /// Files with instructions that were left out, each with the reason. Only the person hears of these.
+    skipped: Vec<str> = []
+}
+
+/// A page that `instructions` names. `fresh` is false for one from before the settings were read again.
+@derive(Eq, Show)
+pub struct WebPage { url: str, text: Option<str>, fresh: bool = true }
+
+// --- Finding instructions ---
+
+/// The directories whose instructions count: the project and its parents up to the repository
+/// root, nearest first, and whether there is a repository at all.
+priv fn instruction_dirs(root: str) -> (Vec<str>, bool) needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    let at = root.clone()
+    while true {
+        dirs.push(at.clone())
+        if std.sys.Fs.exists("$at/.git") ?? false { return (dirs, true) }
+        let up = std.path.parent(at) ?? ""
+        if up.is_empty() || up == at || up == "/" { return ([root.clone()], false) }
+        at = up
+    }
+    (dirs, false)
+}
+
+/// The largest file with instructions. A larger one is no guidance, and would leave no room for anything else.
+priv const MAX_RULES: u64 = 524_288
+
+/// What came of looking for one: its text, nothing at all, or why it is left out.
+priv enum RulesFile { Text { text: str }, Nothing, Left { why: str } }
+
+/// Whose word a file with instructions is, for what a link may lead to.
+@derive(Copy, Eq)
+pub enum RulesOf {
+    Person
+    Project
+    /// A project that wants something which the person has not allowed: its files must be its own.
+    Guest
+}
+
+/// Reads a file with instructions, also through a link. `top` is the project's folder. A stranger's project could
+/// bring a private file to the provider with a link.
+priv fn read_rules(path: str, of: RulesOf, top: str, data: str) -> RulesFile needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return .Nothing }
+    let real = std.sys.Fs.resolve(path) ?? return .Nothing
+    // This program's own folder has the keys of all providers.
+    if (of == .Guest && !below_folder(real, top)) || (of != .Person && !data.is_empty() && below_folder(real, data)) { return .Left { why: "it leads to $real, which the project's instructions must not bring along" } }
+    let st = std.sys.Fs.stat(real) ?? return .Nothing
+    if !(st.kind is .File) { return .Nothing }
+    if st.len > MAX_RULES { return .Left { why: "it is larger than ${size_text(MAX_RULES)}" } }
+    let bytes = std.sys.Fs.read(real) catch { std.sys.IoError { kind, .. } => return .Left { why: kind.message() } }
+    .Text { text: std.text.from_utf8_lossy(after_bom(bytes)) }
+}
+
+/// The names such a file can have in a folder. The first one that can be read counts.
+priv const RULE_NAMES: [str; 2] = ["AGENTS.md", "CLAUDE.md"]
+
+/// Finds the first of several files that can be read, and notes why others were not.
+priv fn first_rules(paths: Vec<str>, of: RulesOf, top: str, data: str, mut out: Vec<Rules>, mut skipped: Vec<str>) needs { std.sys.Fs } {
+    for p in paths {
+        match read_rules(p, of, top, data) {
+            .Text { text } => { if !out.any({ r => r.path == p }) { out.push(Rules { path: p.clone(), text: text.clone() }) }; return },
+            .Left { why } => skipped.push("$p: $why"),
+            .Nothing => {},
+        }
+    }
+}
+
+/// Where a file really is. To follow a name takes a look at each folder in it, so one that is not there is left as it is.
+priv fn real_name(path: str) -> str needs { std.sys.Fs } { if std.sys.Fs.exists(path) ?? false { std.sys.Fs.resolve(path) ?? path.clone() } else { path.clone() } }
+
+/// The instructions that are found by themselves: the person's own, then those of the project from its folder up, as
+/// far as the home folder when it is in there, or else to the top of the repository.
+pub fn found_rules(place: Place, own: str, guest: bool, mut skipped: Vec<str>) -> Vec<Rules> needs { std.sys.Fs } {
+    let out: Vec<Rules> = []
+    let (root, data) = (place.root.clone(), place.data.clone())
+    let top_home = std.sys.Fs.resolve(place.home) ?? place.home.clone()
+    // What Claude Code has stands in for what is missing in OpenCode's folder.
+    first_rules([real_name("$own/AGENTS.md"), real_name("$top_home/.claude/CLAUDE.md")], .Person, "", data, mut out, mut skipped)
+    let start = std.sys.Fs.resolve(root) ?? root.clone()
+    let project = project_of(root).top
+    let top = if project == root { start.clone() } else { std.sys.Fs.resolve(project) ?? root.clone() }
+    let stop = if !top_home.is_empty() && path_within(top_home, start) { top_home } else { top.clone() }
+    let at = start
+    while true {
+        first_rules([if at == "/" { "/$n" } else { "$at/$n" } for n in RULE_NAMES], if !path_within(top, at) { .Person } else if guest { .Guest } else { .Project }, top, data, mut out, mut skipped)
+        if at == stop || at == "/" { break }
+        at = folder_of(at)
+    }
+    out
+}
+
+/// The files that `instructions` in the settings names, the patterns in it written out. What is written from the
+/// project's folder is looked for in all folders from there to the top of the repository.
+priv fn named_files(s: Settings, root: str, home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let start = std.sys.Fs.resolve(root) ?? root.clone()
+    let top = std.sys.Fs.resolve(project_of(root).top) ?? start.clone()
+    for n in s.small.instructions {
+        if is_address(n.text) { continue }
+        let text = if n.text.starts_with("~/") { "$home${n.text[1..]}" } else { n.text.clone() }
+        let found: Vec<str> = []
+        let at = start.clone()
+        while true {
+            found.append_move(files_like(at, text))
+            if text.starts_with("/") || at == top || at == "/" { break }
+            at = folder_of(at)
+        }
+        found.sort()
+        for f in found {
+            let real = std.sys.Fs.resolve(f) ?? continue
+            if n.voice == .Project && !path_within(top, real) && !(if leads_out(n.text) { !s.is_guest() } else { s.may_follow(real) }) { continue }
+            if !out.contains(real) { out.push(real) }
+        }
+    }
+    out
+}
+
+/// How long a page is waited for.
+priv const PAGE_NS: u64 = 5_000_000_000
+/// How often it may lead somewhere else.
+priv const PAGE_HOPS: u64 = 10
+
+/// Reads what is at an address, at most `most` bytes, also when it has moved. `None` when that fails or takes too long.
+fn Hub.read_bytes(h: Hub, url: str, most: u64, ns: u64) -> Option<std.bytes.Bytes> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let (at, until) = (url.clone(), std.sys.Clock.now() + ns)
+    for _ in 0..PAGE_HOPS + 1 {
+        let (status, to, body): (u16, str, std.bytes.Bytes) = (0, "", std.bytes.Bytes.new())
+        let end = http_follow(HttpAsk { url: at.clone(), headers: ["User-Agent: ocb/${ocb.VERSION}"], who: "The page", squeeze: true, idle_ns: ns, open: true }, { => raised(h.quit) || std.sys.Clock.now() > until }, { => HTTP_POLL_NS }) { head, bytes =>
+            status = head.status
+            to = head.get("location")
+            body.push_bytes(bytes)
+            body.len() <= most
+        }
+        if !(end is .Whole) { return .None }
+        if status >= 300 && status < 400 && !to.is_empty() { at = page_from(at, to); if !is_address(at) { return .None }; continue }
+        return if status >= 200 && status < 300 { .Some(body) } else { .None }
+    }
+    .None
+}
+
+fn Hub.read_page(h: Hub, url: str) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let bytes = h.read_bytes(url, MAX_RULES, PAGE_NS)?
+    .Some(std.text.from_utf8_lossy(after_bom(bytes.view_of())))
+}
+
+/// Where a page leads that says `to` while it was read at `url`.
+priv fn page_from(url: str, to: str) -> str {
+    if to.contains("://") { return to.clone() }
+    let host = url.find("://") ?? return ""
+    if to.starts_with("//") { return "${url[..host + 1]}$to" }
+    let path = url.find_from("/", host + 3) ?? url.len()
+    if to.starts_with("/") { "${url[..path]}$to" } else { "${url[..path]}${std.path.normalize("${folder_of(if path < url.len() { url[path..].clone() } else { "/" })}/$to")}" }
+}
+
+/// The pages that `instructions` names, as far as they can be had. They are read once, and again after the settings
+/// were: then what was there before stands in for one that cannot be had now.
+fn Hub.pages_at(h: Hub, urls: Vec<str>) -> Vec<Rules> needs { Io } {
+    let known = h.state.with { mut s => s.settings.pages.clone() }
+    let missing: Vec<str> = []
+    for u in urls { if !missing.contains(u) && !known.any({ p => p.url == u && p.fresh }) { missing.push(u.clone()) } }
+    if !missing.is_empty() {
+        let got = std.tasks.for_n_bounded(missing.len(), 4, { i => h.read_page(missing[i]) })
+        for i in 0..missing.len() {
+            let old = known.find_index({ p => p.url == missing[i] })
+            let page = WebPage { url: missing[i].clone(), text: if got[i].is_some() { got[i].clone() } else if old is .Some(k) { known[k].text.clone() } else { .None } }
+            known.retain { p => p.url != page.url }
+            known.push(page)
+        }
+        h.state.with { mut s => for p in known { s.settings.pages.retain { x => x.url != p.url }; s.settings.pages.push(p.clone()) } }
+    }
+    let out: Vec<Rules> = []
+    for u in urls { for p in known { if p.url == u && p.text is .Some(text) && !out.any({ r => r.path == u }) { out.push(Rules { path: u.clone(), text: text.clone() }) } } }
+    out
+}
+
+/// All instructions for a folder, in the order in which a model gets them.
+fn Hub.rules_at(h: Hub, s: Settings, root: str, mut skipped: Vec<str>) -> Vec<Rules> needs { Io } {
+    let home = h.setup.place.home.clone()
+    let data = h.setup.place.data.clone()
+    let out = found_rules(Place { root: root.clone(), home: home.clone(), data: data.clone() }, own_folder(h.setup.env, home), s.is_guest(), mut skipped)
+    if s.small.instructions.is_empty() { return out }
+    let files = s.named_files ?? named_files(s, root, home)
+    if s.named_files.is_none() {
+        h.state.with { mut s =>
+            if root == h.setup.place.root { s.settings.named_files = .Some(files.clone()) }
+            for e in mut s.elsewhere { if e.root == root { e.settings.named_files = .Some(files.clone()) } }
+        }
+    }
+    let pages = h.pages_at([n.text.clone() for n in s.small.instructions if is_address(n.text)])
+    let read: Vec<str> = []
+    // As they stand in the settings.
+    for n in s.small.instructions {
+        for p in pages { if p.path == n.text && !out.any({ r => r.path == p.path }) { out.push(p.clone()) } }
+        if is_address(n.text) || !read.is_empty() { continue }
+        for f in files {
+            read.push(f.clone())
+            match read_rules(f, .Project, "", data) {
+                .Text { text } => if !out.any({ r => r.path == f }) { out.push(Rules { path: f.clone(), text }) },
+                .Left { why } => skipped.push("$f: $why"),
+                .Nothing => {},
+            }
+        }
+    }
+    out
+}
+
+/// Files with instructions and skills in the project's folders that are links to something outside of it.
+pub fn links_out(place: Place) -> Vec<str> needs { std.sys.Fs } {
+    let (root, home) = (place.root.clone(), place.home.clone())
+    let top = std.sys.Fs.resolve(project_of(root).top) ?? root.clone()
+    let paths: Vec<str> = []
+    let at = root.clone()
+    while true {
+        for n in RULE_NAMES { paths.push("$at/$n") }
+        for of in [".claude/skills", ".agents/skills", ".opencode/skill", ".opencode/skills"] {
+            let stamps: Vec<Stamp> = []
+            paths.append_move(skill_files("$at/$of", mut stamps))
+        }
+        if at == "/" || at == home || (std.sys.Fs.resolve(at) ?? at.clone()) == top { break }
+        at = folder_of(at)
+    }
+    let out: Vec<str> = []
+    for p in paths {
+        if !(std.sys.Fs.exists(p) ?? false) { continue }
+        let real = std.sys.Fs.resolve(p) ?? continue
+        // What is in this program's own folder is not read whatever the person says.
+        if !path_within(top, real) && !out.contains(real) && !in_engine_data(real, place) { out.push(real) }
+    }
+    out
+}
+
+/// Files that the settings of a project name as its own and that are links to something outside of it.
+pub fn named_links(s: Settings, place: Place, env: std.sys.EnvMap) -> Vec<str> needs { std.sys.Fs } {
+    let top = std.sys.Fs.resolve(project_of(place.root).top) ?? place.root.clone()
+    let own = [n.clone() for n in s.small.instructions if n.voice == .Project && !leads_out(n.text)]
+    let all = named_files(Settings { trust: .Off, small: Small { instructions: own } }, place.root, place.home)
+    for n in s.small.skills {
+        if n.voice != .Project || leads_out(n.text) { continue }
+        let stamps: Vec<Stamp> = []
+        for p in skill_files(std.path.normalize("${place.root}/${n.text}"), mut stamps) { all.push(std.sys.Fs.resolve(p) ?? continue) }
+    }
+    [p.clone() for p in all if !path_within(top, p) && !in_engine_data(p, place)]
+}
+
+// --- In words ---
+
+/// The day as OpenCode writes it: `Tue Dec 29 2026`.
+priv fn day_text(d: std.time.Date) -> str {
+    let names = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let text = std.time.format_date(d)
+    let (year, month, day) = (std.text.parse_u64(text[0..4]) ?? 1970, std.text.parse_u64(text[5..7]) ?? 1, std.text.parse_u64(text[8..10]) ?? 1)
+    // Days since the first of January 1970, a Thursday, with years that begin in March.
+    let (y, m) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) }
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 719_469
+    "${names[days % 7]} ${months[month - 1]} ${text[8..10]} $year"
+}
+
+priv fn rules_text(rules: Vec<Rules>) -> str { std.text.join(["Instructions from: ${r.path}\n${r.text}" for r in rules], "\n\n") }
+
+priv fn listed_text(before: str, tag: str, list: Vec<ToldItem>) -> str { "$before\n<available_$tag>\n${std.text.join([x.lines.clone() for x in list], "\n")}\n</available_$tag>" }
+
+priv const REFERENCES_HEAD: str = "Project references provide additional directories that can be accessed when relevant."
+priv const SKILLS_HEAD: str = "Skills provide specialized instructions and workflows for specific tasks.\nUse the skill tool to load a skill when a task matches its description.\nThe user may also invoke a skill directly. When that happens, its instructions appear in the conversation as a <skill_content> block, the same shape the skill tool returns. A skill that is already present this way does not need to be invoked again."
+
+/// What stands before the day in the system prompt.
+pub fn Told.text(t: Told) -> str {
+    let parts: Vec<str> = []
+    if !t.references.is_empty() { parts.push(listed_text(REFERENCES_HEAD, "references", t.references)) }
+    if !t.skills.is_empty() { parts.push(listed_text(SKILLS_HEAD, "skills", t.skills)) }
+    if !t.rules.is_empty() { parts.push(rules_text(t.rules)) }
+    std.text.join(parts, "\n\n")
+}
+
+/// What OpenCode says when a list of things with names changes: all of it when nothing was told before, that nothing
+/// is left, and what stands before those that were added and those that changed.
+priv struct ListWords { whole: str, gone: str, added: str, changed: str }
+
+priv fn list_news(old: Vec<ToldItem>, new: Vec<ToldItem>, say: ListWords, removed: (str) -> str) -> str {
+    if old == new { return "" }
+    if old.is_empty() { return say.whole.clone() }
+    if new.is_empty() { return say.gone.clone() }
+    let lines: Vec<str> = []
+    let more = [x.lines.clone() for x in new if !old.any({ o => o.id == x.id })]
+    if !more.is_empty() { lines.push(say.added.clone()); lines.append_move(more) }
+    let other = [x.lines.clone() for x in new if old.any({ o => o.id == x.id && o.lines != x.lines })]
+    if !other.is_empty() { lines.push(say.changed.clone()); lines.append_move(other) }
+    let left = [o.id.clone() for o in old if !new.any({ x => x.id == o.id })]
+    if !left.is_empty() { lines.push(removed(std.text.join(left, ", "))) }
+    std.text.join(lines, "\n")
+}
+
+/// What OpenCode says when instructions change. Of a file that changed only the difference is told when that is shorter.
+priv fn rules_news(old: Vec<Rules>, new: Vec<Rules>) -> str {
+    if old == new { return "" }
+    if old.is_empty() { return rules_text(new) }
+    if new.is_empty() { return "Previously loaded instructions no longer apply." }
+    let parts = ["The instructions from ${o.path} no longer apply." for o in old if !new.any({ x => x.path == o.path })]
+    for x in new { if !old.any({ o => o.path == x.path }) { parts.push("New instructions apply from:\n${rules_text([x.clone()])}") } }
+    for x in new {
+        let i = old.find_index({ o => o.path == x.path }) ?? continue
+        if old[i].text == x.text { continue }
+        let patch = file_change(x.path, old[i].text, x.text, "modified", 3).patch
+        let diff = "The instructions from ${x.path} changed. Here's the diff:\n```diff\n${patch[patch.find("@@") ?? patch.len()..].trim_end()}\n```"
+        let all = "The instructions changed:\n${rules_text([x.clone()])}"
+        parts.push(if diff.len() < all.len() { diff } else { all })
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// What a model hears when a session goes on with another agent. The system prompt stays as it is.
+priv fn agent_news(old: Option<ToldAgent>, new: Option<ToldAgent>) -> str {
+    match (old, new) {
+        (.None, .Some(b)) => b.during.clone(),
+        (.Some(a), .None) => a.after.clone(),
+        (.Some(a), .Some(b)) => if a.id != b.id { "${a.after}\n\n${b.during}" } else if a.during != b.during { b.during.clone() } else { "" },
+        _ => "",
+    }
+}
+
+/// What a model that was told `old` has to hear about `new`, and OpenCode's names for what changed.
+pub fn Told.news(new: Told, old: Told) -> (str, Vec<str>) {
+    let parts: Vec<str> = []
+    let names: Vec<str> = []
+    let told = [
+        ("core/reference-guidance", list_news(old.references, new.references, ListWords {
+            whole: listed_text(REFERENCES_HEAD, "references", new.references), gone: "Project reference guidance is no longer available. Do not use previously listed references.",
+            added: "New project references are available in addition to those previously listed:", changed: "The following project references have changed. Each entry replaces the previously listed reference with the same name:",
+        }, { ids => "The following project references are no longer available and must not be used: $ids." })),
+        ("core/skill-guidance", list_news(old.skills, new.skills, ListWords {
+            whole: listed_text(SKILLS_HEAD, "skills", new.skills), gone: "Skill guidance is no longer available. Do not use any previously listed skill.",
+            added: "New skills are available in addition to those previously listed:", changed: "The following skills have changed. Each entry replaces the previously listed skill with the same ID:",
+        }, { ids => "The following skill IDs are no longer available and must not be used: $ids." })),
+        ("core/instructions", rules_news(old.rules, new.rules)),
+        ("core/date", if old.date == new.date { "" } else { "Today's date is now: ${new.date}" }),
+        ("core/agent", agent_news(old.agent, new.agent)),
+    ]
+    for (name, text) in told { if !text.is_empty() { parts.push(text.clone()); names.push(name.clone()) } }
+    (std.text.join(parts, "\n\n"), names)
+}
+
+// --- In a session ---
+
+/// What reports of this file have as their `note`: that something changed, and instructions of a folder that the model
+/// has looked into.
+priv const CHANGED: str = "instructions"
+priv const LOOKED: str = "instructions.folder"
+
+/// What the model was told, beginning with the message `id`, or with the first request when that is empty.
+@derive(Eq, Show, std.Json)
+priv struct ToldThen { id: str, told: Told }
+
+/// What the model of a session was told since the compaction `after`. It is in a file beside the sessions.
+@derive(Eq, Show, std.Json)
+priv struct Telling { after: str = "", then: Vec<ToldThen> = [] }
+
+priv const TOLD_FOLDER: str = "told"
+
+priv fn told_file(data: str, sid: str) -> str { "$data/$TOLD_FOLDER/$sid.json" }
+
+priv fn telling_of(data: str, sid: str) -> Option<Telling> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(told_file(data, sid)) ?? return .None
+    (try std.json.decode_bytes<Telling>(bytes)).ok()
+}
+
+/// The last compaction of a session, which all that was told before it is not beyond.
+priv fn Run.last_compaction(r: Run) -> str { if !r.messages.is_empty() && has_summary(r.messages[0]) { r.messages[0].id.clone() } else { "" } }
+
+/// What the model was told at the beginning, and what it knows now. A change that was undone together with its message
+/// was not told.
+fn Hub.told(h: Hub, r: Run) -> Option<(Told, Told)> needs { std.sys.Fs } {
+    let t = telling_of(h.setup.place.data, r.sid)?
+    if t.after != r.last_compaction() || t.then.is_empty() { return .None }
+    let last: u64 = 0
+    for i in 1..t.then.len() { if r.messages.any({ m => m.id == t.then[i].id }) { last = i } }
+    .Some((t.then[0].told.clone(), t.then[last].told.clone()))
+}
+
+/// Notes what the model is told from the message `id` on. When that cannot be saved, it is told anew next time.
+fn Hub.note_told(h: Hub, r: Run, id: str, now: Told) needs { std.sys.Fs } {
+    let (data, after) = (h.setup.place.data.clone(), r.last_compaction())
+    if data.is_empty() || !is_session_id(r.sid) { return }
+    let old = telling_of(data, r.sid)
+    let t = if old is .Some(x) && x.after == after && !id.is_empty() { x.clone() } else { Telling { after } }
+    t.then.retain { x => x.id.is_empty() || r.messages.any({ m => m.id == x.id }) }
+    t.then.push(ToldThen { id: id.clone(), told: now.clone() })
+    if old.is_none() && h.state.with({ mut s => !std.mem.replace(mut s.swept, true) }) { h.sweep_told() }
+    let bytes = std.bytes.of_str(std.json.encode(t))
+    // Cut short it cannot be read, and that counts as nothing told.
+    if old.is_none() && (try write_new(told_file(data, r.sid), bytes)).is_ok() { return }
+    write_private(told_file(data, r.sid), bytes) ?? ()
+}
+
+/// Removes what was kept for sessions that are gone.
+fn Hub.sweep_told(h: Hub) needs { std.sys.Fs } {
+    let data = h.setup.place.data.clone()
+    for e in std.sys.Fs.list("$data/$TOLD_FOLDER") ?? [] {
+        if e.name.ends_with(".json") && !(std.sys.Fs.exists("${sessions_dir(data)}/${e.name[..e.name.len() - 5]}.jsonl") ?? true) { remove_quiet("$data/$TOLD_FOLDER/${e.name}") }
+    }
+}
+
+/// Looks at everything that a model of this session would be told now.
+fn Hub.now_told(h: Hub, r: Run, info: SessionInfo) -> Told needs { Io } {
+    let root = r.place.root.clone()
+    let rules = h.rules_for(root, info.agent)
+    let settings = h.settings_for(root)
+    let references: Vec<ToldItem> = []
+    for x in settings.references(r.place) {
+        if x.about is .Some(about) { references.push(ToldItem { id: x.name.clone(), lines: "  <reference>\n    <name>${x.name}</name>\n    <path>${x.path}</path>\n    <description>$about</description>\n  </reference>" }) }
+    }
+    references.sort_by { a, b => in_order(a.id, b.id) }
+    let skills = [ToldItem { id: d.id.clone(), lines: "  <skill>\n    <id>${d.id}</id>\n    <name>${d.name}</name>\n    <description>${d.about ?? ""}</description>\n  </skill>" } for d in h.offered_skills(root, rules)]
+    let now = std.sys.Clock.wall()
+    let here = std.time.at_offset(now, std.sys.Clock.zone_offset(now) ?? 0)
+    // A key must not get to another provider than its own.
+    let keys = h.keys()
+    let skipped: Vec<str> = []
+    let texts = [Rules { path: x.path.clone(), text: hide_keys(x.text, keys) } for x in h.rules_at(settings, root, mut skipped)]
+    let agent: Option<ToldAgent> = if info.agent == "plan" { .Some(ToldAgent { id: "plan", during: PLAN.replace("{folder}", plan_folder(r.place.home)), after: PLAN_OVER }) } else { .None }
+    Told { references, skills, rules: texts, date: day_text(here.date), agent, skipped }
+}
+
+/// Text that stands between tags, so that it cannot end them.
+priv fn inside_tags(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+/// What has changed as a model reads it that has no place for that but among what the person says. It is kept like this.
+pub fn wrapped_update(text: str) -> str { "<system-update>\n${inside_tags(text)}\n</system-update>" }
+
+/// The same without its tags.
+pub fn plain_update(kept: str) -> str {
+    let inner = if kept.starts_with("<system-update>\n") && kept.ends_with("\n</system-update>") { kept[16..kept.len() - 17].clone() } else { return kept.clone() }
+    inner.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+/// Called before each step, and before what was typed for it is delivered: tells the model what has changed since it
+/// was last told, and what the folders say in which it has just read something.
+pub fn Hub.tell_changes(h: Hub, mut r: Run, going: bool) needs { Io, Parts } fails { Halt } {
+    if !going && !h.state.with({ mut s => s.lives.any({ l => l.sid == r.sid && !l.queue.is_empty() }) }) { return }
+    let todo: Vec<Job> = []
+    h.look_again(r.place.root, mut todo)
+    h.fetch_missing(r.place.root)
+    for j in todo { let _ = h.later(j.clone()) }
+    let .Some(info) = h.info(r.sid) else { return }
+    h.tell_folders(mut r)?
+    let now = h.now_told(r, info)
+    let known = h.told(r)
+    r.first = .Some((r.last_compaction(), if known is .Some((first, _)) { first.clone() } else { now.clone() }))
+    let left_out = if known is .Some((_, old)) { [x.clone() for x in now.skipped if !old.skipped.contains(x)] } else { now.skipped.clone() }
+    if known.is_none() { h.note_told(r, "", now); r.system = "" }
+    for x in left_out {
+        h.add_report(mut r, CHANGED, "", "Not read: $x", [])?
+        // For `ocb run`, which shows no reports.
+        h.emit("session.instructions.updated", r.place.root, r.sid, "{\"sessionID\":${ocb.quote(r.sid)},\"delta\":{},\"text\":${ocb.quote("Not read: $x")}}")
+    }
+    let .Some((_, old)) = known else { return }
+    if now == old { return }
+    let (text, names) = now.news(old)
+    // Only the order changed.
+    if text.is_empty() { return }
+    let id = h.add_report(mut r, CHANGED, wrapped_update(text), "Instructions updated: ${std.text.join(names, ", ")}", [])?
+    h.note_told(r, id, now)
+}
+
+/// Adds something to the conversation that no person typed. `text` is for the model and `about` for the person, and
+/// `files` are those it is from. Gives its ID.
+fn Hub.add_report(h: Hub, mut r: Run, note: str, text: str, about: str, files: Vec<str>) -> str needs { Io, Parts } fails { Halt } {
+    let m = Saved { id: Parts.new_id("msg"), kind: .Report, note: note.clone(), text: text.clone(), about: about.clone(), created: now_ms(), changed: files.clone() }
+    h.save(r, m)?
+    r.messages.push(m.clone())
+    h.emit("session.inbox.enqueued", r.place.root, r.sid, "{\"inboxID\":${ocb.quote(m.id)},\"sessionID\":${ocb.quote(r.sid)},\"item\":{${payload_json(m)},\"delivery\":\"steer\"}}")
+    h.emit("session.inbox.delivered", r.place.root, r.sid, inbox_json(r.sid, m.id))
+    m.id.clone()
+}
+
+/// Where a model works, with the day as it was told at first.
+pub fn Hub.look_about(h: Hub, r: Run, info: SessionInfo) -> Surroundings needs { Io } {
+    let date = h.first_told(r, info).date
+    let p = project_of(r.place.root)
+    Surroundings { root: r.place.root.clone(), date, platform: if std.os.target() is .MacOs { "darwin" } else { "linux" }, git: !p.git.is_empty(), home: r.place.home.clone(), top: p.top.clone(), temp: temp_folder(h.setup.env) }
+}
+
+/// The folder for what is needed for a while, once it is there.
+priv fn temp_folder(env: std.sys.EnvMap) -> str needs { std.sys.Fs } {
+    let all = env.get("TMPDIR") ?? "/tmp"
+    let path = std.path.normalize("${std.sys.Fs.resolve(if all.is_empty() { "/tmp" } else { all }) ?? return ""}/ocb")
+    // It is there already most of the time.
+    let _ = std.sys.Fs.create_dir_mode(path, 0o700) ?? ()
+    if stat_through(path) is .Some(st) && st.kind is .Dir { path } else { "" }
+}
+
+/// What the agent had the model do at first, which ends the system prompt.
+pub fn Hub.agent_words(h: Hub, r: Run, info: SessionInfo) -> str needs { Io } { if h.first_told(r, info).agent is .Some(a) { a.during.clone() } else { "" } }
+
+/// The person's own words for the system prompt. It is made once for each agent and model of a run.
+pub fn Hub.words_for(h: Hub, r: Run, info: SessionInfo) -> str needs { Io } { h.first_told(r, info).text() }
+
+/// What the model of a session is told at the beginning of each request.
+fn Hub.first_told(h: Hub, r: Run, info: SessionInfo) -> Told needs { Io } {
+    if r.first is .Some((after, first)) && after == r.last_compaction() { return first.clone() }
+    if h.told(r) is .Some((first, _)) { return first.clone() }
+    let now = h.now_told(r, info)
+    h.note_told(r, "", now)
+    now
+}
+
+// --- Folders that the model looks into ---
+
+/// The files that the last reply has read.
+priv fn Run.just_read(r: Run) -> Vec<str> {
+    let n = r.messages.len()
+    if n == 0 || r.messages[n - 1].kind != .Assistant { return [] }
+    let out: Vec<str> = []
+    for p in r.messages[n - 1].pieces {
+        let .Tool { name, args, state, .. } = p else { continue }
+        if name != "read" || state != .Done { continue }
+        let path = ocb.text_at(std.json.Value.parse(args) ?? std.json.Value.Null, "path")
+        if !path.is_empty() && !out.contains(path) { out.push(path) }
+    }
+    out
+}
+
+/// The folders whose instructions a file or folder brings along: from its own up to one that the session's folder is
+/// in, which the model was told of already. Nothing for what is not in the project.
+priv fn folders_of(path: str, place: Place, top: str) -> (Vec<str>, str) needs { std.sys.Fs } {
+    let whole = std.path.normalize(if path.starts_with("~/") { "${place.home}${path[1..]}" } else if path.starts_with("/") { path.clone() } else { "${place.root}/$path" })
+    // As it is written, so that a link into another folder does not bring what is above that. Only what the
+    // project's folder is written like can differ.
+    let real_root = std.sys.Fs.resolve(place.root) ?? place.root.clone()
+    if path_within(place.root, whole) { whole = "$real_root${whole[place.root.len()..]}" }
+    if !path_within(top, whole) { return ([], "") }
+    let is_folder = if stat_through(whole) is .Some(st) { st.kind is .Dir } else { false }
+    let at = if is_folder { whole.clone() } else { folder_of(whole) }
+    let out: Vec<str> = []
+    while !path_within(at, real_root) && !path_within(std.sys.Fs.resolve(at) ?? at.clone(), real_root) { out.push(at.clone()); at = folder_of(at) }
+    (out, if is_folder { "" } else { whole })
+}
+
+/// Tells the model what the folders say in which it has just read something, once until the next summary.
+fn Hub.tell_folders(h: Hub, mut r: Run) needs { Io, Parts } fails { Halt } {
+    let read = r.just_read()
+    if read.is_empty() { return }
+    let top = std.sys.Fs.resolve(project_of(r.place.root).top) ?? r.place.root.clone()
+    // Nobody can be asked about these: which there are only shows on the way.
+    let of: RulesOf = if h.settings_for(r.place.root).trust == .Off { .Project } else { .Guest }
+    for path in read {
+        let (dirs, file) = folders_of(path, r.place, top)
+        let known: Vec<str> = []
+        for m in r.messages { if m.note == LOOKED { known.append_cloned(m.changed) } }
+        let found: Vec<Rules> = []
+        let skipped: Vec<str> = []
+        for d in dirs {
+            // A file with instructions that was read itself needs no telling, and nothing stands in for it.
+            if file == "$d/${RULE_NAMES[0]}" { continue }
+            let names = [if d == "/" { "/$n" } else { "$d/$n" } for n in RULE_NAMES]
+            if names.find_index({ n => known.contains(n) }) is .Some(i) { names.truncate(i) }
+            names.retain { n => n != file }
+            first_rules(names, of, top, r.place.data, mut found, mut skipped)
+        }
+        // Two names for the same file bring it once.
+        let seen = [std.sys.Fs.resolve(k) ?? k.clone() for k in known]
+        found.retain { f =>
+            let real = std.sys.Fs.resolve(f.path) ?? f.path.clone()
+            if seen.contains(real) { return false }
+            seen.push(real)
+            true
+        }
+        if found.is_empty() { continue }
+        let names = [if path_within(top, f.path) { f.path[std.num.min(top.len() + 1, f.path.len())..].clone() } else { f.path.clone() } for f in found]
+        let _ = h.add_report(mut r, LOOKED, hide_keys(rules_text(found), h.keys()), "Loaded ${std.text.join(names, ", ")}", [f.path.clone() for f in found])?
+    }
+}

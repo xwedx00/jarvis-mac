@@ -1,0 +1,535 @@
+namespace jarvis
+
+// The memory of the assistant as the rest of the program sees it. `hint` finds what belongs in front of a message of the
+// user, without asking the model: at most 4 lines and 120 tokens, because each token costs the user 7 ms, and nothing at
+// all when nothing fits. `recall` is the tool for more. docs/MEMORY.md tells what was measured and why it is built so.
+
+/// What the owner can turn.
+pub struct MemoryLimits {
+    pub lines: u64 = 4
+    pub tokens: u64 = 120
+    /// How well a line has to fit, 0 to 1: for a question, and for anything else the user says.
+    pub question: f64 = 0.42
+    pub statement: f64 = 0.72
+    /// The same for the tool.
+    pub tool_lines: u64 = 10
+    pub tool_tokens: u64 = 400
+    pub cue: f64 = 0.45
+    pub blend: f64 = 0.0
+    pub enough: f64 = 10.0
+}
+
+/// How much of the question a line covers, 0 to 1: the share of its words, weighted by how rare they are, and how much
+/// was matched at all. The second part helps questions with much talk around few words that tell something.
+priv fn MemoryLimits.share(l: MemoryLimits, matched: f64, total: f64) -> f64 { (1.0 - l.blend) * matched / total + l.blend * std.f64.min(1.0, matched / l.enough) }
+
+pub struct Memory {
+    pub dir: str
+    pub days: Days
+    pub facts: Facts
+    pub limits: MemoryLimits = MemoryLimits {}
+    /// Groups of words that mean about the same.
+    alike: Vec<Vec<u32>> = []
+    /// Up to when the talk was read for facts.
+    learned_to: Moment = Moment { day: 0, minute: 0 }
+}
+
+/// Everyday words that people use for each other. The first search is always for the word itself; these count less.
+priv const ALIKE: str = "mum mother mama mam|dad father papa|parents mum dad mother father|brother sibling|sister sibling|sibling brother sister|daughter girl kid child|son boy kid child|child kid baby son daughter|husband partner spouse man|wife partner spouse|partner husband wife boyfriend girlfriend spouse|grandmother gran granny nan grandma|grandfather grandad granddad grandpa|aunt auntie|friend mate buddy pal|neighbour neighbor door|colleague coworker workmate|boss manager supervisor chief head|landlord landlady owner|housemate flatmate roommate lodger|lady woman|guy man bloke|people guest visitor|car vehicle van truck automobile drive|bicycle bike cycle|train rail railway platform station|plane flight fly airline airport|bus coach|trip travel journey holiday vacation tour|holiday vacation trip break|hotel hostel guesthouse stay accommodation|stay hotel accommodation cabin|passport document visa|ticket booking reservation|book reserve reservation table|house home flat apartment place|flat apartment place|room bedroom|studio office workshop|office work workplace studio|address live street lane road house|live home address move|move relocate|garden yard lawn plant|shed garage|key lock spare|code pin password combination number|password code login passphrase wifi|wifi internet network router broadband|internet wifi broadband|phone mobile cell call number|call ring phone|email mail|laptop computer mac notebook|computer laptop pc machine|program app software application|software app program|bug error fail issue problem|test check|build compile|file folder document|doctor gp physician clinic|dentist tooth dental|tooth dentist crown filling|physio therapist exercise|vet animal|hospital clinic ward surgery|operation surgery procedure|medicine pill tablet drug medication dose|pill tablet medicine|dose milligram microgram medicine tablet|swallow take tablet pill|ill sick unwell|pain hurt ache sore|knee leg|leg knee|allergic intolerant reaction|pollen hay fever|injection jab vaccine shot vaccination|glasses optician eye|diet vegetarian vegan eat|eat allergic diet vegetarian vegan avoid|cook eat food recipe allergic|bake cake bread eat allergic|vegetarian vegan meat|job work position role career|work job employer company|employer company work|profession job work|salary pay wage income|pay cost price charge bill|cost price pay charge expensive cheap fee|price cost rate fee|charge rate price fee|rate charge price hour|money budget cost price fund cash|budget money|bill invoice|invoice bill|bank account|insurance insurer cover policy|contract plan agreement tariff|buy purchase order get|purchase buy|sell sale|shop store market supermarket|present gift|gift present|birthday born party|marry wed bride groom ceremony|venue place hall location|party celebration|eat food meal dinner lunch|dinner supper meal eat|lunch meal eat|breakfast meal|restaurant eat dinner lunch cafe table|cafe coffee|cook bake recipe|bake bread cake sourdough|bread sourdough loaf|drink beer wine tea coffee|wine vineyard winery|vineyard winery wine|fruit apple|vegetable veg|dog puppy pet walk|cat kitten pet|pet dog cat|school class teacher|teacher teach lesson tutor|lesson class course teach|course class lesson|learn study course lesson|instrument play piano guitar violin|music song sing choir band|choir sing rehearsal|rehearsal practice choir|song music piece|radio set receiver|film movie cinema|movie film|series show|read novel book|author writer|write author|sport match game|match game|climb boulder|run jog|swim pool|gym fitness locker|walk hike|weather rain sun|rain wet|cold winter|hot heat warm|heat warm radiator boiler|boiler heat|big size large area roomy|size big large area metre|small tiny little|tiny small|high height tall|long length|old age|age old year|weigh heavy kilo|fast quick speed|begin start|start begin|end finish stop|finish done complete end|delay late postpone|postpone move delay hold|cancel off|pause hold stop|hold pause|change switch|repair fix mend restore|fix repair mend|break fault damage|clean wash|washing laundry|rubbish bin trash waste|parcel package delivery|deliver delivery parcel|send post|receive arrive|arrive land come|leave depart|depart leave|meet meeting appointment|meeting appointment call|appointment meeting visit booked|visit see|see visit|talk speech presentation present lecture|present presentation talk|presentation talk present|boss manager|customer client|client customer|favourite prefer love like|prefer favourite like|love like favourite|hate dislike|want wish like|plan idea|decide decision choose|choose pick decide|pick choose|shift night rota schedule|schedule rota timetable plan|christmas xmas december|summer june july august|spring march april may|autumn fall september october november|winter december january february|morning early|evening tonight night|weekend saturday sunday|street road lane|town city village|city town|country abroad|abroad country travel|sea beach coast|lake water|river water|water river lake sea drain|bird feeder|fuel petrol diesel gas|petrol diesel fuel|colour paint|paint colour|clothes dress suit shirt|dress suit clothes|shoe boot|bag suitcase|pen pencil|name call|nickname call name|surname name"
+
+pub fn Memory.open(dir: str, wall: u64) -> Memory needs { std.sys.Fs, std.sys.Clock } { Memory.open_at(dir, moment_of(wall)) }
+
+pub fn Memory.open_at(dir: str, at: Moment) -> Memory needs { std.sys.Fs } {
+    let days = Days.open(dir, at.day)
+    let facts = Facts.open(dir, days.words)
+    let m = Memory { dir: dir.clone(), days, facts }
+    for group in ALIKE.split("|") { m.alike.push([m.days.words.hash(x) for x in group.split(" ")]) }
+    m.learned_to = moment_from(read_or_empty("$dir/learned").trim()) ?? Moment { day: 0, minute: 0 }
+    m
+}
+
+/// Writes down what was said or done. False when the disk refuses.
+pub fn Memory.note(mut m: Memory, who: Who, text: str, wall: u64) -> bool needs { std.sys.Fs, std.sys.Clock } { m.note_at(who, text, moment_of(wall)) }
+pub fn Memory.note_at(mut m: Memory, who: Who, text: str, at: Moment) -> bool needs { std.sys.Fs } { try { m.days.add(who, text, at)?; true } catch { std.sys.IoError { .. } => false } }
+
+pub fn Memory.tend(mut m: Memory) -> bool needs { std.sys.Fs } { m.days.tend() }
+
+// --- What a message asks for ---
+
+/// What the answer has to look like. A line without it is no answer, however well its words fit.
+@derive(Copy, Eq, Show)
+pub enum Wanted { Any, Phone, Email, Code, Amount, Time, Clock, Name, Place }
+
+pub struct Inquiry {
+    pub sought: Vec<Sought> = []
+    /// Which of them are names.
+    pub names: Vec<bool> = []
+    pub wanted: Wanted = .Any
+    pub is_question: bool = false
+    /// Asks how it was before.
+    pub past: bool = false
+    /// Asks about the user's own things.
+    pub mine: bool = false
+    pub span: Option<Span> = .None
+    pub all_terms: Vec<u32> = []
+    /// Which words name the thing that came later: "the van" in "what did I drive before the van".
+    pub later: Vec<bool> = []
+}
+
+priv const MONTHS: [str; 12] = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
+priv const WEEKDAYS: [str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+priv fn place_in(list: [str], word: str) -> Option<u64> {
+    for i in 0..list.len() { if list[i] == word || (word.len() == 3 && list[i].starts_with(word) && word != "mar" && word != "sat" && word != "sun") || (word.len() > 3 && word == "${list[i]}s") { return .Some(i) } }
+    .None
+}
+
+/// 0 is Monday. 1970-01-01 was a Thursday.
+priv fn weekday_of(day: i64) -> u64 { ((day + 3) % 7).to_u64() }
+
+/// The days that a text speaks of, looking back from today, and which of its words said so.
+pub fn span_of(words: Vec<str>, w: Words, today: i64, mut used: Vec<bool>) -> Option<Span> {
+    let n = words.len()
+    let d = date_of(today)
+    for i in 0..n {
+        let x = words[i].clone()
+        let next = if i + 1 < n { words[i + 1].clone() } else { "" }
+        let after = if i + 2 < n { words[i + 2].clone() } else { "" }
+        if x == "yesterday" { used[i] = true; return .Some(Span { from: today - 1, to: today - 1 }) }
+        if x == "today" || (x == "this" && next is "morning" | "afternoon" | "evening") { used[i] = true; return .Some(Span { from: today, to: today }) }
+        if x == "last" && next == "night" { used[i] = true; used[i + 1] = true; return .Some(Span { from: today - 1, to: today - 1 }) }
+        if x == "other" && next == "day" { used[i] = true; used[i + 1] = true; return .Some(Span { from: today - 14, to: today }) }
+        if x is "last" | "past" | "this" && next is "week" | "month" | "year" | "weekend" {
+            used[i] = true; used[i + 1] = true
+            let back = x != "this"
+            return .Some(match next {
+                "week" => { let monday = today - weekday_of(today).to_i64(); if back { Span { from: monday - 7, to: monday - 1 } } else { Span { from: monday, to: today } } },
+                "weekend" => { let monday = today - weekday_of(today).to_i64(); Span { from: monday - 2, to: monday - 1 } },
+                "month" => { let m = month_of(today); if back { Span { from: first_day(m - 1), to: first_day(m) - 1 } } else { Span { from: first_day(m), to: today } } },
+                _ => { let m = month_of(today) / 12 * 12; if back { Span { from: first_day(m - 12), to: first_day(m) - 1 } } else { Span { from: first_day(m), to: today } } },
+            })
+        }
+        if next is "day" | "days" | "week" | "weeks" | "month" | "months" && after == "ago" {
+            let many = if x is "a" | "an" { 1 } else if x == "few" { 3 } else { (w.number(x) ?? continue).to_i64() }
+            used[i] = true; used[i + 1] = true; used[i + 2] = true
+            return .Some(if next.starts_with("day") { Span { from: today - many, to: today - many } } else if next.starts_with("week") { Span { from: today - many * 7 - 3, to: today - many * 7 + 3 } } else { Span { from: today - many * 30 - 15, to: today - many * 30 + 15 } })
+        }
+        // "3rd of May", "May 3rd", "in May"
+        if place_in(MONTHS, x) is .Some(k) {
+            // "may" is mostly the verb.
+            let before = if i > 0 { words[i - 1].clone() } else { "" }
+            let early = if i > 1 { words[i - 2].clone() } else { "" }
+            let number: Option<u64> = if before == "of" && day_number(w, early) is .Some(a) { used[i - 1] = true; used[i - 2] = true; .Some(a) } else if day_number(w, before) is .Some(a) { used[i - 1] = true; .Some(a) } else if day_number(w, next) is .Some(a) { used[i + 1] = true; .Some(a) } else { .None }
+            if x == "may" && number.is_none() && !(before is "in" | "of" | "last" | "since" | "early" | "late") { continue }
+            used[i] = true
+            let year = d.year.to_i64()
+            for t in 0i64..2 {
+                let y = year - t
+                if number is .Some(a) {
+                    let day = std.time.days_from_civil(std.time.parse_date("$y-${two(k + 1)}-${two(a)}") ?? break)
+                    if day <= today { return .Some(Span { from: day, to: day }) }
+                } else {
+                    let m = y.to_u64() * 12 + k
+                    if first_day(m) <= today { return .Some(Span { from: first_day(m), to: first_day(m + 1) - 1 }) }
+                }
+            }
+            continue
+        }
+        if place_in(WEEKDAYS, x) is .Some(k) {
+            let before = if i > 0 { words[i - 1].clone() } else { "" }
+            if before is "next" | "every" | "until" | "by" || x.ends_with("s") { continue }
+            used[i] = true
+            // "Monday the 20th"
+            let at = if next == "the" { i + 2 } else { i + 1 }
+            if at < n && day_number(w, words[at]) is .Some(a) {
+                let m = month_of(today)
+                for t in 0..12 {
+                    let day = first_day(m - t) + a.to_i64() - 1
+                    if day <= today && weekday_of(day) == k { used[at] = true; return .Some(Span { from: day, to: day }) }
+                }
+            }
+            let back = (weekday_of(today) + 7 - k) % 7
+            let day = today - (if back == 0 { 7 } else { back.to_i64() })
+            return .Some(Span { from: day, to: day })
+        }
+        if x is "spring" | "summer" | "autumn" | "winter" && (i > 0 && words[i - 1] is "in" | "last" | "this" | "the") {
+            used[i] = true
+            let start: u64 = match x { "spring" => 2, "summer" => 5, "autumn" => 8, _ => 11 }
+            let m = d.year.to_u64() * 12 + start
+            if first_day(m) > today { m -= 12 }
+            return .Some(Span { from: first_day(m), to: first_day(m + 3) - 1 })
+        }
+    }
+    .None
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// 1 to 31 from "3", "3rd", "third".
+priv fn day_number(w: Words, word: str) -> Option<u64> {
+    if word.is_empty() { return .None }
+    let plain = word.clone()
+    if std.text.is_ascii_digit(word.byte(0)) { for e in ["st", "nd", "rd", "th"] { if plain.ends_with(e) { plain = plain[..plain.len() - 2].clone() } } }
+    let n = w.number(plain) ?? return .None
+    if n >= 1 && n <= 31 { .Some(n) } else { .None }
+}
+
+priv const ASKING: str = "what whats when whens where wheres who whos whose which how hows why did do does is are was were have has am can could"
+/// Words that say what kind of answer is wanted, or nothing at all, and that the line with the answer often doesn't have.
+priv const ASIDE: str = "back good bad nice came come keep kept put give gave next name called call number time day date old new current moment days now actually exactly these before used previous former previously after ago last first look looking tell find show place person guy man woman lady one word stuff ones type much many long big high often anymore any more still used use using start year today supposed work"
+
+pub fn Memory.inquire(m: Memory, text: str, at: Moment) -> Inquiry {
+    let q = Inquiry {}
+    let w = m.days.words
+    let small = std.bytes.Bytes.new()
+    let terms: Vec<Term> = []
+    w.terms(text, mut small, mut terms, true)
+    let words = [std.text.from_utf8_lossy(small.view_range(t.at.to_u64(), t.to.to_u64())) for t in terms]
+    if words.is_empty() { return q }
+    let used = Vec.filled(words.len(), false)
+    q.span = span_of(words, w, at.day, mut used)
+    let asking = ASKING.split(" ")
+    q.is_question = text.trim().ends_with("?") || asking.contains(words[0]) || (words.len() > 1 && words[0] is "and" | "so" | "remind" | "tell" | "hey" | "jarvis" && asking.contains(words[1])) || words[0] is "remind"
+    q.mine = words.any({ x => x is "my" | "i" | "our" | "we" | "me" | "mine" })
+    q.past = words.any({ x => x is "before" | "old" | "previous" | "previously" | "former" | "originally" | "formerly" }) || text.contains("used to") || text.contains("start of the year")
+    let last = words[words.len() - 1].clone()
+    q.wanted = if words.any({ x => x is "email" | "mail" }) && !words.any({ x => x is "send" | "write" | "wrote" | "about" }) { .Email }
+        else if words.contains("phone") && words.contains("number") || (last == "number" && words.len() <= 7) { .Phone }
+        else if words.any({ x => x is "code" | "password" | "pin" | "passcode" | "combination" }) { .Code }
+        else if words[0] is "how" && words.len() > 1 && words[1] is "much" | "many" | "big" | "high" | "tall" | "old" | "heavy" | "far" | "wide" | "hot" || words.any({ x => x is "price" | "dose" | "registration" | "cost" }) { .Amount }
+        else if words.contains("when") || words.contains("whens") || (words.contains("what") && words.contains("date")) { .Time }
+        else if words.contains("time") && words.any({ x => x is "what" | "whats" }) { .Clock }
+        else if words.any({ x => x is "where" | "wheres" | "address" }) { .Place }
+        else if words.any({ x => x is "who" | "whos" | "called" | "name" }) { .Name }
+        else { .Any }
+    let aside = ASIDE.split(" ")
+    let before_at = words.find_index({ x => x == "before" }) ?? 0
+    if !q.past { before_at = 0 }
+    let seen: Vec<u32> = []
+    for i in 0..terms.len() {
+        let t = terms[i]
+        q.all_terms.push(t.hash)
+        if used[i] || w.is_empty_word(words[i]) || seen.contains(t.hash) { continue }
+        seen.push(t.hash)
+        if q.sought.len() == MOST_SOUGHT { break }
+        let near: Vec<u32> = []
+        for group in m.alike {
+            if group[0] == t.hash { for h in group { if h != t.hash && !near.contains(h) { near.push(h) } } }
+            else if group.contains(t.hash) && !near.contains(group[0]) { near.push(group[0]) }
+        }
+        let light = aside.contains(words[i])
+        q.sought.push(Sought { exact: [t.hash], near, weight: if light { 0.3 } else { 1.0 } })
+        q.names.push(t.capital && t.at > 0)
+        q.later.push(before_at > 0 && i > before_at)
+    }
+    q
+}
+
+// --- Weighing ---
+
+/// A line that may be shown.
+pub struct Find { pub score: f64, pub text: str, pub fact: Option<u64> = .None, pub hit: Option<Hit> = .None }
+
+priv fn nibble(x: u64, g: u64) -> u64 { (x >> (g * 4)) & 15 }
+
+/// How much each word of the question tells, from how rare it is.
+priv fn weigh(mut q: Inquiry, total: u64) -> Vec<f64> {
+    let n = total.to_f64() + 1.0
+    let out: Vec<f64> = []
+    for g in 0..q.sought.len() {
+        let s = q.sought[g]
+        let found = if s.found > 0 { s.found } else { s.near_found }
+        let rare = std.f64.ln(1.0 + (n - std.f64.min(found.to_f64(), n) + 0.5) / (found.to_f64() + 0.5))
+        // A word that never fell: a name nobody mentioned tells much, another word may just have been said differently.
+        let known = if found > 0 { 1.0 } else if q.names[g] { 1.0 } else { 0.6 }
+        out.push(std.f64.clamp(rare, 0.4, 7.0) * s.weight * known * (if q.later[g] { 0.4 } else { 1.0 }))
+    }
+    out
+}
+
+priv const NO_ANSWER: [str; 8] = ["i don't have", "i don't know", "i can't", "you haven't told", "not that i know", "never mind", "no idea", "reminder set"]
+
+/// What the text itself says about its worth as an answer, 0 to about 1.2.
+priv fn Memory.worth(m: Memory, q: Inquiry, text: str, who: Who, mut small: std.bytes.Bytes, mut terms: Vec<Term>) -> f64 {
+    let low = std.text.ascii_lower_str(text)
+    let v: f64 = match who { .You => 1.0, .Jarvis => 0.9, .Did => 0.8, .Read => 0.6 }
+    if NO_ANSWER.any({ x => low.contains(x) }) { v = v * 0.4 }
+    m.days.words.terms(text, mut small, mut terms, true)
+    if terms.is_empty() { return 0.0 }
+    // A question of the user holds no answer.
+    if who == .You {
+        let first = std.text.from_utf8_lossy(small.view_range(terms[0].at.to_u64(), terms[0].to.to_u64()))
+        if text.ends_with("?") || (first is "what" | "whats" | "when" | "where" | "who" | "which" | "how" | "why" | "is" | "are" | "do" | "does" | "did" | "can" | "could" | "should" | "will" | "would" | "am") { v = v * 0.5 }
+    } else if who == .Jarvis && text.ends_with("?") { v = v * 0.5 }
+    v * m.fits(q, text, low, small, terms)
+}
+
+/// Whether the wanted kind of answer stands in a text.
+priv fn Memory.fits(m: Memory, q: Inquiry, text: str, low: str, small: std.bytes.Bytes, terms: Vec<Term>) -> f64 {
+    if q.wanted == .Any { return 1.0 }
+    let digits: u64 = 0
+    for c in std.bytes.of_str(text) { if std.text.is_ascii_digit(c) { digits += 1 } }
+    let amounts: u64 = 0
+    let dates: u64 = 0
+    let names: u64 = 0
+    let clock = low.contains("o'clock") || low.contains(" am ") || low.contains(" pm")
+    let place = false
+    let before = ""
+    for k in 0..terms.len() {
+        let t = terms[k]
+        let word = std.text.from_utf8_lossy(small.view_range(t.at.to_u64(), t.to.to_u64()))
+        let next = if k + 1 < terms.len() { let n = terms[k + 1]; std.text.from_utf8_lossy(small.view_range(n.at.to_u64(), n.to.to_u64())) } else { "" }
+        let number = m.days.words.number(word).is_some() || std.text.is_ascii_digit(word.byte(0))
+        let month = place_in(MONTHS, word).is_some() && !(word is "may" | "march")
+        if number {
+            // "the ninth of April" and "26 March" are dates and no amounts.
+            if is_ordinal(word) || next == "of" || place_in(MONTHS, next).is_some() { dates += 1 } else { amounts += 1 }
+            if next is "past" | "to" | "thirty" | "fifteen" | "forty" | "ten" | "am" | "pm" | "ish" || before is "at" | "half" || low.contains("$word:") { clock = true }
+        }
+        if month || place_in(WEEKDAYS, word).is_some() || word is "tomorrow" | "today" | "yesterday" | "tonight" { dates += 1 }
+        if t.capital && !q.all_terms.contains(t.hash) && word != "i" && word != "i'm" && word != "i'll" && !month {
+            names += 1
+            if before is "in" | "at" | "to" | "near" { place = true }
+        }
+        if word is "address" | "street" | "road" | "lane" | "lives" | "moved" | "near" | "behind" | "under" | "above" | "drawer" | "next" { place = true }
+        before = word
+    }
+    match q.wanted {
+        .Any => 1.0,
+        .Phone => if digits >= 6 || amounts >= 6 { 1.15 } else { 0.0 },
+        .Email => if text.contains("@") || low.contains(" dot ") { 1.15 } else { 0.0 },
+        .Code => if amounts > 0 || digits > 0 { 1.1 } else { 0.5 },
+        .Amount => if amounts > 0 { 1.1 } else { 0.45 },
+        .Time => if amounts + dates > 0 { 1.1 } else { 0.9 },
+        .Clock => if clock { 1.1 } else { 0.5 },
+        .Name => if names > 0 { 1.1 } else { 0.55 },
+        .Place => if place { 1.1 } else if names > 0 { 1.0 } else { 0.8 },
+    }
+}
+
+priv fn is_ordinal(word: str) -> bool {
+    if std.text.is_ascii_digit(word.byte(0)) { return word.ends_with("th") || word.ends_with("rd") || word.ends_with("nd") || word.ends_with("st") }
+    word is "first" | "second" | "third" || (word.len() > 4 && (word.ends_with("th") || word.ends_with("eth")))
+}
+
+/// Newer things first, but old ones stay findable.
+priv fn freshness(age: i64) -> f64 { 0.8 + 0.2 * std.f64.exp(-(age.to_f64()) / 200.0) }
+
+priv fn falling(a: f64, b: f64) -> Ordering { if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+
+const CANDIDATES: u64 = 40
+
+/// One step along the facts: who asks about "my dentist" also means Dr Sayeed, and Marta Quill also means the Harbour
+/// school when she is its contact. The names in the value of such a fact count like a word that means about the same.
+priv fn Memory.follow_facts(m: Memory, mut q: Inquiry, day: i64) {
+    let small = std.bytes.Bytes.new()
+    let terms: Vec<Term> = []
+    for g in 0..q.sought.len() {
+        if q.sought[g].weight < 1.0 { continue }
+        let word = q.sought[g].exact[0]
+        let added: u64 = 0
+        for i in 0..m.facts.all.len() {
+            let f = m.facts.all[i]
+            if added >= 6 || !f.holds(day) { continue }
+            // Forwards from what the fact is about to its value, for a name backwards too.
+            let on = m.facts.keys[i].contains(word)
+            if !on && !(q.names[g] && f.subject != "user" && value_words(m.days.words, f.value).contains(word)) { continue }
+            m.days.words.terms(if on { f.value } else { f.subject }, mut small, mut terms, false)
+            for t in terms { if t.capital && added < 6 && !q.sought[g].near.contains(t.hash) && !q.all_terms.contains(t.hash) { q.sought[g].near.push(t.hash); added += 1 } }
+        }
+    }
+}
+
+/// Everything that fits, best first.
+pub fn Memory.find(mut m: Memory, text: str, at: Moment, asked: bool) -> (Inquiry, Vec<Find>) needs { std.sys.Fs } {
+    m.facts.refresh(m.days.words)
+    m.days.refresh(at.day)
+    let q = m.inquire(text, at)
+    let out: Vec<Find> = []
+    if q.sought.is_empty() && q.span.is_none() { return (q, out) }
+    m.follow_facts(mut q, at.day)
+    let hits = m.days.search(mut q.sought, at, q.span)
+    let weights = weigh(mut q, m.days.count())
+    let total: f64 = 0.0
+    for x in weights { total += x }
+    if total < 0.01 { total = 0.01 }
+    let small = std.bytes.Bytes.new()
+    let terms: Vec<Term> = []
+
+    // The facts, each with the words of its relation in other forms.
+    let ended: Vec<str> = []
+    for i in 0..m.facts.all.len() {
+        let f = m.facts.all[i]
+        if f.source > at.text() { continue }
+        let holds = f.holds(at.day)
+        if !holds { ended.push(f.source.clone()) }
+        if !holds && !q.past { continue }
+        let words = m.facts.search_words(i, m.days.words)
+        let score: f64 = 0.0
+        for g in 0..q.sought.len() {
+            let s = q.sought[g]
+            if words.exact.contains(s.exact[0]) { score += weights[g] }
+            else if words.also.contains(s.exact[0]) { score += weights[g] * 0.75 }
+            else if s.near.any({ h => words.exact.contains(h) }) { score += weights[g] * 0.6 }
+            else if s.near.any({ h => words.also.contains(h) }) { score += weights[g] * m.limits.cue }
+        }
+        if score == 0.0 { continue }
+        let line = f.shown(at.day)
+        let v = m.limits.share(score, total) * 1.15
+        // The answer has to stand in the value. Where something is may be told by the relation too.
+        let whole = if q.wanted == .Place { "${f.relation} ${f.value}" } else { f.value.clone() }
+        m.days.words.terms(whole, mut small, mut terms, true)
+        v = v * m.fits(q, whole, std.text.ascii_lower_str(whole), small, terms)
+        for g in 0..q.names.len() { if q.names[g] && !words.exact.contains(q.sought[g].exact[0]) { v = v * (if q.sought[g].near.any({ h => words.exact.contains(h) }) { 0.85 } else { 0.45 }) } }
+        if q.mine && f.subject != "user" && !words.exact.any({ h => q.sought.any({ s => s.exact[0] == h && m.facts.subject_has(i, h) }) }) { v = v * 0.7 }
+        // Who asks about a day wants to hear what was said then.
+        if q.span is .Some(s) && !s.has(f.from_day()) && !(moment_from(f.source) is .Some(o) && s.has(o.day)) { v = v * 0.5 }
+        if q.past { v = v * (if holds { 0.8 } else { 1.15 }) }
+        out.push(Find { score: v, text: line, fact: .Some(i) })
+    }
+
+    // The lines of the days: first by their words alone, then the best ones by what they say.
+    let rough: Vec<(f64, u64)> = []
+    for k in 0..hits.len() {
+        let h = hits[k]
+        if h.at.who == .Read && !asked { continue }
+        let score: f64 = 0.0
+        for g in 0..weights.len() {
+            let own = nibble(h.own, g)
+            let beside = nibble(h.beside, g)
+            let a = if own >= 2 { if own == 3 { 1.05 } else { 1.0 } } else if own == 1 { 0.6 } else { 0.0 }
+            let b = if beside >= 2 { 0.45 } else if beside == 1 { 0.25 } else { 0.0 }
+            score += weights[g] * std.f64.max(a, b)
+        }
+        let v = m.limits.share(score, total)
+        for g in 0..q.names.len() { if q.names[g] && nibble(h.own, g) < 2 { v = v * (if nibble(h.own, g) == 1 || nibble(h.beside, g) >= 2 { 0.85 } else { 0.55 }) } }
+        if q.span is .Some(s) {
+            let content = weights.len() > 0 && total > 1.5
+            if s.has(h.at.day) { v = if content { 0.35 + 0.75 * v } else { 0.5 + 0.03 * h.class.to_f64() } } else { v = v * 0.7 }
+        }
+        v = v * (1.0 - 0.03 * h.class.to_f64()) * freshness(at.day - h.at.day)
+        if v > 0.12 { rough.push((v, k)) }
+    }
+    rough.sort_by { a, b => falling(a.0, b.0) }
+    rough.truncate(CANDIDATES)
+    for r in rough {
+        let h = hits[r.1]
+        let said = m.days.text_of(h.at)
+        let v = r.0 * m.worth(q, said, h.at.who, mut small, mut terms)
+        let when = Moment { day: h.at.day, minute: h.at.minute }.text()
+        if h.at.who == .You && ended.contains(when) && !q.past { v = v * 0.5 }
+        out.push(Find { score: v, text: said, hit: .Some(h) })
+    }
+    out.sort_by { a, b => falling(a.score, b.score) }
+    (q, out)
+}
+
+/// The words a fact can be found by: its own, and other names of its relation.
+priv struct FactWords { exact: Vec<u32>, also: Vec<u32> }
+
+priv fn Facts.search_words(fs: Facts, i: u64, w: Words) -> FactWords {
+    let f = fs.all[i]
+    let name = fs.relation_name(f.relation)
+    let exact = value_words(w, "${f.subject} ${f.relation} $name ${f.value}")
+    let also = value_words(w, "$name ${f.cues}")
+    fs.relations.for_each { other, to => if to == name { also.append_copy(value_words(w, other)) } }
+    FactWords { exact, also }
+}
+
+priv fn Facts.subject_has(fs: Facts, i: u64, hash: u32) -> bool { fs.keys[i].contains(hash) }
+
+/// "phone number: 0160 771 315 (since 3 Sep)"
+pub fn Fact.shown(f: Fact, today: i64) -> str {
+    let who = if f.subject == "user" { "" } else { "${f.subject}, " }
+    let since = if moment_from(f.since) is .Some(m) { short_day(m.day, today)[4..].clone() } else { "" }
+    let until = if moment_from(f.until) is .Some(m) { short_day(m.day, today)[4..].clone() } else { "" }
+    let told = if moment_from(f.source) is .Some(m) { short_day(m.day, today)[4..].clone() } else { "" }
+    let time = if !until.is_empty() && !since.is_empty() { " ($since to $until)" } else if !until.is_empty() { " (until $until)" } else if !since.is_empty() { " (since $since)" } else if !told.is_empty() { " (told $told)" } else { "" }
+    "$who${f.relation}: ${f.value}$time"
+}
+
+// --- In front of a message ---
+
+const HINT_HEAD: str = "[From memory]"
+
+/// The lines for the front of a message, or "".
+pub fn Memory.hint(mut m: Memory, text: str, wall: u64) -> str needs { std.sys.Fs, std.sys.Clock } { m.hint_at(text, moment_of(wall)) }
+
+pub fn Memory.hint_at(mut m: Memory, text: str, at: Moment) -> str needs { std.sys.Fs } {
+    // A long text brings its own knowledge.
+    if text.len() > 1200 { return "" }
+    let (q, found) = m.find(text, at, false)
+    let least = if q.is_question { m.limits.question } else { m.limits.statement }
+    let lines = m.choose(found, at, least, m.limits.lines, m.limits.tokens - tokens_of(HINT_HEAD))
+    if lines.is_empty() { "" } else { "$HINT_HEAD\n${std.text.join(lines, "\n")}" }
+}
+
+/// Picks the lines to show: the best ones, none twice, within the tokens.
+priv fn Memory.choose(m: Memory, found: Vec<Find>, at: Moment, least: f64, most: u64, tokens: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if found.is_empty() || found[0].score < least { return out }
+    let left = tokens
+    let shown: Vec<str> = []
+    let told: Vec<u32> = []
+    let rows: Vec<(u64, u64)> = []
+    for f in found {
+        if out.len() == most || f.score < least || f.score < found[0].score * 0.55 { break }
+        let line = ""
+        if f.hit is .Some(h) {
+            // The same talk again: what Jarvis repeated, or the source of a fact that is shown already.
+            if rows.any({ r => r.0 == h.month && ((h.at.who != .You && r.1 + 1 == h.row) || (h.at.who == .You && h.row + 1 == r.1)) }) { continue }
+            let when = Moment { day: h.at.day, minute: h.at.minute }.text()
+            if shown.contains(when) { continue }
+            let who = match h.at.who { .You => "user", .Jarvis => "Jarvis", .Did => "done", .Read => "Jarvis, from outside" }
+            line = "- ${short_day(h.at.day, at.day)}, $who: ${m.with_question(h, f.text)}"
+            rows.push((h.month, h.row))
+        } else if f.fact is .Some(i) {
+            line = "- ${f.text}"
+            shown.push(m.facts.all[i].source.clone())
+        }
+        // Nothing new in it.
+        let news = value_words(m.days.words, f.text)
+        let fresh: u64 = 0
+        for x in news { if !told.contains(x) { fresh += 1 } }
+        if !out.is_empty() && fresh * 5 <= news.len() { continue }
+        told.append_copy(news)
+        let n = tokens_of(line)
+        if n > left || n > 45 {
+            line = shorten(line, std.num.min(left, 45))
+            n = tokens_of(line)
+            if n > left || n < 8 { continue }
+        }
+        left -= n
+        out.push(line)
+    }
+    out
+}
+
+/// A short answer is only understood with the question before it.
+priv fn Memory.with_question(m: Memory, h: Hit, text: str) -> str needs { std.sys.Fs } {
+    if h.at.who != .You || text.split(" ").len() > 8 { return text.clone() }
+    let all = m.days.entries(h.at.day)
+    let .Some(k) = (all.find_index { e => e.at.minute == h.at.minute && e.who == .You && one_line(e.text, 4096) == text }) else { return text.clone() }
+    if k == 0 || all[k - 1].who != .Jarvis || !all[k - 1].text.trim().ends_with("?") { return text.clone() }
+    "($HINT_ASKED ${tail_words(all[k - 1].text, 10)}) $text"
+}
+priv const HINT_ASKED: str = "asked:"
+
+priv fn tail_words(s: str, most: u64) -> str {
+    let words = one_line(s, 4096).split(" ")
+    if words.len() <= most { return std.text.join(words, " ") }
+    std.text.join(words.slice(words.len() - most, words.len()), " ")
+}
+
+priv fn shorten(line: str, tokens: u64) -> str {
+    let out = ""
+    let n: u64 = 1
+    for w in line.split(" ") {
+        let more = tokens_of(w)
+        if n + more > tokens { return "$out ..." }
+        if !out.is_empty() { out.push(" ") }
+        out.push(w)
+        n += more
+    }
+    out
+}

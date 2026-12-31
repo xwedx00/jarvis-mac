@@ -1,0 +1,70 @@
+namespace engine
+
+// The packages that plugins come in, for `ocb plugin add`, `check` and `update`: `host/host.mjs` gets them, in the way
+// in which it does when the settings name one that is not there yet. Nothing of a package runs for that.
+
+/// Has the program that runs plugins do one thing with a package: `is` says whether the word names one, `add` installs
+/// it unless it is there, `check` looks for another version and `update` gets it. What it says, or why it could not.
+@cold
+pub fn Hub.about_package(h: Hub, what: str, target: str) -> Result<std.json.Value, str> needs { Io } {
+    let place = h.setup.place
+    let .Some((program, is_bun)) = find_runtime(place.home, h.setup.env) else { return .Err("neither Bun nor Node was found, and plugins need one of them") }
+    let script = write_host(place.data) catch { e => return .Err("the program that gets them cannot be written: ${io_text(e)}") }
+    let cmd = std.sys.command(program)
+    cmd.args = if is_bun { ["--no-install", "--smol", script] } else { ["--no-warnings", script] }
+    cmd.args.append_move(["package", "{\"data\":${ocb.quote(plugin_data(place.data))},\"target\":${ocb.quote(target)},\"what\":${ocb.quote(what)}}"])
+    // Not in the project, whose settings for Bun or npm could have something run.
+    cmd.cwd = plugin_data(place.data)
+    cmd.env = .Some(h.env_for([]))
+    cmd.timeout_ns = 2 * INSTALL_MS * 1_000_000
+    let o = std.sys.run_bytes(cmd, 1_000_000) catch { e => return .Err(io_text(e)) }
+    let v = std.json.Value.parse(std.text.from_utf8_lossy(o.stdout.view_of()).trim()) ?? return .Err(brief_note(std.text.from_utf8_lossy(o.stderr.view_of())))
+    if v.get_view("error").is_some() { .Err(brief_note(ocb.text_at(v, "error"))) } else { .Ok(v) }
+}
+
+/// The name of a package without its version: `@acme/tool@1.2` is `@acme/tool`. One from Git has none.
+pub fn package_name(target: str) -> str {
+    if target.contains(":") { return "" }
+    let at = target.find_from("@", 1) ?? target.len()
+    target[..at].clone()
+}
+
+/// The names of the plugins in the list `key` of a settings file, in their order.
+pub fn listed_plugins(text: str, key: str) -> Vec<str> {
+    let v = read_jsonc(if text.trim().is_empty() { "{}" } else { text }) ?? return []
+    let .Some(list) = v.get_view(key) else { return [] }
+    if !list.is_array() { return [] }
+    [if list.at_view(i) is .Some(x) { let e = plugin_entry(x); e.0.clone() } else { "" } for i in 0..list.len()]
+}
+
+/// The text of a settings file with `value` as one more entry of the list `key`, or in place of the entry `at`. Comments
+/// stay, also those in the list. `None` when the file is no JSON object, or holds something else than a list there.
+pub fn with_entry(text: str, key: str, at: Option<u64>, value: str) -> Option<str> {
+    let whole = if text.trim().is_empty() { "{}\n" } else { text.clone() }
+    if !(read_jsonc(whole)?.is_object()) { return .None }
+    let from: u64 = if whole.starts_with("\u{feff}") { 3 } else { 0 }
+    let plain = plain_json(whole[from..])
+    let b = plain.view_of()
+    let list: Option<u64> = .None
+    for f in fields_from(b, after_blanks(b, 0)) { if f.0 == key { list = .Some(f.1) } }
+    let .Some(start) = list else { return with_setting(text, [key.clone()], std.json.Value.parse("[${ocb.quote(value)}]") ?? .Null) }
+    if b[start] != '[' { return .None }
+    let spans: Vec<(u64, u64)> = []
+    let i = after_blanks(b, start + 1)
+    while i < b.len() && b[i] != ']' { let end = after_value(b, i); if end == i { return .None }; spans.push((i, end)); i = after_blanks(b, end) }
+    if at is .Some(n) {
+        if n >= spans.len() { return .None }
+        let (a, z) = spans[n]
+        // The older form has the name first and then the options.
+        if b[a] == '[' { let n = after_blanks(b, a + 1); return .Some("${whole[..from + n]}${ocb.quote(value)}${whole[from + after_value(b, n)..]}") }
+        if b[a] != '{' { return .Some("${whole[..from + a]}${ocb.quote(value)}${whole[from + z..]}") }
+        for f in fields_from(b, a) { if f.0 == "package" { return .Some("${whole[..from + f.1]}${ocb.quote(value)}${whole[from + f.2..]}") } }
+        return .None
+    }
+    if spans.is_empty() { return .Some("${whole[..from + start + 1]}${ocb.quote(value)}${whole[from + start + 1..]}") }
+    // On a line of its own when the one before is.
+    let (a, z) = spans[spans.len() - 1]
+    let line = whole[..from + a].rfind("\n") ?? std.u64.MAX
+    let pad = if line < from + a && whole[line..from + a].trim().is_empty() { whole[line..from + a].clone() } else { " " }
+    .Some("${whole[..from + z]},$pad${ocb.quote(value)}${whole[from + z..]}")
+}

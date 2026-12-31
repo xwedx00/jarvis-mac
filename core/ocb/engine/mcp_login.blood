@@ -1,0 +1,342 @@
+namespace engine
+
+// Signing in to an MCP server: OAuth as MCP's specification has it. The server says who gives out tokens
+// for it, and that one where to send the person and where to get the tokens. All these addresses come from
+// outside. So each must be `https`, or on this computer when the server is, too, and a token goes only to
+// the server it is for.
+
+/// What was found out about how to sign in.
+priv struct McpDoor {
+    /// Who gives out the tokens, and the name it has for itself.
+    issuer: str = ""
+    authorize: str = ""
+    token: str = ""
+    register: str = ""
+    /// What the token is to be for, in the server's own words.
+    resource: str = ""
+    scope: str = ""
+    /// How a program with a secret shows it, as the one who gives out tokens lists it.
+    ways: Vec<str> = []
+    /// Whether it always says who it is when the person comes back.
+    names_itself: bool = false
+}
+
+/// This program, as the one who gives out tokens knows it.
+priv struct McpClient { id: str, secret: str = "", redirects: Vec<str> = [] }
+
+priv const FOUND_MAX: u64 = 1_048_576
+priv const FOUND_NS: u64 = 20_000_000_000
+
+/// Whether an address that was found on the way may be used at all.
+pub fn McpDef.may_use(d: McpDef, url: str) -> bool {
+    if origin_of(url).is_empty() || !http_plain(url) || url.contains(" ") { return false }
+    url.starts_with("https://") || (http_is_local(url) && http_is_local(d.url))
+}
+
+/// The value of `name` in a `WWW-Authenticate` header that asks for a bearer token, or nothing.
+priv fn challenge_value(header: str, name: str) -> str {
+    let low = std.text.ascii_lower_str(header)
+    let from = low.find("bearer") ?? return ""
+    while true {
+        let at = low.find_from(name, from) ?? return ""
+        let end = at + name.len()
+        from = end
+        // Not the end of a longer name.
+        if at > 0 && !(header.byte(at - 1) is ' ' | ',' | '\t') { continue }
+        while end < header.len() && header.byte(end) == ' ' { end += 1 }
+        if end >= header.len() || header.byte(end) != '=' { continue }
+        end += 1
+        while end < header.len() && header.byte(end) == ' ' { end += 1 }
+        let quoted = end < header.len() && header.byte(end) == '"'
+        if quoted { end += 1 }
+        let out = std.bytes.Bytes.new()
+        while end < header.len() {
+            let c = header.byte(end)
+            if quoted && c == '\\' && end + 1 < header.len() { end += 1; out.push_byte(header.byte(end)); end += 1; continue }
+            if if quoted { c == '"' } else { c is ',' | ' ' } { break }
+            out.push_byte(c)
+            end += 1
+        }
+        return out.into_str_lossy()
+    }
+    ""
+}
+
+/// Fetches a document that was found on the way. The headers that the settings have for the server go only
+/// to the server itself. `None` when there is none.
+priv fn found_json(d: McpDef, url: str, stop: std.sync.Atomic<bool>) -> Option<std.json.Value> needs { Io } {
+    let at = url.clone()
+    for _ in 0u64..4 {
+        if !d.may_use(at) { return .None }
+        let headers: Vec<str> = ["Accept: application/json", "MCP-Protocol-Version: ${MCP_VERSIONS[0]}"]
+        if origin_of(at) == origin_of(d.url) { for f in d.headers { headers.push("${f.0}: ${f.1}") } }
+        let head = HttpHead {}
+        let body = std.bytes.Bytes.new()
+        let end = http_run(HttpAsk { url: at.clone(), headers, who: d.name.clone(), idle_ns: FOUND_NS }, stop) { h, bytes => head = h.clone(); body.push_bytes(bytes); body.len() <= FOUND_MAX }
+        if !(end is .Whole) { return .None }
+        if head.status is 301 | 302 | 303 | 307 | 308 { at = address_from(at, head.get("location")); continue }
+        if !http_ok(head) { return .None }
+        let v: Option<std.json.Value> = (try std.json.Value.parse_bytes(body.view_of())).ok()
+        return if v is .Some(x) && x.is_object() { .Some(x.clone()) } else { .None }
+    }
+    .None
+}
+
+/// Where a document about `url` may be: with its path after the well-known part, then without.
+priv fn well_known(url: str, what: str) -> Vec<str> {
+    let origin = origin_of(url)
+    let path = path_of(url)
+    if path.ends_with("/") { path = path[..path.len() - 1].clone() }
+    if path.is_empty() { ["$origin/.well-known/$what"] } else { ["$origin/.well-known/$what$path", "$origin/.well-known/$what"] }
+}
+
+/// Whether a token for `resource` is good for the server at `url`: the same place, or one above it.
+priv fn is_for(resource: str, url: str) -> bool {
+    if origin_of(resource).is_empty() || origin_of(resource) != origin_of(url) { return false }
+    let (outer, inner) = (path_of(resource), path_of(url))
+    if !outer.ends_with("/") { outer.push("/") }
+    if !inner.ends_with("/") { inner.push("/") }
+    inner.starts_with(outer)
+}
+
+priv fn without_slash(s: str) -> str { if s.ends_with("/") { s[..s.len() - 1].clone() } else { s.clone() } }
+
+/// Whether the one who gives out tokens may call itself `said` when it was looked up as `asked`. OpenCode
+/// lets two things pass: a slash at the end, and the name that Microsoft has for all its customers.
+priv fn same_issuer(asked: str, said: str) -> bool {
+    if without_slash(asked) == without_slash(said) { return true }
+    let parts = path_of(asked).split("/")
+    if parts.len() < 2 || parts[1].is_empty() { return false }
+    parts[1] = "{tenantid}"
+    said == "${origin_of(asked)}${std.text.join(parts, "/")}"
+}
+
+/// What the one who gives out tokens says about itself.
+priv fn issuer_json(d: McpDef, issuer: str, stop: std.sync.Atomic<bool>) -> Option<std.json.Value> needs { Io } fails { SignInFault } {
+    let places: Vec<str> = [well_known(issuer, "oauth-authorization-server")[0].clone(), well_known(issuer, "openid-configuration")[0].clone()]
+    if path_of(issuer) != "/" { places.push("${without_slash(issuer)}/.well-known/openid-configuration") }
+    for p in places {
+        let .Some(v) = found_json(d, p, stop) else { continue }
+        if ocb.text_at(v, "token_endpoint").is_empty() { continue }
+        let said = ocb.text_at(v, "issuer")
+        if !same_issuer(issuer, said) { fail SignInFault { text: "${d.name} sends you to ${ocb.fit(ocb.tidy(issuer), 80)}, which calls itself ${ocb.fit(ocb.tidy(said), 80)}. That is not safe" } }
+        return .Some(v)
+    }
+    .None
+}
+
+/// Finds out how to sign in to a server.
+priv fn find_door(d: McpDef, stop: std.sync.Atomic<bool>) -> McpDoor needs { Io } fails { SignInFault } {
+    // Its refusal says where to look and what to ask for.
+    let headers: Vec<str> = ["Accept: application/json, text/event-stream"]
+    for f in d.headers { headers.push("${f.0}: ${f.1}") }
+    let said = HttpHead {}
+    let hello = std.bytes.Bytes.new()
+    hello.push_str(message_json(0, "initialize", hello_json()))
+    let _ = http_run(HttpAsk { url: d.url.clone(), headers, body: hello, who: d.name.clone(), idle_ns: 5_000_000_000 }, stop) { h, _ => said = h.clone(); false }
+    let challenge = said.get("www-authenticate")
+    let door = McpDoor { scope: challenge_value(challenge, "scope") }
+    let named = challenge_value(challenge, "resource_metadata")
+    let about: Option<std.json.Value> = .None
+    if d.metadata.is_empty() {
+        let places: Vec<str> = if named.is_empty() { well_known(d.url, "oauth-protected-resource") } else { [address_from(d.url, named)] }
+        for p in places {
+            about = found_json(d, p, stop)
+            if about.is_some() { break }
+        }
+    }
+    let issuer = "${origin_of(d.url)}/"
+    if about is .Some(v) {
+        let resource = ocb.text_at(v, "resource")
+        if !resource.is_empty() {
+            if !is_for(resource, d.url) { fail SignInFault { text: "${d.name} asks for a sign-in to another address: ${ocb.fit(ocb.tidy(resource), 120)}" } }
+            door.resource = resource
+        }
+        let all = ocb.texts_at(v, "authorization_servers")
+        if !all.is_empty() { issuer = all[0].clone() }
+        if door.scope.is_empty() { door.scope = std.text.join(ocb.texts_at(v, "scopes_supported"), " ") }
+    }
+    if door.resource.is_empty() { door.resource = d.url[..d.url.find("#") ?? d.url.len()].clone() }
+    if !d.scope.is_empty() { door.scope = d.scope.clone() }
+    if !d.may_use(issuer) { fail SignInFault { text: "${d.name} sends you to an address that is not safe: ${ocb.fit(ocb.tidy(issuer), 120)}" } }
+    let its = if d.metadata.is_empty() { issuer_json(d, issuer, stop)? } else { found_json(d, d.metadata, stop) }
+    let .Some(v) = its else {
+        if !d.metadata.is_empty() { fail SignInFault { text: "Nothing about signing in was found at ${ocb.fit(ocb.tidy(d.metadata), 120)}" } }
+        // Servers from before there were such documents have fixed paths.
+        if about.is_some() || said.status != 401 { fail SignInFault { text: "${d.name} does not say how to sign in to it" } }
+        let origin = origin_of(d.url)
+        return McpDoor { issuer, authorize: "$origin/authorize", token: "$origin/token", register: "$origin/register", ..door }
+    }
+    door.issuer = ocb.text_at(v, "issuer")
+    door.authorize = ocb.text_at(v, "authorization_endpoint")
+    door.token = ocb.text_at(v, "token_endpoint")
+    door.register = ocb.text_at(v, "registration_endpoint")
+    door.ways = ocb.texts_at(v, "token_endpoint_auth_methods_supported")
+    door.names_itself = ocb.flag_at(v, "authorization_response_iss_parameter_supported")
+    for url in [door.authorize.clone(), door.token.clone()] { if !d.may_use(url) { fail SignInFault { text: "${d.name} sends you to an address that is not safe: ${ocb.fit(ocb.tidy(url), 120)}" } } }
+    let checks = ocb.texts_at(v, "code_challenge_methods_supported")
+    if !checks.is_empty() && !checks.contains("S256") { fail SignInFault { text: "The sign-in of ${d.name} is of a kind that is not safe" } }
+    // Without this some give no token that can be renewed.
+    if ocb.texts_at(v, "scopes_supported").contains("offline_access") && !door.scope.is_empty() && !door.scope.split(" ").contains("offline_access") { door.scope = "${door.scope} offline_access" }
+    door
+}
+
+/// Makes this program known to the one who gives out tokens.
+priv fn register_client(d: McpDef, door: McpDoor, redirects: Vec<str>, stop: std.sync.Atomic<bool>) -> McpClient needs { Io } fails { SignInFault } {
+    if door.register.is_empty() || !d.may_use(door.register) { fail SignInFault { text: "${d.name} lets in only programs that it knows. Register one there, and put its ID in the settings as oauth.client_id" } }
+    let scope = if door.scope.is_empty() { "" } else { ",\"scope\":${ocb.quote(door.scope)}" }
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"client_name\":\"ocb\",\"redirect_uris\":${list_json(redirects)},\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"$scope}")
+    let (status, got) = http_fetch(HttpAsk { url: door.register.clone(), headers: ["Accept: application/json"], body, who: d.name.clone(), idle_ns: FOUND_NS }, FOUND_MAX, stop)
+    let v = std.json.Value.parse_bytes(got.view_of()) ?? std.json.Value.Null
+    let id = ocb.text_at(v, "client_id")
+    if status < 200 || status > 299 || id.is_empty() {
+        let code = ocb.text_at(v, "error")
+        fail SignInFault { text: if status == 0 { "${d.name} did not answer. Is there a connection?" } else { "${d.name} did not let ocb register (${if is_variable(code) && code.len() < 60 { code } else { "status $status" }}). Register it there, and put its ID in the settings as oauth.client_id" } }
+    }
+    McpClient { id, secret: ocb.text_at(v, "client_secret"), redirects: redirects.clone() }
+}
+
+/// How the client shows itself to the one who gives out tokens: fields to send, and a header.
+priv fn shown_client(c: McpClient, way: str) -> (Vec<(str, str)>, Vec<str>) {
+    match way {
+        "client_secret_basic" => ([], ["Authorization: Basic ${std.enc.base64_str(std.bytes.of_str("${ocb.encoded(c.id).replace("/", "%2F")}:${ocb.encoded(c.secret).replace("/", "%2F")}"), .Standard)}"]),
+        "client_secret_post" => ([("client_id", c.id.clone()), ("client_secret", c.secret.clone())], []),
+        _ => ([("client_id", c.id.clone())], []),
+    }
+}
+
+/// The way for a client with this secret, or without one.
+priv fn way_for(secret: str, ways: Vec<str>) -> str {
+    if secret.is_empty() { return "none" }
+    if ways.is_empty() || ways.contains("client_secret_basic") { return "client_secret_basic" }
+    if ways.contains("client_secret_post") { "client_secret_post" } else { "none" }
+}
+
+/// Signs in to a server, from looking for its sign-in page to the saved tokens. `Hub.through_browser`
+/// does the part in the middle.
+pub fn Hub.sign_in_server(h: Hub, a: Attempt, stop: std.sync.Atomic<bool>) needs { Io, Parts } fails { SignInFault } {
+    let name = a.of[MCP_LOGIN.len()..].clone()
+    let .Some(d) = h.server_def(name) else { fail SignInFault { text: "There is no MCP server $name" } }
+    if !d.can_sign_in() { fail SignInFault { text: "$name takes no sign-in" } }
+    let data = h.setup.place.data.clone()
+    let key = login_name("mcp", d.url)
+    let door = find_door(d, stop)?
+    let old = load_login(data, key) ?? Login {}
+    let kept = std.json.Value.parse(old.more) ?? std.json.Value.Null
+    let same = ocb.text_at(kept, "issuer") == door.issuer
+    // The browser has to come back to the very address that the client was registered with.
+    let path = if d.redirect.is_empty() { "/callback" } else { path_of(d.redirect) }
+    let fixed = if d.callback_port > 0 { d.callback_port } else { port_of(d.redirect) }
+    let earlier: Vec<str> = if same && d.client_id.is_empty() { ocb.texts_at(kept, "redirects") } else { [] }
+    let port = if fixed > 0 || earlier.is_empty() || path_of(earlier[0]) != path { fixed } else { port_of(earlier[0]) }
+    let pkce = Pkce.new()?
+    // The first step finds it and the second one needs it.
+    let client = std.sync.Mutex.new(McpClient { id: "" })
+    defer { let _ = std.sync.Mutex.into_inner(move client) }
+    let ask = SignIn { who: name.clone(), path, port: port.to_u16(), may_move: fixed == 0 }
+    h.through_browser(a, ask, stop, { redirect, state =>
+        try h.door_address(d, door, old, earlier, redirect, state, pkce.challenge, client, stop)
+    }, { back =>
+        try h.take_code(d, door, client, pkce.verifier, back, key, stop)
+    })?
+    let todo: Vec<Job> = []
+    h.begin_link(name, true, mut todo)
+    for j in todo { let _ = h.later(j.clone()) }
+    h.tell_server(name)
+}
+
+/// The port in an address, or 0.
+priv fn port_of(url: str) -> u64 {
+    let host = http_host(url)
+    let at = host.rfind(":") ?? return 0
+    std.num.parse_u64(host[at + 1..]) ?? 0
+}
+
+/// The address to send the person to. Registers this program first when it has to.
+fn Hub.door_address(h: Hub, d: McpDef, door: McpDoor, old: Login, earlier: Vec<str>, redirect: str, state: str, challenge: str, keep: std.sync.Mutex<McpClient>, stop: std.sync.Atomic<bool>) -> str needs { Io } fails { SignInFault } {
+    let to = if d.redirect.is_empty() { redirect.clone() } else { d.redirect.clone() }
+    let client = McpClient { id: "" }
+    if !d.client_id.is_empty() { client = McpClient { id: d.client_id.clone(), secret: d.client_secret.clone() } }
+    else if !old.client_id.is_empty() && earlier.contains(to) { client = McpClient { id: old.client_id.clone(), secret: old.client_secret.clone(), redirects: earlier.clone() } }
+    else {
+        // Some servers send the browser to `localhost`, so both names are registered.
+        let both: Vec<str> = if d.redirect.is_empty() { [to.clone(), to.replace("http://127.0.0.1:", "http://localhost:")] } else { [to.clone()] }
+        client = register_client(d, door, both, stop)?
+    }
+    keep.with { mut c => c = client.clone() }
+    let fields: Vec<(str, str)> = [
+        ("response_type", "code"), ("client_id", client.id.clone()), ("code_challenge", challenge.clone()), ("code_challenge_method", "S256"),
+        ("redirect_uri", to), ("state", state.clone()), ("resource", door.resource.clone()),
+    ]
+    if !door.scope.is_empty() { fields.push(("scope", door.scope.clone())) }
+    if door.scope.split(" ").contains("offline_access") { fields.push(("prompt", "consent")) }
+    // Google gives a token that can be renewed only when asked in its own way.
+    if origin_of(door.authorize) == "https://accounts.google.com" { fields.push(("access_type", "offline")) }
+    with_query(door.authorize, fields)
+}
+
+/// Turns the code into tokens and keeps them.
+fn Hub.take_code(h: Hub, d: McpDef, door: McpDoor, known: std.sync.Mutex<McpClient>, verifier: str, back: Returned, key: str, stop: std.sync.Atomic<bool>) needs { Io } fails { SignInFault } {
+    // A code from somebody else must not be handed to this one, nor the other way round.
+    let iss = back.get("iss")
+    if if iss.is_empty() { door.names_itself } else { iss != door.issuer } { fail SignInFault { text: "The answer to the sign-in came from somebody else" } }
+    let to = if !d.redirect.is_empty() { d.redirect.clone() } else if back.came_to.starts_with("http://localhost:") { back.came_to.clone() } else { back.redirect.clone() }
+    let client = known.with { mut c => c.clone() }
+    let way = way_for(client.secret, door.ways)
+    let (shown, headers) = shown_client(client, way)
+    let fields: Vec<(str, str)> = [("grant_type", "authorization_code"), ("code", back.code.clone()), ("code_verifier", verifier.clone()), ("redirect_uri", to), ("resource", door.resource.clone())]
+    fields.append_cloned(shown)
+    let g = ask_for_tokens(d.name, door.token, fields, headers, stop)?
+    h.guard_secret(g.access)
+    h.guard_secret(g.refresh)
+    let of_settings = !d.client_id.is_empty()
+    let l = Login {
+        access: g.access.clone(), refresh: g.refresh.clone(), until: g.until, scope: if g.scope.is_empty() { door.scope.clone() } else { g.scope.clone() },
+        client_id: if of_settings { "" } else { client.id.clone() }, client_secret: if of_settings { "" } else { client.secret.clone() },
+        token_url: door.token.clone(), account: d.name.clone(),
+        more: "{\"issuer\":${ocb.quote(door.issuer)},\"resource\":${ocb.quote(door.resource)},\"redirects\":${list_json(client.redirects)},\"way\":\"$way\"}",
+    }
+    save_login(h.setup.place.data, key, l) catch { e => fail SignInFault { text: "The sign-in could not be saved: ${io_text(e)}" } }
+}
+
+// --- The token for a request ---
+
+/// The token to send to a server: none when there was no sign-in, or when the settings say what to send.
+/// `worn` is one that it just refused.
+pub fn Hub.server_token(h: Hub, d: McpDef, worn: str, stop: std.sync.Atomic<bool>) -> Result<str, McpFault> needs { Io } {
+    if !d.can_sign_in() { return .Ok("") }
+    let data = h.setup.place.data.clone()
+    let key = login_name("mcp", d.url)
+    let got: Result<Option<Login>, SignInFault> = try good_login(data, key, worn, stop, { l => try renewed_login(d, l, stop) })
+    match got {
+        .Ok(.None) => .Ok(""),
+        .Ok(.Some(l)) => {
+            h.guard_secret(l.access)
+            .Ok(l.access.clone())
+        },
+        .Err(e) => {
+            if !e.ended { return .Err(McpFault { kind: .Passing, text: e.text.clone() }) }
+            // Refused as a client: the next sign-in has to register again.
+            if e.code is "invalid_client" | "unauthorized_client" && load_login(data, key) is .Some(l) { save_login(data, key, Login { client_id: "", client_secret: "", more: "{}", ..l.clone() }) ?? () }
+            // Without a token the server says itself what it wants, and it may let everybody in.
+            if worn.is_empty() { .Ok("") } else { .Err(McpFault { kind: .SignIn, text: "The sign-in has ended", status: 401 }) }
+        },
+    }
+}
+
+/// Renews a sign-in with what was found out when it was made.
+priv fn renewed_login(d: McpDef, l: Login, stop: std.sync.Atomic<bool>) -> Login needs { Io } fails { SignInFault } {
+    if !d.may_use(l.token_url) { fail SignInFault { text: "The sign-in has ended. Sign in again.", ended: true } }
+    let more = std.json.Value.parse(l.more) ?? std.json.Value.Null
+    let client = if d.client_id.is_empty() { McpClient { id: l.client_id.clone(), secret: l.client_secret.clone() } } else { McpClient { id: d.client_id.clone(), secret: d.client_secret.clone() } }
+    let (shown, headers) = shown_client(client, if client.secret.is_empty() { "none" } else { ocb.text_at(more, "way") })
+    let fields: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", l.refresh.clone()), ("resource", ocb.text_at(more, "resource"))]
+    fields.append_cloned(shown)
+    // Some refuse to renew without the scope, and some with it.
+    let with_scope = fields.clone()
+    if !l.scope.is_empty() { with_scope.push(("scope", l.scope.clone())) }
+    let first: Result<Grant, SignInFault> = try ask_for_tokens(d.name, l.token_url, with_scope, headers, stop)
+    if first is .Err(e) && e.code == "invalid_scope" && !l.scope.is_empty() { return l.renewed(ask_for_tokens(d.name, l.token_url, fields, headers, stop)?) }
+    l.renewed(first?)
+}

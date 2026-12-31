@@ -1,0 +1,67 @@
+namespace engine
+
+// What git says changed, file by file, as the screen reads it.
+
+/// The most a patch of all files together may take, as in OpenCode, and what a session keeps of an undo.
+pub const MAX_PATCHES: u64 = 10_000_000
+/// More context than any file has lines. Git works with twice as much.
+pub const WHOLE_FILE: u64 = 1_000_000
+/// So much fits on a command line, with room to spare.
+priv const MOST_ARGS: u64 = 128 * 1024
+
+/// How to ask git for one of its forms of a difference: `ask` runs git with these words, and `most` bytes at most.
+/// The second value says that there was more.
+pub fn git_diffs(context: u64, most: u64, ask: |Vec<str>, u64| -> (std.bytes.Bytes, bool) fails E) -> Vec<FileChange> fails E {
+    let names = nuls(ask(["--name-status", "-z"], GIT_MOST)?.0)
+    if names.is_empty() { return [] }
+    let numbers = nuls(ask(["--numstat", "-z"], GIT_MOST)?.0)
+    let (text, cut) = ask(["-p", "--unified=$context", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"], most)?
+    file_changes(names, numbers, text.view_of(), cut)
+}
+
+/// Puts together what git said of the same files in three ways.
+priv fn file_changes(names: Vec<str>, numbers: Vec<str>, text: [u8], cut: bool) -> Vec<FileChange> {
+    let starts: Vec<u64> = []
+    for r in line_ranges(text) { if text[r.0..r.1].starts_with("diff --git ") { starts.push(r.0) } }
+    // The last one is not whole.
+    if cut { let _ = starts.pop() ?? 0 }
+    let counts: Map<str, (u64, u64, bool)> = Map.new()
+    for n in numbers {
+        let one = n.find("\t") ?? continue
+        let two = n.find_from("\t", one + 1) ?? continue
+        counts.insert(n[two + 1..].clone(), (std.text.parse_u64(n[..one]) ?? 0, std.text.parse_u64(n[one + 1..two]) ?? 0, n.starts_with("-")))
+    }
+    let out: Vec<FileChange> = []
+    let at: u64 = 0
+    for i in 0..names.len() / 2 {
+        let (code, file) = (names[i * 2].clone(), names[i * 2 + 1].clone())
+        // A file that became a link has two parts: one goes, one comes.
+        let to = at + if code.starts_with("T") { 2 } else { 1 }
+        let (more, less, binary) = counts.lookup(file) ?? (0, 0, false)
+        let patch = if to > starts.len() { "" } else { std.text.from_utf8_lossy(text[starts[at]..(if to < starts.len() { starts[to] } else { text.len() })]) }
+        if binary { patch = "" }
+        if patch.is_empty() && !binary { patch = "Index: $file\n===================================================================\n--- $file\n+++ $file\n" }
+        out.push(FileChange { file, patch, status: if code.starts_with("A") { "added" } else if code.starts_with("D") { "deleted" } else { "modified" }, additions: more, deletions: less })
+        at = to
+    }
+    out
+}
+
+/// How two trees differ in some paths, or in all of them when none are named.
+pub fn Trees.diffs(s: Trees, from: str, to: str, paths: Vec<str>, context: u64, most: u64) -> Vec<FileChange> needs { Io } fails { GitFault } {
+    if from == to { return [] }
+    let size: u64 = 0
+    for p in paths { size += p.len() + 1 }
+    let named: Vec<str> = if size > MOST_ARGS { [] } else { paths.clone() }
+    let all = git_diffs(context, most, { how, limit =>
+        let args: Vec<str> = ["-c", "core.quotepath=false", "diff-tree", "-r", "--no-renames", "--no-ext-diff", "--no-textconv"]
+        args.append_cloned(how)
+        for w in [from.clone(), to.clone(), "--"] { args.push(w.clone()) }
+        args.append_cloned(named)
+        s.run_most(args, limit)?
+    })?
+    if size > MOST_ARGS { all.retain { f => paths.contains(f.file) } }
+    all
+}
+
+pub fn changes_json(all: Vec<FileChange>) -> str { "[${std.text.join([f.json() for f in all], ",")}]" }

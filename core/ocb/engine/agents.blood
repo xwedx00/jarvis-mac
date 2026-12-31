@@ -1,0 +1,243 @@
+namespace engine
+
+// Subagents: the tool that starts them, and the sessions they work in. `Settings.agents` has every
+// agent with its prompt, its model and its rules. `agents_report.blood` has how they report back.
+//
+// A subagent's session works like any other. It names the session that started it as its parent, and
+// that is all that ties the two together: stopping or deleting the parent does the same to what is
+// below it. What a subagent may do is what the rules say about its own agent, as in OpenCode.
+
+/// Agents that only lend their model to one of this program's own jobs, as in OpenCode.
+pub fn lends_model(agent: str) -> bool { agent is "title" | "summary" | "compaction" }
+
+/// Whether another agent can start it.
+priv fn AgentInfo.can_help(a: AgentInfo) -> bool { a.mode != .Primary && !lends_model(a.id) }
+
+// --- The tool ---
+
+priv const SUBAGENT: str = "subagent"
+
+/// In OpenCode's words.
+priv const SUBAGENT_ABOUT: str = """
+Spawns an agent in a child session to work on the specified task.
+Subagents always run in the background: the call returns immediately with a sessionID, and you receive a `<background-result kind="subagent">` message each time the child goes idle, including after later work.
+Keep working on non-overlapping tasks, or briefly tell the user what you launched and end your response. Do not sleep, poll, or proactively check on the child's progress.
+New child sessions start with fresh context, so include all relevant context and instructions when you don't pass a sessionID.
+Pass the returned sessionID to continue that specific child conversation. A follow-up to a running child joins its current run.
+"""
+
+const SUBAGENT_SCHEMA: str = r##"{"type":"object","properties":{"agent":{"type":"string","description":"The type of specialized agent to use for this task. If the user asks for a subagent by a name that is not one of the available subagents, they most likely mean a model: pick a suitable agent and pass the name through the model parameter instead."},"description":{"type":"string","description":"A short 3-5 word label for the task, displayed to the user"},"prompt":{"type":"string","description":"The task for the subagent to perform"},"model":{"type":"string","description":"NEVER set this unless the user explicitly asks for a particular model or variant. It must be a chat model; image and decision models can't run subagents. The value is written as \"providerID/modelID\", or \"providerID/modelID#variant\" to include a variant. When there is no such model, the answer names those there are."},"sessionID":{"type":"string","description":"Send a follow-up to an existing subagent, running or finished. Omit to start a new one.","pattern":"^ses"}},"required":["agent","description","prompt"],"additionalProperties":false}"##
+
+/// Puts the tool that starts subagents on the table, or takes it off when no agent can be one.
+pub fn Hub.agent_tools(h: Hub) needs { Io, Parts } {
+    h.state.with { mut s => s.settings.name_unused() }
+    if !h.state.with({ mut s => s.settings.all_agents().any({ a => a.can_help() }) }) { h.drop_tools(.Agents); return }
+    // While the settings say nothing about agents, the list of them is the same for everyone who may start any.
+    let about = if h.is_usual(h.setup.place.root, "build") { naming_agents(built_in_agents(h.setup.place.home), []) } else { SUBAGENT_ABOUT }
+    // Refused only when a plugin has put a tool of its own in its place.
+    let _ = h.set_tools(.Agents, [ExtraTool { name: SUBAGENT, own_name: SUBAGENT, maker: .Agents, about, schema: SUBAGENT_SCHEMA, acts_on: "agent", asks: false }])
+}
+
+/// Names what the settings say about agents and nothing here does, so that nobody waits for it.
+fn Settings.name_unused(mut s: Settings) {
+    for a in s.agents {
+        let what: Vec<str> = []
+        if a.body != "{}" { for k in fields_of(std.json.Value.parse(a.body) ?? std.json.Value.Null) { what.push("agent.${a.id}.$k") } }
+        for w in what { if !s.unused.contains(w) { s.unused.push(w.clone()) } }
+    }
+}
+
+/// Whether the settings say nothing about agents, and this is one that has nothing of its own. Most are, and
+/// then there is nothing to look up in every step.
+fn Hub.is_usual(h: Hub, root: str, id: str) -> bool { root == h.setup.place.root && id is "build" | "plan" && h.state.with { mut s => s.settings.agents.is_empty() } }
+
+/// An agent as the settings for a directory have it.
+fn Hub.agent_at(h: Hub, root: str, id: str) -> Option<AgentInfo> needs { std.sys.Fs } {
+    if root == h.setup.place.root { h.state.with { mut s => s.settings.agent(id) } } else { h.settings_for(root).agent(id) }
+}
+
+/// What the tool says of itself to an agent with these rules: which others it may start.
+priv fn naming_agents(all: Vec<AgentInfo>, rules: Vec<Rule>) -> str {
+    let list = [a.clone() for a in all if a.can_help() && !a.hidden && effect_for(rules, SUBAGENT, [a.id.clone()]) != .Some(.Deny)]
+    if list.is_empty() { return SUBAGENT_ABOUT }
+    list.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    let names = std.text.join(["- ${a.id}: ${if a.about.is_empty() { "This subagent should only be called when explicitly requested." } else { a.about.clone() }}" for a in list], "\n")
+    "$SUBAGENT_ABOUT\n\nAvailable subagents:\n$names"
+}
+
+/// The tools a session is offered. The one for subagents names those that its agent may start, and is
+/// left out where none may be started any more.
+pub fn Hub.tools_of(h: Hub, root: str, info: SessionInfo) -> Vec<ToolSpec> needs { Io, Parts } {
+    let out = h.tools_for(h.rules_for(root, info.agent))
+    let (ours, depth) = h.state.with { mut s => (s.tools.any({ t => t.name == SUBAGENT && t.maker == .Agents }), s.settings.depth) }
+    let usual = h.is_usual(root, info.agent)
+    // By far the most common case: the tool says what it has to say already.
+    if info.parent.is_empty() && usual && (depth > 0 || !ours) { return out }
+    let .Some(i) = out.find_index({ t => t.name == SUBAGENT }) else { return out }
+    if !ours { return out }
+    let s = h.settings_for(root)
+    if h.is_deep(info, s.depth) { let _ = std.Vec.remove(mut out, i) ?? return out; return out }
+    out[i].about = naming_agents(s.all_agents(), s.rules_of(info.agent))
+    out
+}
+
+/// Whether a session stands so far down that it may start no others.
+fn Hub.is_deep(h: Hub, info: SessionInfo, limit: u64) -> bool needs { Parts } {
+    let at = info.clone()
+    for _ in 0..limit {
+        if at.parent.is_empty() { return false }
+        at = h.info(at.parent) ?? return false
+    }
+    true
+}
+
+/// Why no subagent was started, for the model.
+priv struct NoChild { why: str }
+
+/// Runs a call of that tool.
+pub fn Hub.run_agent_tool(h: Hub, r: Run, m: Saved, c: Asked, t: ExtraTool, args: std.json.Value) -> Ended needs { Io, Parts } {
+    try {
+        let sid = h.send_child(r, args)?
+        let text = """
+        The subagent is working in the background (sessionID: $sid). You will receive a <background-result kind="subagent"> message when it goes idle, and again after each later round of work.
+        DO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.
+        Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.
+        To send it follow-ups or change its instructions while it runs, call subagent again with this sessionID.
+        """
+        Ended { outcome: Outcome { text, metadata: "{\"sessionID\":${ocb.quote(sid)},\"status\":\"running\"}" } }
+    } catch { NoChild { why } => Ended.failed("tool.execution", why) }
+}
+
+/// Gives a subagent its task, in a new session or in one it had before. Returns the session's ID.
+fn Hub.send_child(h: Hub, r: Run, args: std.json.Value) -> str needs { Io, Parts } fails { NoChild } {
+    let (wanted, about, prompt) = (ocb.text_at(args, "agent"), in_one_line(ocb.text_at(args, "description")), ocb.text_at(args, "prompt"))
+    if wanted.is_empty() || prompt.trim().is_empty() { fail NoChild { why: "`agent`, `description` and `prompt` must be given" } }
+    if about.is_empty() { about = run_title(prompt) }
+    let .Some(parent) = h.info(r.sid) else { fail NoChild { why: "Parent session not found: ${r.sid}" } }
+    let settings = h.settings_for(r.place.root)
+    if h.is_deep(parent, settings.depth) { fail NoChild { why: "Subagent depth limit reached (${settings.depth}). Increase \"experimental.subagent_depth\" to allow nested subagents." } }
+    let .Some(agent) = settings.agent(wanted) else { fail NoChild { why: "Unknown agent: $wanted" } }
+    if !agent.can_help() { fail NoChild { why: "Agent $wanted cannot run as a subagent" } }
+    let named = ocb.text_at(args, "model")
+    let model: Option<(str, str, str)> = if named.is_empty() { .None } else { .Some(h.available_model(named)?) }
+    let old = ocb.text_at(args, "sessionID")
+    let info = if old.is_empty() { h.new_child(parent, agent, about, model)? } else { h.earlier_child(parent, agent, old, model)? }
+    h.promise(info, about) catch { e => {
+        if old.is_empty() { h.forget(info.id) ?? () }
+        fail NoChild { why: "Could not save the subagent's session. ${io_text(e)}" }
+    } }
+    let said = Saved { id: Parts.new_id("msg"), kind: .User, text: if old.is_empty() { "You are a subagent spawned by another session.\n$prompt" } else { prompt.clone() }, created: now_ms() }
+    h.show_hooks(said.id)
+    let todo: Vec<Job> = []
+    let _ = h.take_in(info, said, false, mut todo) catch { Refusal { message, .. } => {
+        h.call_off(info, message)
+        if old.is_empty() { h.forget(info.id) ?? () }
+        fail NoChild { why: message }
+    } }
+    for j in todo { let _ = h.later(j.clone()) }
+    h.stop_late(r, info)
+    info.id.clone()
+}
+
+/// A text on one line, with single spaces.
+priv fn in_one_line(text: str) -> str { std.text.join([w.clone() for w in text.replace("\n", " ").replace("\r", " ").replace("\t", " ").split(" ") if !w.is_empty()], " ") }
+
+fn Hub.new_child(h: Hub, parent: SessionInfo, agent: AgentInfo, about: str, model: Option<(str, str, str)>) -> SessionInfo needs { Io, Parts } fails { NoChild } {
+    // Looked at first, so that no empty session is left behind.
+    if h.state.with({ mut s => s.free_slot().is_none() }) { fail NoChild { why: too_many().message } }
+    let (provider, id, variant) = if model is .Some(x) { x.clone() } else if agent.model.is_empty() { (parent.provider.clone(), parent.model.clone(), if agent.variant.is_empty() { parent.variant.clone() } else { agent.variant.clone() }) } else { (agent.provider.clone(), agent.model.clone(), agent.variant.clone()) }
+    let now = now_ms()
+    let info = SessionInfo {
+        id: Parts.new_id("ses"), directory: parent.directory.clone(), project: parent.project.clone(), title: about.clone(), agent: agent.id.clone(),
+        provider, model: id, variant, created: now, updated: now, parent: parent.id.clone(),
+    }
+    h.make_session(info) catch { e => fail NoChild { why: "Could not save the subagent's session. ${io_text(e)}" } }
+    info
+}
+
+/// A session that the parent started before. Another agent than it had takes it over.
+fn Hub.earlier_child(h: Hub, parent: SessionInfo, agent: AgentInfo, sid: str, model: Option<(str, str, str)>) -> SessionInfo needs { Io, Parts } fails { NoChild } {
+    let .Some(info) = h.info(sid) else { fail NoChild { why: "Subagent session not found: $sid" } }
+    if h.is_gone(sid) { fail NoChild { why: "Subagent session not found: $sid" } }
+    if info.parent != parent.id { fail NoChild { why: "Session $sid is not a child of the current session" } }
+    let switched = info.agent != agent.id
+    let to: (str, str, str) = if model is .Some(x) { x.clone() } else if switched && !agent.model.is_empty() { (agent.provider.clone(), agent.model.clone(), agent.variant.clone()) } else { ("", "", "") }
+    if !switched && to.1.is_empty() { return info }
+    let there = h.edit_info(sid, Edit { agent: if switched { agent.id.clone() } else { "" }, provider: to.0.clone(), model: to.1.clone(), variant: if to.1.is_empty() { .None } else { .Some(to.2.clone()) } }) catch {
+        e => fail NoChild { why: "Failed to switch subagent session: $sid: ${io_text(e)}" },
+    }
+    if !there { fail NoChild { why: "Subagent session not found: $sid" } }
+    if switched { h.emit("session.agent.selected", info.directory, sid, "{\"sessionID\":${ocb.quote(sid)},\"agent\":${ocb.quote(agent.id)},\"previous\":${ocb.quote(info.agent)}}") }
+    if !to.1.is_empty() { h.emit("session.model.selected", info.directory, sid, "{\"sessionID\":${ocb.quote(sid)},\"model\":${model_json_with(to.0, to.1, to.2)},\"previous\":${model_json_with(info.provider, info.model, info.variant)}}") }
+    h.info(sid) ?? info
+}
+
+/// The most models that a failure names.
+priv const NAMED_MODELS: u64 = 40
+
+/// The model that goes by `provider/model`, with `#` and a thinking level behind it or not, when it can be used. A provider
+/// whose list is not here yet is trusted.
+fn Hub.available_model(h: Hub, named: str) -> (str, str, str) fails { NoChild } {
+    let end = named.rfind("#") ?? named.len()
+    let (text, level) = (named[..end].clone(), if end < named.len() { named[end + 1..].clone() } else { "" })
+    let at = text.find("/") ?? 0
+    if at == 0 || at + 1 == text.len() || (end < named.len() && level.is_empty()) { fail NoChild { why: "Invalid model \"$named\". Use \"providerID/modelID\" or \"providerID/modelID#variant\"." } }
+    let (provider, id) = (text[..at].clone(), text[at + 1..].clone())
+    let (usable, all) = h.state.with { mut s =>
+        let connected = s.providers.any({ p => p.id == provider && !p.key.is_empty() })
+        let listed = s.models.any({ m => m.provider == provider })
+        let there = s.models.any({ m => m.provider == provider && m.id == id })
+        // Those of the same provider, when that is the part that was right.
+        (connected && (there || !listed), ["${m.provider}/${m.id}" for m in s.models if !listed || m.provider == provider])
+    }
+    if usable {
+        let levels = [v.id.clone() for v in h.model(provider, id).variants]
+        if level.is_empty() || level == "default" { return (provider, id, "") }
+        if levels.contains(level) { return (provider, id, level) }
+        fail NoChild { why: if levels.is_empty() { "Model \"$text\" has no variants. Omit the variant." } else { "Variant \"$level\" is not available for \"$text\". Available: ${std.text.join(levels, ", ")}." } }
+    }
+    let more = if all.len() > NAMED_MODELS { ", and ${all.len() - NAMED_MODELS} more" } else { "" }
+    all.truncate(NAMED_MODELS)
+    fail NoChild { why: "Model \"$text\" is not available.${if all.is_empty() { "" } else { " Available: ${std.text.join(all, ", ")}$more" }}" }
+}
+
+// --- What an agent is ---
+
+/// Fails when a session's agent is not in the settings any more: nobody can say what it may do.
+pub fn Hub.check_agent(h: Hub, r: Run, agent: str) needs { std.sys.Fs } fails { Halt } {
+    if agent.is_empty() || h.is_usual(r.place.root, agent) || h.agent_at(r.place.root, agent).is_some() { return }
+    fail Halt.Failed { kind: "agent.not-found", message: "Agent not found: \"$agent\". It is not in the settings any more." }
+}
+
+/// The system prompt for an agent. `usual` is the one for agents without a prompt of their own, which
+/// takes the place of its first part. What it says about the project stays.
+pub fn Hub.agent_prompt(h: Hub, root: str, agent: str, usual: SystemPrompt) -> SystemPrompt needs { std.sys.Fs } {
+    if h.is_usual(root, agent) { return usual.clone() }
+    let own = if h.agent_at(root, agent) is .Some(a) { a.system.trim().clone() } else { "" }
+    if own.is_empty() { usual.clone() } else { SystemPrompt { head: own, rest: usual.rest.clone() } }
+}
+
+/// The steps a turn of this agent may take before it has to stop and report: as many as it needs, which is 0, unless
+/// the settings say `steps`.
+pub fn Hub.most_steps(h: Hub, root: str, agent: str) -> u64 needs { std.sys.Fs } {
+    if h.is_usual(root, agent) { return 0 }
+    if h.agent_at(root, agent) is .Some(a) { a.steps } else { 0 }
+}
+
+/// The model that the settings give to one of this program's own jobs, by the name that OpenCode has for
+/// it. Nothing when they give none, or when it cannot be used.
+pub fn Hub.lent_model(h: Hub, root: str, job: str, stop: std.sync.Atomic<bool>) -> Option<(Provider, str)> needs { Io } {
+    if h.is_usual(root, "build") { return .None }
+    let a = h.agent_at(root, job)?
+    if a.model.is_empty() { return .None }
+    let p = h.provider(a.provider)?
+    if p.key.is_empty() { return .None }
+    let ready: Option<Provider> = (try h.with_login(p, stop)).ok()
+    .Some((h.fitted(ready?, a.model, a.variant), a.model.clone()))
+}
+
+/// The first words of a prompt, as OpenCode's own `run --title ''` names a session.
+priv fn run_title(prompt: str) -> str {
+    let line = std.text.join([w.clone() for w in prompt.replace("\n", " ").split(" ") if !w.is_empty()], " ")
+    if line.len() <= 50 { line } else { "${line[..line.floor_char_boundary(50)]}..." }
+}

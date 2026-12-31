@@ -1,0 +1,796 @@
+namespace engine
+
+// Takes a command line apart, as OpenCode does before it asks for leave: which commands are in it, what
+// "Always allow" saves for each, and which folders it goes to. Nothing is run and nothing is filled in. What
+// cannot be taken apart for certain is said to be odd: it is then asked for as a whole, and refused where
+// some rule forbids a command, because nobody can tell whether that is in it.
+
+/// One command of a line.
+@derive(Eq, Show)
+pub struct ShellPart {
+    /// As it is written, with the variables set for it and where its output goes.
+    pub text: str
+    /// What "Always allow" saves.
+    pub save: str
+    /// Its words without quotes, and whether the first can be read off: it can come from a variable.
+    pub words: Vec<str> = []
+    pub named: bool = true
+}
+
+@derive(Eq, Show)
+pub struct ShellLine {
+    pub parts: Vec<ShellPart> = []
+    /// The folders that a `cd` in it names plainly.
+    pub folders: Vec<str> = []
+    /// Why it cannot be taken apart, in OpenCode's words, or nothing.
+    pub odd: str = ""
+}
+
+/// Why a line cannot be taken apart.
+priv struct Odd { why: str }
+
+/// The longest line that is looked at, and how deep it may be nested.
+priv const LINE_MOST: u64 = 65_536
+priv const LINE_DEEP: u64 = 32
+
+/// A text that follows further down, as after `<<END`.
+priv struct HereText {
+    mark: str
+    /// Whether it stands as it is written, and whether tabs before a line do not count.
+    plain: bool
+    tabs: bool
+    /// The command it belongs to and where that starts, when nothing comes between.
+    part: Option<u64> = .None
+    start: u64 = 0
+}
+
+/// A word as it is written and as the command gets it.
+priv struct Word {
+    start: u64
+    end: u64
+    text: str = ""
+    /// Whether nothing in it is filled in by the shell, but for a pattern of file names.
+    fixed: bool = true
+    /// Whether it sets a variable.
+    sets: bool = false
+}
+
+priv struct Cutter {
+    src: str
+    at: u64 = 0
+    deep: u64 = 0
+    parts: Vec<ShellPart> = []
+    folders: Vec<str> = []
+    below: Vec<HereText> = []
+    /// Letters in quotes that would mean something without them. A value with some can come to life in a sum.
+    marks: u64 = 0
+    value_dollar: bool = false
+    value_open: bool = false
+    value_square: bool = false
+    sums: bool = false
+}
+
+pub fn read_line(line: str) -> ShellLine {
+    if line.len() > LINE_MOST { return ShellLine { odd: "invalid-structure" } }
+    let c = Cutter { src: line.clone() }
+    try {
+        let _ = c.list("")?
+        if !c.below.is_empty() { fail Odd { why: "heredoc" } }
+        // A sum looks up names in a text, and runs what stands in `a[$(…)]` there.
+        if c.sums && c.value_dollar && c.value_open && c.value_square { fail Odd { why: "dynamic-execution" } }
+        ShellLine { parts: std.mem.take(mut c.parts), folders: std.mem.take(mut c.folders) }
+    } catch { Odd { why } => ShellLine { odd: why.clone() } }
+}
+
+// --- Letters ---
+
+priv fn Cutter.byte(c: Cutter, i: u64) -> u8 { if i < c.src.len() { c.src.byte(i) } else { 0 } }
+priv fn Cutter.now(c: Cutter) -> u8 { c.byte(c.at) }
+priv fn Cutter.sees(c: Cutter, text: str) -> bool { c.has_at(c.at, text) }
+/// By its bytes, because the place can be in the middle of a letter.
+priv fn Cutter.has_at(c: Cutter, at: u64, text: str) -> bool {
+    if at + text.len() > c.src.len() { return false }
+    for i in 0..text.len() { if c.src.byte(at + i) != text.byte(i) { return false } }
+    true
+}
+priv fn Cutter.ended(c: Cutter) -> bool { c.at >= c.src.len() }
+
+/// Whether a word ends before the letter at `i`.
+priv fn Cutter.ends_at(c: Cutter, i: u64) -> bool { i >= c.src.len() || c.byte(i) is ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>' }
+
+/// Goes over blanks and over line ends that a `\` takes away.
+priv fn Cutter.blanks(mut c: Cutter) {
+    while !c.ended() {
+        if c.now() is ' ' | '\t' { c.at += 1 } else if c.sees("\\\n") { c.at += 2 } else { return }
+    }
+}
+
+/// Goes over a comment, up to the end of its line.
+priv fn Cutter.comment(mut c: Cutter) { while !c.ended() && c.now() != '\n' { c.at += 1 } }
+
+/// Goes over everything between two commands.
+priv fn Cutter.gaps(mut c: Cutter) fails { Odd } {
+    while true {
+        c.blanks()
+        if c.now() == '\n' && !c.ended() { c.line_end()? } else if c.now() == '#' { c.comment() } else { return }
+    }
+}
+
+/// Goes over the end of a line and the texts that follow it.
+priv fn Cutter.line_end(mut c: Cutter) fails { Odd } {
+    c.at += 1
+    for b in std.mem.take(mut c.below) {
+        let from = c.at
+        let upto = from
+        while true {
+            if c.ended() { fail Odd { why: "heredoc" } }
+            let end = c.src.find_from("\n", c.at) ?? c.src.len()
+            let line = c.src[c.at..end].clone()
+            upto = c.at
+            c.at = std.num.min(end + 1, c.src.len())
+            if b.tabs { line = line[line.skip_bytes(0, { b => b == '\t' })..].clone() }
+            if line == b.mark {
+                if b.part is .Some(i) { c.parts[i].text = c.src[b.start..end].trim().clone() }
+                break
+            }
+            if end == c.src.len() { fail Odd { why: "heredoc" } }
+        }
+        if !b.plain { c.filled(from, upto)? }
+    }
+}
+
+/// Finds the commands in a text that the shell fills in, such as one after `<<END`.
+priv fn Cutter.filled(mut c: Cutter, from: u64, upto: u64) fails { Odd } {
+    let back = c.at
+    let whole = c.src.clone()
+    c.src = whole[..upto].clone()
+    c.at = from
+    let w = Word { start: from, end: from }
+    while !c.ended() { if c.now() == '\\' { c.at = std.num.min(c.at + 2, c.src.len()) } else if c.now() is '$' | '`' { c.dollar(mut w, true)? } else { c.at += 1 } }
+    c.src = whole
+    c.at = back
+}
+
+// --- Lists of commands ---
+
+/// The word at this place when it is one of the shell's own, which end or begin something.
+priv fn Cutter.keyword(c: Cutter) -> str {
+    if c.now() == '}' { return if c.ends_at(c.at + 1) { "}" } else { "" } }
+    let end = c.at
+    while std.text.is_ascii_lower(c.byte(end)) { end += 1 }
+    if end > c.at && c.ends_at(end) { c.src[c.at..end].clone() } else { "" }
+}
+
+/// Reads commands up to one of `ends`, which goes between blanks, and says which it was. That one is not gone over.
+priv fn Cutter.list(mut c: Cutter, ends: str) -> str fails { Odd } {
+    let why = if ends.is_empty() { "invalid-structure" } else if ends == " ) " { "command-substitution" } else { "compound-command" }
+    if c.deep >= LINE_DEEP { fail Odd { why: "command-substitution" } }
+    c.deep += 1
+    let (some, open) = (false, false)
+    while true {
+        c.gaps()?
+        let here = if c.now() == ')' { ")" } else if c.sees(";;") || c.sees(";&") || c.sees(";|") { ";;" } else { c.keyword() }
+        if c.ended() || (!here.is_empty() && ends.contains(" $here ")) {
+            if open || (c.ended() && !ends.is_empty()) || (!some && !ends.is_empty() && !ends.contains(" ;; ")) { fail Odd { why } }
+            c.deep -= 1
+            return here
+        }
+        if here is ")" | ";;" | "}" | "then" | "elif" | "else" | "fi" | "do" | "done" | "esac" { fail Odd { why: "compound-command" } }
+        c.command()?
+        some = true
+        open = false
+        c.blanks()
+        if c.sees("&&") || c.sees("||") || c.sees("|&") { c.at += 2; open = true }
+        else if c.sees("&!") || c.sees("&|") { c.at += 2 }
+        else if c.now() == '|' { c.at += 1; open = true }
+        else if c.now() == '&' || (c.now() == ';' && !(c.byte(c.at + 1) is ';' | '&' | '|')) { c.at += 1 }
+        else if !(c.ended() || c.now() is '\n' | '#' | ')' | ';') { fail Odd { why: "compound-command" } }
+    }
+    ""
+}
+
+priv fn Cutter.take(mut c: Cutter, word: str) fails { Odd } {
+    if !c.sees(word) { fail Odd { why: "compound-command" } }
+    c.at += word.len()
+}
+
+/// Reads the words that a loop goes through, up to the end of that list.
+priv fn Cutter.values(mut c: Cutter) fails { Odd } {
+    while true {
+        c.blanks()
+        if c.ended() || c.now() is ';' | '\n' | '#' { return }
+        if c.ends_at(c.at) { fail Odd { why: "compound-command" } }
+        let _ = c.value()?
+    }
+}
+
+/// Reads a word that a variable gets.
+priv fn Cutter.value(mut c: Cutter) -> Word fails { Odd } {
+    let marks = c.marks
+    let w = c.word(false)?
+    c.note_value(w, marks)
+    w
+}
+
+priv fn Cutter.note_value(mut c: Cutter, w: Word, marks: u64) {
+    // A sum in it is looked at by itself.
+    let raw = c.src[w.start..w.end].clone().replace("$$((", "")
+    let escaped = raw.contains("\\")
+    if c.marks > marks || escaped { c.value_dollar = true }
+    if raw.contains("(") || raw.contains("{") || raw.contains("`") || escaped { c.value_open = true }
+    // What a command prints can hold anything.
+    if raw.contains("[") || raw.contains("$$(") || raw.contains("`") || escaped { c.value_square = true }
+}
+
+/// Reads one command, or one of the shell's own forms with all that is in it.
+priv fn Cutter.command(mut c: Cutter) fails { Odd } {
+    while c.now() == '!' && c.byte(c.at + 1) is ' ' | '\t' | '\n' | '(' { c.at += 1; c.blanks() }
+    if c.sees("((") { c.at += 2; c.sum("))")?; { c.outputs()?; return } }
+    if c.now() == '(' {
+        c.at += 1
+        let _ = c.list(" ) ")?
+        c.at += 1
+        { c.outputs()?; return }
+    }
+    if c.sees("[[") && c.byte(c.at + 2) is ' ' | '\t' | '\n' { c.at += 2; c.compare()?; { c.outputs()?; return } }
+    if c.now() == '{' && c.byte(c.at + 1) is ' ' | '\t' | '\n' {
+        c.at += 1
+        let _ = c.list(" } ")?
+        c.at += 1
+        { c.outputs()?; return }
+    }
+    let word = c.keyword()
+    match word {
+        "if" => {
+            c.at += 2
+            let _ = c.list(" then ")?
+            c.at += 4
+            while true {
+                let end = c.list(" elif else fi ")?
+                c.at += end.len()
+                if end == "fi" { break }
+                if end == "elif" { let _ = c.list(" then ")?; c.at += 4; continue }
+                let _ = c.list(" fi ")?
+                c.at += 2
+                break
+            }
+            { c.outputs()?; return }
+        },
+        "while" | "until" => {
+            c.at += 5
+            let _ = c.list(" do ")?
+            { c.body()?; return }
+        },
+        "for" | "select" => {
+            c.at += word.len()
+            c.blanks()
+            if c.sees("((") { c.at += 2; c.sum("))", true)? } else {
+                let _ = c.word(false)?
+                c.gaps()?
+                if c.keyword() == "in" { c.at += 2; c.values()? }
+            }
+            c.blanks()
+            if c.now() == ';' { c.at += 1 }
+            c.gaps()?
+            { c.body()?; return }
+        },
+        "case" => { c.cases()?; return },
+        "function" => {
+            c.at += 8
+            c.blanks()
+            if !c.names_function() { let _ = c.word(false)? }
+            c.gaps()?
+            if !(c.now() is '{' | '(') { fail Odd { why: "compound-command" } }
+            c.command()?
+            return
+        },
+        "coproc" | "repeat" | "foreach" | "in" | "nocorrect" | "end" => fail Odd { why: "compound-command" },
+        _ => {},
+    }
+    if c.names_function() { c.gaps()?; if !(c.now() is '{' | '(') { fail Odd { why: "compound-command" } }; { c.command()?; return } }
+    c.simple()?
+}
+
+/// Reads what a loop does, from `do` to `done`.
+priv fn Cutter.body(mut c: Cutter) fails { Odd } {
+    c.take("do")?
+    let _ = c.list(" done ")?
+    c.at += 4
+    c.outputs()?
+}
+
+priv fn Cutter.cases(mut c: Cutter) fails { Odd } {
+    c.at += 4
+    c.blanks()
+    let _ = c.word(false)?
+    c.gaps()?
+    c.take("in")?
+    while true {
+        c.gaps()?
+        if c.keyword() == "esac" { c.at += 4; { c.outputs()?; return } }
+        if c.now() == '(' { c.at += 1 }
+        while true {
+            c.blanks()
+            let _ = c.word(false)?
+            c.blanks()
+            let next = c.now()
+            c.at += 1
+            if next == ')' { break }
+            if next != '|' { fail Odd { why: "compound-command" } }
+        }
+        if c.list(" ;; esac ")? == ";;" { c.at += if c.sees(";;&") { 3 } else { 2 } }
+    }
+}
+
+/// Goes over `name()`, when a function is made here.
+priv fn Cutter.names_function(mut c: Cutter) -> bool {
+    let i = c.at
+    while std.text.is_ascii_alnum(c.byte(i)) || c.byte(i) is '_' | '-' | '.' | ':' { i += 1 }
+    if i == c.at { return false }
+    while c.byte(i) is ' ' | '\t' { i += 1 }
+    if c.byte(i) != '(' { return false }
+    i += 1
+    while c.byte(i) is ' ' | '\t' { i += 1 }
+    if c.byte(i) != ')' { return false }
+    c.at = i + 1
+    true
+}
+
+/// Goes over a sum, up to `close`. Only plain ones: what is looked up in them can run something.
+priv fn Cutter.sum(mut c: Cutter, close: str, loops: bool = false) fails { Odd } {
+    c.sums = true
+    let open: u64 = 0
+    let w = Word { start: c.at, end: c.at }
+    c.deep += 1
+    if c.deep >= LINE_DEEP { fail Odd { why: "invalid-structure" } }
+    while !c.ended() {
+        if open == 0 && c.sees(close) { c.at += close.len(); c.deep -= 1; return }
+        let b = c.now()
+        if b == ';' && !loops { fail Odd { why: "invalid-structure" } }
+        if b == '$' { c.dollar(mut w)?; continue }
+        if b is '`' | '\'' | '"' | '\\' | '[' | ']' { fail Odd { why: "dynamic-execution" } }
+        if b == '(' { open += 1 }
+        if b == ')' { if open == 0 { fail Odd { why: "invalid-structure" } }; open -= 1 }
+        c.at += 1
+    }
+    fail Odd { why: "invalid-structure" }
+}
+
+/// Goes over `[[ … ]]`.
+priv fn Cutter.compare(mut c: Cutter) fails { Odd } {
+    while true {
+        c.blanks()
+        if c.ended() { fail Odd { why: "invalid-structure" } }
+        if c.sees("]]") && c.ends_at(c.at + 2) { c.at += 2; return }
+        if c.sees("&&") || c.sees("||") { c.at += 2; continue }
+        if c.now() is '(' | ')' | '\n' || (c.now() is '<' | '>' && c.byte(c.at + 1) != '(') { c.at += 1; continue }
+        if c.now() is ';' | '&' | '|' { fail Odd { why: "invalid-structure" } }
+        let marks = c.marks
+        let w = c.word(false)?
+        if w.text is "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" | "-v" | "-t" { c.sums = true }
+        // What is compared as a number is looked up like in a sum.
+        c.note_value(w, marks)
+    }
+}
+
+// --- Simple commands ---
+
+priv const OUTPUTS: [str; 12] = ["&>>", "&>", "<<<", "<<-", "<<", "<>", "<&", ">&", ">|", ">>", ">", "<"]
+
+/// Where output goes or input comes from, when that is said here: the sign, and where it ends.
+priv fn Cutter.output_sign(c: Cutter) -> Option<(str, u64)> {
+    let i = c.at
+    if c.byte(i) == '{' {
+        while std.text.is_ascii_alnum(c.byte(i + 1)) || c.byte(i + 1) == '_' { i += 1 }
+        if c.byte(i + 1) != '}' { return .None }
+        i += 2
+    } else { while std.text.is_ascii_digit(c.byte(i)) { i += 1 } }
+    if i > c.at && !(c.byte(i) is '<' | '>') { return .None }
+    // `<(…)` is a file with what a command prints, and belongs to a word.
+    if c.byte(i) is '<' | '>' && c.byte(i + 1) == '(' { return .None }
+    for o in OUTPUTS { if c.has_at(i, o) { return .Some((o.clone(), i + o.len())) } }
+    .None
+}
+
+/// Reads one of these. Gives where what "Always allow" saves of it ends, whether it is about a file, and where
+/// all of it ends.
+priv fn Cutter.output(mut c: Cutter, sign: str, end: u64) -> (u64, bool, u64) fails { Odd } {
+    c.at = end
+    let apart = c.now() is ' ' | '\t' | '\n'
+    c.blanks()
+    if c.now() == '#' || (c.ends_at(c.at) && !(c.now() is '<' | '>' && c.byte(c.at + 1) == '(')) { fail Odd { why: "invalid-redirect" } }
+    if sign is "<<" | "<<-" {
+        let from = c.at
+        let w = c.word(false)?
+        let raw = c.src[from..w.end].clone().replace("\\\n", "")
+        // What a mark would come to with something filled in is not for certain.
+        if raw.contains("$$") || raw.contains("`") { fail Odd { why: "invalid-redirect" } }
+        c.below.push(HereText { mark: w.text.clone(), plain: raw.contains("'") || raw.contains("\"") || raw.contains("\\"), tabs: sign == "<<-" })
+        return (if apart { end } else { w.end }, true, w.end)
+    }
+    let w = if sign == "<<<" { c.value()? } else { c.word(false)? }
+    let raw = c.src[w.start..w.end].clone()
+    let digits = raw.skip_bytes(0, { b => std.text.is_ascii_digit(b) })
+    // Another stream of the command, and no file.
+    let number = raw == "-" || (digits > 0 && raw[digits..].clone() is "" | "-")
+    (if apart { end } else { w.end }, !(sign is "<&" | ">&" && number), w.end)
+}
+
+/// Reads where the output of a whole block goes, which is something to allow by itself.
+priv fn Cutter.outputs(mut c: Cutter) fails { Odd } {
+    c.blanks()
+    let mark = c.parts.len()
+    let from = c.at
+    let first: Option<u64> = .None
+    let (last, filed) = (c.at, false)
+    while c.output_sign() is .Some((sign, end)) {
+        let (upto, about, over) = c.output(sign, end)?
+        if first.is_none() { first = .Some(upto) }
+        if about { filed = true }
+        last = over
+        c.blanks()
+    }
+    if first is .Some(upto) && filed { c.put(mark, ShellPart { text: c.src[from..last].trim().clone(), save: "${c.src[from..upto].trim()} *" }) }
+}
+
+priv fn Cutter.put(mut c: Cutter, at: u64, p: ShellPart) { c.parts.insert(at, p.clone()) ?? () }
+
+/// Words of the shell's own that begin a block of commands.
+priv const BLOCK_WORDS: str = " if while until for select case repeat foreach coproc function { [[ "
+
+/// Whether a name belongs to a table in which zsh looks for commands, or that says how it reads the rest.
+priv fn is_shells_own(text: str) -> bool {
+    let name = if text.starts_with("-") { text[(text.find("v") ?? return false) + 1..].clone() } else { text.clone() }
+    if name.starts_with("dis_") { name = name[4..].clone() }
+    let end = name.skip_bytes(0, { b => !(b is '=' | '+' | '[') })
+    name[..end].clone() is "functions" | "aliases" | "galiases" | "saliases" | "commands" | "options" | "NULLCMD" | "READNULLCMD"
+}
+
+/// Those that only say something about variables, and are nothing to ask for.
+priv fn only_declares(word: str) -> bool { word is "declare" | "typeset" | "export" | "readonly" | "local" | "unset" | "unsetenv" }
+/// Those that look up names, or give a value to one.
+priv const BINDERS: str = " declare typeset local export readonly private unset read getln vared getopts mapfile readarray compgen let integer float zparseopts zregexparse zformat zstyle zstat "
+
+priv fn Cutter.simple(mut c: Cutter) fails { Odd } {
+    let mark = c.parts.len()
+    let from = c.at
+    let start: Option<u64> = .None
+    let words: Vec<Word> = []
+    let raws: Vec<str> = []
+    // The words before the first redirect, and where that ends when there is nothing else.
+    let before: Option<u64> = .None
+    let redirect: Option<u64> = .None
+    let (last, set, filed) = (from, false, false)
+    let own_below = c.below.len()
+    while true {
+        c.blanks()
+        if c.ended() { break }
+        if c.output_sign() is .Some((sign, end)) {
+            if start.is_none() { start = .Some(c.at) }
+            if before.is_none() && !words.is_empty() { before = .Some(words.len()) }
+            let (upto, about, over) = c.output(sign, end)?
+            if redirect.is_none() { redirect = .Some(upto) }
+            if about { filed = true }
+            last = over
+            continue
+        }
+        if c.now() is ';' | '&' | '|' | '\n' | ')' || (c.now() == '#') { break }
+        if c.now() == '(' { fail Odd { why: "compound-command" } }
+        let marks = c.marks
+        let lead = words.is_empty()
+        let w = c.word(lead || only_declares(raws[0]))?
+        if start.is_none() { start = .Some(w.start) }
+        last = w.end
+        if w.sets { c.note_value(w, marks); if c.src[w.start..w.end].starts_with("PS4") { fail Odd { why: "dynamic-execution" } } }
+        if (w.sets || (!lead && BINDERS.contains(" ${words[0].text} "))) && is_shells_own(w.text) { fail Odd { why: "dynamic-execution" } }
+        if lead && w.sets { set = true; continue }
+        if !lead && BINDERS.contains(" ${words[0].text} ") { c.note_value(w, marks) }
+        raws.push(c.src[w.start..w.end].clone())
+        words.push(w)
+    }
+    let .Some(at) = start else { fail Odd { why: "invalid-structure" } }
+    if words.is_empty() {
+        if redirect is .Some(upto) && filed { c.put(mark, ShellPart { text: c.src[at..last].trim().clone(), save: "${c.src[at..upto].trim()} *" }) }
+        return
+    }
+    let texts = [w.text.clone() for w in words]
+    if texts[0].is_empty() { fail Odd { why: "invalid-structure" } }
+    // Behind `time`, or behind where the output goes, zsh still takes these for its own words.
+    let first: u64 = if raws[0] == "time" { 1 } else { 0 }
+    while first > 0 && first < raws.len() && (raws[first] == "!" || raws[first].starts_with("-")) { first += 1 }
+    if first < raws.len() && (first > 0 || before == .None && redirect.is_some() || before == .Some(0)) && BLOCK_WORDS.contains(" ${raws[first]} ") { fail Odd { why: "compound-command" } }
+    c.check_builtin(texts)?
+    if !set && redirect.is_none() && only_declares(raws[0]) { return }
+    if c.goes_to(words, raws) { return }
+    let kept = if before is .Some(n) && n < raws.len() { raws.slice(0, n) } else { raws.clone() }
+    c.put(mark, ShellPart { text: c.src[at..last].trim().clone(), save: "${std.text.join(leading_words(kept), " ")} *", words: texts, named: words[0].fixed })
+    // A text further down belongs to the command when nothing comes between.
+    if c.now() == '\n' || c.now() == '#' || c.ended() { for i in own_below..c.below.len() { c.below[i].part = .Some(mark); c.below[i].start = at } }
+}
+
+/// Looks for what changes how the rest of the line is read.
+priv fn Cutter.check_builtin(mut c: Cutter, texts: Vec<str>) fails { Odd } {
+    let i: u64 = 0
+    while i + 1 < texts.len() && (texts[i] is "builtin" | "command" | "noglob" | "exec" | "time" | "-" || (i > 0 && texts[i].starts_with("-"))) { i += 1 }
+    let name = texts[i].clone()
+    let rest = texts.slice(i + 1, texts.len())
+    if name == "alias" && rest.any({ w => w.contains("=") }) { fail Odd { why: "dynamic-execution" } }
+    if name is "emulate" | "setopt" | "unsetopt" | "compgen" { fail Odd { why: "dynamic-execution" } }
+    if name == "set" && rest.any({ w => w.len() > 1 && w.byte(0) is '-' | '+' && (w.contains("o") || w.contains("k")) && !(w is "-o" | "+o" | "-eo" | "-euo" | "-euxo" | "-uo" | "-xeuo") }) { fail Odd { why: "dynamic-execution" } }
+    if BINDERS.contains(" $name ") || (name is "test" | "[" | "printf" | "print" | "wait" && rest.any({ w => w is "-v" | "-t" | "-p" })) { c.sums = true }
+}
+
+// --- Words ---
+
+/// Reads a word. `may_set` is whether it can set a variable here, which may be a list.
+priv fn Cutter.word(mut c: Cutter, may_set: bool) -> Word fails { Odd } {
+    let w = Word { start: c.at, end: c.at }
+    // The name of a variable so far, while that is all there is.
+    let name = may_set
+    let (dot, begun, braces, brace_list) = (false, false, 0u64, false)
+    while !c.ended() {
+        let b = c.now()
+        if b == '\\' {
+            if c.at + 1 >= c.src.len() { fail Odd { why: "unterminated-escape" } }
+            if c.byte(c.at + 1) == '\n' { c.at += 2; continue }
+            let len = std.text.decode_char(c.src, c.at + 1).len
+            w.text.push(c.src[c.at + 1..c.at + 1 + len])
+            c.mark(c.byte(c.at + 1))
+            c.at += 1 + len
+            name = name && w.sets
+            begun = true
+        } else if b == '\'' {
+            c.quoted(mut w)?
+            name = name && w.sets
+            begun = true
+        } else if b == '"' {
+            c.double(mut w)?
+            name = name && w.sets
+            begun = true
+        } else if b is '$' | '`' {
+            c.dollar(mut w)?
+            name = name && w.sets
+            begun = true
+        } else if b is '<' | '>' && c.byte(c.at + 1) == '(' {
+            c.at += 2
+            c.inside(mut w)?
+        } else if b == '(' {
+            if !(w.sets && w.text.ends_with("=") && c.src[w.start..c.at].ends_with("=")) { fail Odd { why: "dynamic-execution" } }
+            c.items()?
+            if !c.ends_at(c.at) { fail Odd { why: "invalid-structure" } }
+        } else if c.ends_at(c.at) { break }
+        else if b < ' ' || b == 0x7F { fail Odd { why: "invalid-structure" } }
+        else {
+            if b == '=' && w.text.is_empty() && c.byte(c.at + 1) == '(' { fail Odd { why: "dynamic-execution" } }
+            if b == '=' && name && !w.sets && is_place(w.text) { w.sets = true; c.sums = true }
+            if b == '=' && name && !w.sets && is_variable((if w.text.ends_with("+") { w.text[..w.text.len() - 1].clone() } else { w.text.clone() })) { w.sets = true }
+            if b == '/' { dot = false; begun = false } else {
+                if !begun && b == '.' { dot = true }
+                if dot && b is '*' | '?' | '[' { w.fixed = false }
+                begun = true
+            }
+            if b == '{' { braces += 1 }
+            if braces > 0 && (b == ',' || c.sees("..")) { brace_list = true }
+            if b == '}' && braces > 0 { braces -= 1; if brace_list { w.fixed = false } }
+            let char = std.text.decode_char(c.src, c.at)
+            // Other blanks look like one that ends the word, and are none.
+            if char.c == 0x85 || char.c == 0xA0 || char.c == 0x3000 || (char.c >= 0x2000 && char.c <= 0x200A) || char.c == 0x2028 || char.c == 0x2029 || char.c == 0xFEFF { fail Odd { why: "invalid-structure" } }
+            w.text.push(c.src[c.at..c.at + char.len])
+            c.at += char.len
+        }
+        w.end = c.at
+    }
+    if w.end == w.start { fail Odd { why: "compound-command" } }
+    w
+}
+
+/// Whether this is a place in a list, such as `a[1]`.
+priv fn is_place(text: str) -> bool {
+    let at = text.find("[") ?? return false
+    text.ends_with("]") && is_variable(text[..at])
+}
+
+/// Counts a letter that would mean something without its quotes.
+priv fn Cutter.mark(mut c: Cutter, b: u8) { if b is '$' | '`' { c.marks += 1 } }
+
+priv fn Cutter.quoted(mut c: Cutter, mut w: Word) fails { Odd } {
+    let end = c.src.find_from("'", c.at + 1) ?? fail Odd { why: "unterminated-quote" }
+    for i in c.at + 1..end { c.mark(c.byte(i)) }
+    w.text.push(c.src[c.at + 1..end])
+    c.at = end + 1
+}
+
+/// Reads `$'…'`. What its signs come to is not worked out, so it is not for certain.
+priv fn Cutter.coded(mut c: Cutter, mut w: Word) fails { Odd } {
+    c.at += 2
+    w.fixed = false
+    c.marks += 1
+    while !c.ended() {
+        if c.sees("\\0") { fail Odd { why: "unsupported-escape" } }
+        if c.now() == '\\' { w.text.push(match c.byte(c.at + 1) { 'n' => "\n", 't' => "\t", '\\' => "\\", '\'' => "'", '"' => "\"", _ => "\\" }); c.at += 2; continue }
+        if c.now() == '\'' { c.at += 1; return }
+        let len = std.text.decode_char(c.src, c.at).len
+        w.text.push(c.src[c.at..c.at + len])
+        c.at += len
+    }
+    fail Odd { why: "unterminated-quote" }
+}
+
+priv fn Cutter.double(mut c: Cutter, mut w: Word) fails { Odd } {
+    c.at += 1
+    while !c.ended() {
+        let b = c.now()
+        if b == '"' { c.at += 1; return }
+        if b is '$' | '`' { c.dollar(mut w, true)?; continue }
+        if b == '\\' && c.byte(c.at + 1) is '$' | '`' | '"' | '\\' | '\n' {
+            if c.byte(c.at + 1) != '\n' { w.text.push(c.src[c.at + 1..c.at + 2]) }
+            c.mark(c.byte(c.at + 1))
+            c.at += 2
+            continue
+        }
+        let len = std.text.decode_char(c.src, c.at).len
+        w.text.push(c.src[c.at..c.at + len])
+        c.at += len
+    }
+    fail Odd { why: "unterminated-quote" }
+}
+
+/// Reads what the shell fills in: a variable, what a command prints, or a sum.
+priv fn Cutter.dollar(mut c: Cutter, mut w: Word, quoted: bool = false) fails { Odd } {
+    let from = c.at
+    if c.now() == '`' { c.backtick(mut w)?; return }
+    let next = c.byte(c.at + 1)
+    if next == '\'' { c.coded(mut w)?; return }
+    if next == '"' { c.at += 1; return }
+    if c.sees("$$\\\n") { fail Odd { why: "dynamic-execution" } }
+    if c.sees("$$((") {
+        c.at += 3
+        w.fixed = false
+        c.sum("))")?
+        w.text.push(c.src[from..c.at])
+        return
+    }
+    if next == '(' { c.at += 2; { c.inside(mut w)?; return } }
+    if next == '[' { c.at += 2; w.fixed = false; c.sum("]")?; w.text.push(c.src[from..c.at]); return }
+    if next == '{' { c.at += 2; w.fixed = false; c.braces(quoted)?; w.text.push(c.src[from..c.at]); return }
+    c.at += 1
+    if std.text.is_ascii_alnum(next) || next is '_' | '@' | '*' | '#' | '?' | '$' | '!' | '-' {
+        w.fixed = false
+        c.at += 1
+        if std.text.is_ascii_alnum(next) || next == '_' { while std.text.is_ascii_alnum(c.now()) || c.now() == '_' { c.at += 1 } }
+        // zsh takes what follows for a place in a list, and works it out like a sum.
+        if c.now() == '[' { c.sums = true }
+    }
+    w.text.push(c.src[from..c.at])
+}
+
+/// Reads the commands up to a `)` whose output is put in here.
+priv fn Cutter.inside(mut c: Cutter, mut w: Word) fails { Odd } {
+    let from = c.at
+    w.fixed = false
+    let waiting = std.mem.take(mut c.below)
+    c.gaps()?
+    if c.now() != ')' { let _ = c.list(" ) ")? }
+    if !c.below.is_empty() || (!waiting.is_empty() && c.src[from..c.at].contains("\n")) { fail Odd { why: "heredoc" } }
+    c.below = waiting
+    c.at += 1
+    w.text.push(c.src[from..c.at])
+}
+
+/// Reads the commands between two backticks, in which a `\` is taken away first.
+priv fn Cutter.backtick(mut c: Cutter, mut w: Word) fails { Odd } {
+    let from = c.at
+    w.fixed = false
+    let said = ""
+    c.at += 1
+    while !c.ended() && c.now() != '`' {
+        if c.now() == '\\' && c.byte(c.at + 1) is '`' | '\\' | '$' | '"' { c.at += 1 }
+        if c.now() == '\n' && !c.below.is_empty() { fail Odd { why: "heredoc" } }
+        let len = std.text.decode_char(c.src, c.at).len
+        said.push(c.src[c.at..c.at + len])
+        c.at += len
+    }
+    if c.ended() { fail Odd { why: "command-substitution" } }
+    c.at += 1
+    let (whole, back, waiting) = (std.mem.replace(mut c.src, said), c.at, std.mem.take(mut c.below))
+    c.at = 0
+    let deep = c.deep
+    c.deep += 1
+    if c.deep >= LINE_DEEP { fail Odd { why: "command-substitution" } }
+    let _ = c.list("")?
+    if !c.below.is_empty() { fail Odd { why: "heredoc" } }
+    c.deep = deep
+    c.src = whole
+    c.at = back
+    c.below = waiting
+    w.text.push(c.src[from..c.at])
+}
+
+/// Reads up to the `}` of `${…}`. In a text in quotes, a `'` is a letter like others.
+priv fn Cutter.braces(mut c: Cutter, quoted: bool) fails { Odd } {
+    // These look a name up that stands in a variable, or run something.
+    if c.now() is '(' | ' ' | '\t' | '\n' | '|' || (c.now() is '!' | '^' | '=' | '~' && c.byte(c.at + 1) != '}') { fail Odd { why: "dynamic-execution" } }
+    let w = Word { start: c.at, end: c.at }
+    c.deep += 1
+    if c.deep >= LINE_DEEP { fail Odd { why: "command-substitution" } }
+    while !c.ended() {
+        let b = c.now()
+        if b == '}' { c.at += 1; c.deep -= 1; return }
+        if b == '[' { c.sums = true }
+        if b == '@' && c.byte(c.at + 1) is 'E' | 'P' { fail Odd { why: "dynamic-execution" } }
+        // From a certain place on, which is a sum.
+        if b == ':' && !(c.byte(c.at + 1) is '-' | '=' | '?' | '+') { c.sums = true }
+        if b == '\\' { c.at += 2 } else if b == '\'' && !quoted { c.quoted(mut w)? } else if b == '"' { c.double(mut w)? } else if b is '$' | '`' { c.dollar(mut w, quoted)? }
+        else if b is '<' | '>' && c.byte(c.at + 1) == '(' { c.at += 2; c.inside(mut w)? }
+        else { c.at += 1 }
+    }
+    fail Odd { why: "command-substitution" }
+}
+
+/// Reads a list of values, as in `a=(b c)`.
+priv fn Cutter.items(mut c: Cutter) fails { Odd } {
+    c.at += 1
+    if !c.below.is_empty() { fail Odd { why: "heredoc" } }
+    while true {
+        c.gaps()?
+        if c.ended() { fail Odd { why: "command-substitution" } }
+        if c.now() == ')' { c.at += 1; return }
+        if c.ends_at(c.at) && !(c.now() is '<' | '>' && c.byte(c.at + 1) == '(') { fail Odd { why: "command-substitution" } }
+        let _ = c.value()?
+    }
+}
+
+// --- Folders ---
+
+/// Whether this is a `cd` whose folders are all known, which is no command to ask for by itself. They are noted.
+priv fn Cutter.goes_to(mut c: Cutter, words: Vec<Word>, raws: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < raws.len() && raws[i] is "builtin" | "command" {
+        let looks = raws[i] == "command"
+        i += 1
+        while i < raws.len() && raws[i].starts_with("-") {
+            if raws[i] == "--" { i += 1; break }
+            // This only asks what `cd` is.
+            if looks && (raws[i].contains("v") || raws[i].contains("V")) { return false }
+            i += 1
+        }
+    }
+    if i >= raws.len() || !(raws[i] is "cd" | "chdir" | "pushd" | "popd") { return false }
+    if raws[i] == "popd" { return false }
+    let (known, count, options) = (true, 0u64, true)
+    for k in i + 1..words.len() {
+        let w = words[k]
+        if options && w.fixed && w.text == "--" { options = false; continue }
+        if options && w.text.starts_with("-") && w.text != "-" { continue }
+        count += 1
+        let to = if w.fixed && w.text != "-" { folder_named(w.text, raws[k].starts_with("~")) } else { Option<str>.None }
+        if to is .Some(x) { c.folders.push(x.clone()) } else { known = false }
+    }
+    i == 0 && count > 0 && known
+}
+
+/// What a folder's name comes to. `~` stays, and is followed later. `None` for the home of somebody else and for
+/// places that only the shell knows.
+priv fn folder_named(text: str, tilde: bool) -> Option<str> {
+    if !tilde || text == "~" || text.starts_with("~/") { return .Some(text.clone()) }
+    if text == "~+" { return .Some(".") }
+    if text.starts_with("~+/") { return .Some(text[3..].clone()) }
+    let end = text.find("/") ?? text.len()
+    let name = text[1..end].clone()
+    if name.is_empty() || !(std.text.is_ascii_alnum(name.byte(0)) || name.byte(0) == '_') || std.text.is_ascii_digit(name.byte(0)) { return .None }
+    .Some("${if name == "root" { "/var/root" } else { "/Users/$name" }}${text[end..]}")
+}
+
+// --- What "Always allow" saves ---
+
+/// Programs whose first argument says what they do, and those with two such words.
+priv const TWO_WORDS: str = " bazel brew bun cargo cdk cf cmake composer consul crictl deno docker eksctl firebase flyctl git go gradle helm heroku hugo ip kind kubectl kustomize make mc minikube mongosh mysql mvn ng npm npx nvm nx openssl pip pipenv pnpm poetry podman psql pulumi python pyenv rake rbenv redis-cli rustup serverless skaffold sls sst swift systemctl terraform tmux turbo ufw vault vercel volta wp yarn "
+priv const THREE_WORDS: str = " aws az doctl gcloud gh sfdx "
+priv const THREE_PAIRS: str = ",bun run,bun x,cargo add,cargo run,consul kv,deno task,docker builder,docker compose,docker container,docker image,docker network,docker volume,eksctl create,git config,git remote,git stash,ip addr,ip link,ip netns,ip route,kind create,kubectl kustomize,kubectl rollout,mc admin,npm exec,npm init,npm run,npm view,opencode api,openssl req,openssl x509,pnpm dlx,pnpm exec,pnpm run,podman container,podman image,pulumi stack,terraform workspace,vault auth,vault kv,yarn dlx,yarn run,"
+
+/// The words that say what a command does: `docker ps -a` is `docker ps`.
+priv fn leading_words(words: Vec<str>) -> Vec<str> {
+    let first = " ${words[0]} "
+    let many: u64 = if words.len() > 1 && THREE_PAIRS.contains(",${words[0]} ${words[1]},") { 3 } else if THREE_WORDS.contains(first) { 3 } else if TWO_WORDS.contains(first) { 2 } else { 1 }
+    words.slice(0, std.num.min(many, words.len()))
+}

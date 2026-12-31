@@ -1,0 +1,230 @@
+namespace engine
+
+// Formatters: programs that put a file in order after a change. They run when the settings say `"formatter": true`, or
+// name some in a table.
+
+/// A formatter. In its command `$FILE` stands for the file.
+@derive(Eq, Show)
+priv struct Formatter {
+    name: str
+    extensions: Vec<str>
+    command: Vec<str> = []
+    env: Vec<(str, str)> = []
+}
+
+/// The most time that one may take.
+priv const FORMATTER_NS: u64 = 60_000_000_000
+
+/// Prettier and Biome know the same languages.
+priv const WEB_FILES: str = ".js .jsx .mjs .cjs .ts .tsx .mts .cts .html .htm .css .scss .sass .less .vue .svelte .json .jsonc .yaml .yml .toml .xml .md .mdx .graphql .gql"
+
+/// Those that OpenCode knows, in its order: the name, the files, what comes after the program's name, and what it takes
+/// for one to run. Nothing means that the program has to be there.
+priv const KNOWN_FORMATTERS: [(str, str, str, str); 26] = [
+    ("gofmt", ".go", "-w $$FILE", ""),
+    ("mix", ".ex .exs .eex .heex .leex .neex .sface", "format $$FILE", ""),
+    ("oxfmt", ".js .jsx .mjs .cjs .ts .tsx .mts .cts", "$$FILE", "npm oxfmt"),
+    ("prettier", WEB_FILES, "--write $$FILE", "npm prettier"),
+    ("biome", WEB_FILES, "format --write $$FILE", "file biome.json biome.jsonc"),
+    ("zig", ".zig .zon", "fmt $$FILE", ""),
+    ("clang-format", ".c .cc .cpp .cxx .c++ .h .hh .hpp .hxx .h++ .ino .C .H", "-i $$FILE", "file .clang-format"),
+    ("ktlint", ".kt .kts", "-F $$FILE", ""),
+    ("ruff", ".py .pyi", "format $$FILE", "ruff"),
+    ("air", ".R", "format $$FILE", "help"),
+    ("uv", ".py .pyi", "format -- $$FILE", "help"),
+    ("rubocop", ".rb .rake .gemspec .ru", "--autocorrect $$FILE", ""),
+    ("standardrb", ".rb .rake .gemspec .ru", "--fix $$FILE", ""),
+    ("htmlbeautifier", ".erb .html.erb", "$$FILE", ""),
+    ("dart", ".dart", "format $$FILE", ""),
+    ("ocamlformat", ".ml .mli", "-i $$FILE", "file .ocamlformat"),
+    ("terraform", ".tf .tfvars", "fmt $$FILE", ""),
+    ("latexindent", ".tex", "-w -s $$FILE", ""),
+    ("gleam", ".gleam", "format $$FILE", ""),
+    ("shfmt", ".sh .bash", "-w $$FILE", ""),
+    ("nixfmt", ".nix", "$$FILE", ""),
+    ("rustfmt", ".rs", "$$FILE", ""),
+    ("pint", ".php", "$$FILE", "composer"),
+    ("ormolu", ".hs", "-i $$FILE", ""),
+    ("cljfmt", ".clj .cljs .cljc .edn", "fix --quiet $$FILE", ""),
+    ("dfmt", ".d", "-i $$FILE", ""),
+]
+
+/// The setting `formatter` after another file said something about it. A word on all of them starts anew, and a table
+/// adds to what is known of each one.
+pub fn formatter_over(before: str, v: std.json.Value) -> str {
+    let old = std.json.Value.parse(before) ?? std.json.Value.Null
+    if !v.is_object() || !old.is_object() { return v.encode() }
+    let (names, fields) = (fields_of(old), ["disabled", "command", "extensions"])
+    for n in fields_of(v) { if !names.contains(n) { names.push(n.clone()) } }
+    let out: Vec<str> = []
+    for n in names {
+        let (a, b) = (old.get(n) ?? std.json.Value.Null, v.get(n) ?? std.json.Value.Null)
+        let said: Vec<str> = []
+        for f in fields {
+            if b.get_view(f) is .Some(x) { said.push("${ocb.quote(f)}:${x.encode()}") } else if a.get_view(f) is .Some(x) { said.push("${ocb.quote(f)}:${x.encode()}") }
+        }
+        let env = pairs_at(a, "environment")
+        for p in pairs_at(b, "environment") { env.retain { e => e.0 != p.0 }; env.push(p.clone()) }
+        if !env.is_empty() { said.push("\"environment\":{${std.text.join(["${ocb.quote(e.0)}:${ocb.quote(e.1)}" for e in env], ",")}}") }
+        out.push("${ocb.quote(n)}:{${std.text.join(said, ",")}}")
+    }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// The formatters for a file, by the setting. Those without a command are among `KNOWN_FORMATTERS`.
+priv fn formatters_for(setting: str, path: str) -> Vec<Formatter> {
+    let v = std.json.Value.parse(setting) ?? return []
+    if !v.is_object() && v.as_bool() != .Some(true) { return [] }
+    let all = [Formatter { name: k.0.clone(), extensions: [x.clone() for x in k.1.split(" ")] } for k in KNOWN_FORMATTERS]
+    if v.is_object() {
+        for name in fields_of(v) {
+            let .Some(said) = v.get_view(name) else { continue }
+            if said.get_view("disabled") is .Some(x) && x.as_bool() == .Some(true) { all.retain { f => f.name != name }; continue }
+            let i = all.find_index({ f => f.name == name }) ?? all.len()
+            if i == all.len() { all.push(Formatter { name: name.clone(), extensions: [] }) }
+            if said.get_view("extensions").is_some() { all[i].extensions = ocb.texts_at(said, "extensions") }
+            all[i].command = ocb.texts_at(said, "command")
+            all[i].env = pairs_at(said, "environment")
+        }
+    }
+    let ending = extension_of(path)
+    all.retain { f => f.extensions.contains(ending) }
+    all
+}
+
+/// What comes after the last dot of a file's name, with the dot. A name that begins with its only dot has none.
+priv fn extension_of(path: str) -> str {
+    let name = leaf_of(path)
+    for back in 1..name.len() { if name.byte(name.len() - back) == '.' { return name[name.len() - back..].clone() } }
+    ""
+}
+
+/// Where files of a name are, from a folder up to the one at the top.
+priv fn files_above(name: str, dir: str, top: str) -> Vec<str> needs { std.sys.Fs } {
+    let (out, at) = (Vec.new<str>(), dir.clone())
+    while true {
+        if std.sys.Fs.exists("$at/$name") ?? false { out.push("$at/$name") }
+        if at == top || at == "/" || at.is_empty() { return out }
+        at = folder_of(at)
+    }
+    out
+}
+
+/// Whether a file with JSON names something in one of these tables.
+priv fn has_entry(file: str, tables: Vec<str>, key: str) -> bool needs { std.sys.Fs } {
+    let v = std.json.Value.parse(std.sys.Fs.read_text(file) ?? return false) ?? return false
+    for t in tables { if v.get_view(t) is .Some(x) { if x.get_view(key).is_some() { return true } } }
+    false
+}
+
+/// A program from a package of npm. OpenCode installs it when it is not there. This does not: it takes the project's own.
+priv fn npm_program(name: str, dir: str, top: str, env: std.sys.EnvMap) -> Option<str> needs { std.sys.Fs } {
+    let own = files_above("node_modules/.bin/$name", dir, top)
+    if own.is_empty() { find_program(name, "", env) } else { .Some(own[0].clone()) }
+}
+
+/// The command of one that OpenCode knows, when it is there and the project is set up for it.
+priv fn Hub.known_command(h: Hub, name: str, dir: str, slot: Option<u64>) -> Option<Vec<str>> needs { Io } {
+    let env = h.setup.env
+    let known = [k.clone() for k in KNOWN_FORMATTERS if k.0 == name]
+    if known.is_empty() { return .None }
+    let k = known[0].clone()
+    let top = project_of(dir).top
+    let asks = [w.clone() for w in k.3.split(" ")]
+    let program: Option<str> = match asks[0] {
+        "npm" => if files_above("package.json", dir, top).any({ f => has_entry(f, ["dependencies", "devDependencies"], name) }) { npm_program(name, dir, top, env) } else { .None },
+        "file" => {
+            if ![w.clone() for w in asks[1..]].any({ w => !files_above(w, dir, top).is_empty() }) { return .None }
+            if name == "biome" { npm_program(name, dir, top, env) } else { find_program(name, "", env) }
+        },
+        "composer" => if files_above("composer.json", dir, top).any({ f => has_entry(f, ["require", "require-dev"], "laravel/pint") }) { .Some("$dir/vendor/bin/pint") } else { .None },
+        "ruff" => if wants_ruff(dir, top) { find_program(name, "", env) } else { .None },
+        _ => find_program(name, "", env),
+    }
+    let out: Vec<str> = [program?]
+    if asks[0] == "help" {
+        // Other programs have the name too, and older ones cannot format.
+        let question: Vec<str> = if name == "uv" { ["format", "--help"] } else { ["--help"] }
+        let (code, said) = h.run_formatter(out[0], question, dir, [], slot)
+        if code != 0 { return .None }
+        let first = said.split("\n")[0].clone()
+        if name == "air" && !(first.contains("R language") && first.contains("formatter")) { return .None }
+    }
+    for w in k.2.split(" ") { out.push(w.clone()) }
+    .Some(out)
+}
+
+/// Whether a project is set up for one of those that OpenCode installs, and it is not there.
+priv fn is_missing_npm(name: str, dir: str, env: std.sys.EnvMap) -> bool needs { std.sys.Fs } {
+    let known = [k.3.clone() for k in KNOWN_FORMATTERS if k.0 == name]
+    let top = project_of(dir).top
+    if known.is_empty() || !(known[0].starts_with("npm ") || name == "biome") { return false }
+    let wanted = if name == "biome" { ["biome.json", "biome.jsonc"].any({ w => !files_above(w, dir, top).is_empty() }) } else { files_above("package.json", dir, top).any({ f => has_entry(f, ["dependencies", "devDependencies"], name) }) }
+    wanted && npm_program(name, dir, top, env).is_none()
+}
+
+/// Tells the person once that a formatter is not there.
+priv fn Hub.miss_formatter(h: Hub, place: Place, name: str) needs { Io, Parts } {
+    if !h.state.with({ mut s => if s.no_formatters.contains(name) { false } else { s.no_formatters.push(name.clone()); true } }) { return }
+    h.emit("formatter.missing", place.root, "", "{\"name\":${ocb.quote(name)}}")
+}
+
+/// Whether a project says that ruff is for it.
+priv fn wants_ruff(dir: str, top: str) -> bool needs { std.sys.Fs } {
+    for name in ["ruff.toml", ".ruff.toml"] { if !files_above(name, dir, top).is_empty() { return true } }
+    for (name, word) in [("pyproject.toml", "ruff"), ("requirements.txt", "ruff"), ("Pipfile", "ruff")] {
+        let found = files_above(name, dir, top)
+        if !found.is_empty() && (std.sys.Fs.read_text(found[0]) ?? "").contains(word) { return true }
+    }
+    false
+}
+
+/// Runs one in the project's folder: how it ended and what it printed. 127 when it could not be started.
+priv fn Hub.run_formatter(h: Hub, program: str, args: Vec<str>, dir: str, more: Vec<(str, str)>, slot: Option<u64>) -> (u64, str) needs { Io } {
+    let done = h.run_beside(program, args, dir, more, FORMATTER_NS, slot) catch { std.sys.IoError { kind, .. } => return (127, kind.message()) }
+    let .Some((end, said)) = done else { return (128, "") }
+    (match end { .Code { code } => code.to_u64(), _ => 128 }, said)
+}
+
+/// Programs that a project brings along and that the setting would have run, each with a SHA-256 of what is in it.
+pub fn planted_formatters(setting: str, root: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let v = std.json.Value.parse(setting) ?? return []
+    if !v.is_object() && v.as_bool() != .Some(true) { return [] }
+    let top = project_of(root).top
+    let paths: Vec<str> = []
+    for k in KNOWN_FORMATTERS {
+        let said = v.get_view(k.0)
+        if said is .Some(x) && (x.get_view("command").is_some() || (x.get_view("disabled") is .Some(d) && d.as_bool() == .Some(true))) { continue }
+        if k.3 == "composer" { paths.push("$root/vendor/bin/${k.0}") } else if k.3.starts_with("npm ") || k.0 == "biome" { paths.append_move(files_above("node_modules/.bin/${k.0}", root, top)) }
+    }
+    if v.is_object() { for name in fields_of(v) { if v.get_view(name) is .Some(x) { let c = ocb.texts_at(x, "command"); if !c.is_empty() && c[0].contains("/") && !c[0].starts_with("/") { paths.push(std.path.normalize("$root/${c[0]}")) } } } }
+    [(p.clone(), hash_of(read_small(p) ?? "")) for p in paths if std.sys.Fs.exists(p) ?? false]
+}
+
+/// What the person is asked about one of these.
+pub fn formatter_words(path: str, root: str) -> str { "run ${if path_within(root, path) { rest_after(path, root.len()) } else { path.clone() }} of this project after a change, because your settings have formatters on" }
+
+/// Whether a program may run: one of the project only when the person has allowed it, if they want to be asked.
+fn Hub.may_format(h: Hub, root: str, program: str) -> bool needs { std.sys.Fs } {
+    if !path_within(project_of(root).top, program) { return true }
+    let s = h.settings_for(root)
+    s.trust == .Off || (s.trust == .Yes && s.wants.any({ c => c.words == formatter_words(program, root) }))
+}
+
+/// Called after a tool has changed a file, while the call still runs. The first formatter that does it is enough.
+pub fn Hub.file_changed(h: Hub, place: Place, path: str, slot: Option<u64> = .None) needs { Io, Parts } {
+    let setting = h.small_for(place.root).formatter
+    if setting.is_empty() || setting == "false" { return }
+    let file = if path.starts_with("/") { path.clone() } else if path.starts_with("~/") { "${place.home}${path[1..]}" } else { std.path.normalize("${place.root}/$path") }
+    for f in formatters_for(setting, file) {
+        let command = if f.command.is_empty() { h.known_command(f.name, place.root, slot) ?? { if is_missing_npm(f.name, place.root, h.setup.env) { h.miss_formatter(place, f.name) }; continue } } else { f.command.clone() }
+        let program = command[0].replace("$$FILE", file)
+        let args = [a.replace("$$FILE", file) for a in command[1..]]
+        // A name without a folder is looked for as a shell does it.
+        let there = find_program(program, place.root, h.setup.env) ?? { h.miss_formatter(place, f.name); continue }
+        if !(std.sys.Fs.exists(there) ?? false) { h.miss_formatter(place, f.name); continue }
+        if !h.may_format(place.root, there) { continue }
+        let (code, _) = h.run_formatter(there, args, place.root, f.env, slot)
+        if code == 0 { return }
+    }
+}

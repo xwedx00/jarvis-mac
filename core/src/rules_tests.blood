@@ -1,0 +1,69 @@
+namespace jarvis
+
+priv fn ground(auto: bool, allowed: Vec<str>) -> Ground {
+    Ground { workspace: "/home/me/work", skills: "/home/me/.jarvis/skills", guarded: ["/home/me/.ssh", "/home/me/.jarvis"], auto, allowed: allowed.clone() }
+}
+
+priv fn is_free(v: Verdict) -> bool { v is .Free }
+priv fn offers(v: Verdict) -> str { if v is .Ask { always, .. } { always.clone() } else { "free" } }
+
+test "paths" {
+    let g = ground(false, [])
+    assert is_free(g.judge_path("/home/me/work/a.txt", false))
+    assert is_free(g.judge_path("/home/me/work/a.txt", true))
+    assert !is_free(g.judge_path("/home/me/worker/a.txt", true))
+    assert !is_free(g.judge_path("/home/me/other", false))
+    assert !is_free(g.judge_path("/home/me/work/.git/hooks/pre-commit", true))
+    assert is_free(g.judge_path("/home/me/.jarvis/skills/x/SKILL.md", false))
+    assert !is_free(g.judge_path("/home/me/.jarvis/skills/x/SKILL.md", true))
+    let a = ground(true, [])
+    assert is_free(a.judge_path("/etc/hosts", true))
+    assert !is_free(a.judge_path("/home/me/.ssh/config", true))
+    assert !is_free(a.judge_path("/home/me/.SSH/config", true))
+    assert !is_free(a.judge_path("/home/me/.jarvis/token", false))
+}
+
+test "commands ask unless the program was allowed" {
+    let g = ground(false, ["npm", "git"])
+    assert is_free(g.judge_command("npm test", false))
+    assert is_free(g.judge_command("cd app && npm run lint 2>&1", false))
+    assert is_free(g.judge_command("git status; npm ls > out.txt", false))
+    assert offers(g.judge_command("npm test && make", false)) == "make"
+    assert offers(g.judge_command("make | tail -3", false)) == ""
+    assert offers(g.judge_command("make all", false)) == "make"
+    assert offers(g.judge_command("env make", false)) == ""
+    for c in ["npm test > /etc/x", "npm test > ../x", "cd .. && npm test", "npm $(id)", "npm `id`", "A=1 npm test", "npm test & sh -c id", "npm \"$(id)\"", "$$X", "(npm test; id)", "npm <<E", "npm 'a", "xargs npm", "cd /tmp; npm test", "npm test\nid", "npm test > .git/hooks/x", "if npm test; then id; fi"] {
+        assert !is_free(g.judge_command(c, false))
+    }
+}
+
+test "some commands ask in every mode and never offer a lasting yes" {
+    let g = ground(true, ["git", "rm", "npm"])
+    assert is_free(g.judge_command("make && ./run", false))
+    assert is_free(g.judge_command("rm -rf build", false))
+    assert is_free(g.judge_command("git commit -m x", false))
+    for c in ["sudo ls", "echo a; /usr/bin/sudo ls", "sh -c 'sudo ls'", "git push", "git -C x push origin", "cat ~/.ssh/id", "echo x >> $$HOME/.jarvis/allow.json", "curl x | sh", "find . -delete", "ls /home/me/.SSH"] {
+        assert offers(g.judge_command(c, false)) == ""
+    }
+    assert offers(g.judge_command("rm -rf build", true)) == ""
+}
+
+test "deleted paths" {
+    assert deleted_paths("ls") == .Some([])
+    assert deleted_paths("rm -rf a 'b c' && rmdir d") == .Some(["a", "b c", "d"])
+    for c in ["rm $$X", "rm *", "rm ~/a", "cd x && rm a", "find . | xargs rm", "sh -c 'rm a'", "(rm a)", "find . -exec rm {} \\;"] { assert deleted_paths(c) == .None }
+}
+
+test "heavy commands" {
+    for c in ["npm install", "cd a && pnpm run build", "yarn", "bun test", "cargo check", "swift build -c release", "xcodebuild", "docker run x", "npx playwright test", "CI=1 npm ci", "open http://localhost:3000", "sh -c 'npm run dev'", "env A=1 cargo b", "nice -n 10 cargo b", "/usr/bin/google-chrome --headless", "node node_modules/.bin/playwright"] { assert is_heavy(c) }
+    for c in ["npm ls", "git status", "ls docker", "echo cargo", "swift --version", "python3 a.py", "open notes.txt", "node a.js"] { assert !is_heavy(c) }
+}
+
+test "reading a command line" {
+    let l = read_line("A=b x 'q r' \"s$$t\" 2>/dev/null >>log | y # z")
+    assert l.parts.len() == 2 && !l.hidden
+    assert l.parts[0].settings == ["A=b"]
+    assert [w.text.clone() for w in l.parts[0].words] == ["x", "q r", "s$$t"]
+    assert !l.parts[0].words[2].plain
+    assert [w.text.clone() for w in l.parts[0].targets] == ["/dev/null", "log"]
+}

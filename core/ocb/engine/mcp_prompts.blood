@@ -1,0 +1,87 @@
+namespace engine
+
+// Prompts of MCP servers: they are commands named `server:prompt`, as in OpenCode.
+
+/// A prompt that a server has.
+@derive(Eq, Show)
+pub struct McpPrompt {
+    /// What the person types behind the slash, and what the server calls it.
+    pub name: str
+    pub own_name: str
+    pub about: str = ""
+    /// What goes with it, in this order, and whether it cannot do without.
+    pub takes: Vec<(str, bool)> = []
+}
+
+/// The most prompts of a server that are listed.
+priv const MOST_PROMPTS: u64 = 1_000
+
+/// A prompt as a server lists it.
+priv fn read_prompt(server: str, v: std.json.Value) -> Option<McpPrompt> {
+    let own_name = ocb.text_at(v, "name")
+    if own_name.is_empty() { return .None }
+    let takes: Vec<(str, bool)> = []
+    if v.get_view("arguments") is .Some(list) { for i in 0..(if list.is_array() { list.len() } else { 0 }) { if list.at_view(i) is .Some(a) { takes.push((ocb.text_at(a, "name"), ocb.flag_at(a, "required"))) } } }
+    .Some(McpPrompt { name: "${sent_name_of(server)}:${sent_name_of(own_name)}", own_name, about: ocb.text_at(v, "description"), takes })
+}
+
+/// Lists the prompts of a server. When that fails there are none: its tools work all the same.
+pub fn Hub.take_prompts(h: Hub, name: str, slot: u64) needs { Io, Parts } {
+    let ms = if h.server_def(name) is .Some(d) { d.list_ms } else { 0 }
+    let found: Vec<McpPrompt> = []
+    let cursor = ""
+    for _ in 0..MCP_PAGES {
+        let got = h.ask_patiently(name, "prompts/list", if cursor.is_empty() { "{}" } else { "{\"cursor\":${ocb.quote(cursor)}}" }, slot, or_else(ms, MCP_LIST_MS))
+        let v = std.json.Value.parse(got.ok() ?? "") ?? std.json.Value.Null
+        if v.get_view("prompts") is .Some(list) { for i in 0..(if list.is_array() { list.len() } else { 0 }) { if list.at_view(i) is .Some(p) && read_prompt(name, p) is .Some(x) { found.push(x) } } }
+        let next = ocb.text_at(v, "nextCursor")
+        if next.is_empty() || next == cursor || found.len() >= MOST_PROMPTS { break }
+        cursor = next
+    }
+    let changed = false
+    h.on_server(name) { mut x => changed = x.prompts != found; x.prompts = found.clone() }
+    if changed { h.emit("command.updated", h.setup.place.root, "", "{}") }
+}
+
+/// The prompts of all servers that are connected, each with its server.
+pub fn Hub.mcp_prompts(h: Hub) -> Vec<(str, McpPrompt)> {
+    h.state.with { mut s =>
+        let out: Vec<(str, McpPrompt)> = []
+        for x in s.servers.list { if x.on && !x.gone { for p in x.prompts { out.push((x.def.name.clone(), p.clone())) } } }
+        out
+    }
+}
+
+/// What a server is asked for a prompt with these arguments, or why that makes no sense.
+priv fn prompt_call(p: McpPrompt, input: str) -> Result<str, str> {
+    let words = arguments_in(input)
+    let missing = [p.takes[i].0.clone() for i in 0..p.takes.len() if p.takes[i].1 && i >= words.len()]
+    if !missing.is_empty() { return .Err("/${p.name} needs ${std.text.join(missing, ", ")}. Usage: /${p.name} ${std.text.join([if t.1 { "<${t.0}>" } else { "[${t.0}]" } for t in p.takes], " ")}") }
+    // What was left out is not sent as nothing.
+    let given = ["${ocb.quote(p.takes[i].0)}:${ocb.quote(words[i])}" for i in 0..std.num.min(words.len(), p.takes.len())]
+    .Ok("{\"name\":${ocb.quote(p.own_name)},\"arguments\":{${std.text.join(given, ",")}}}")
+}
+
+/// The words of a prompt. Pictures and the like have none.
+priv fn prompt_words(v: std.json.Value) -> str {
+    let out: Vec<str> = []
+    if v.get_view("messages") is .Some(list) { for i in 0..(if list.is_array() { list.len() } else { 0 }) {
+        let .Some(m) = list.at_view(i) else { continue }
+        let .Some(c) = m.get_view("content") else { continue }
+        out.push(match ocb.text_at(c, "type") { "text" => ocb.text_at(c, "text"), "resource" => if c.get_view("resource") is .Some(x) { ocb.text_at(x, "text") } else { "" }, _ => "" })
+    } }
+    std.text.join(out, "\n").trim().clone()
+}
+
+/// Gives a session the prompt of a server.
+fn Hub.use_mcp_prompt(h: Hub, server: str, p: McpPrompt, info: SessionInfo, body: std.json.Value, mut todo: Vec<Job>) needs { Io, Parts } fails { Refusal } {
+    let call = prompt_call(p, ocb.text_at(body, "text"))
+    if call is .Err(why) { fail not_done(p.name, why) }
+    let what = "MCP prompt $server:${p.own_name}"
+    let .Some(slot) = h.partner_slot(mcp_owner(server)) else { fail not_done(p.name, "$what failed: MCP server \"$server\" is not connected") }
+    let ms = if h.server_def(server) is .Some(d) { d.list_ms } else { 0 }
+    let got = h.ask_patiently(server, "prompts/get", call.ok() ?? "{}", slot, or_else(ms, MCP_LIST_MS))
+    if got is .Err(e) { fail not_done(p.name, "$what failed: ${e.text}") }
+    let said = Saved { text: prompt_words(std.json.Value.parse(got.ok() ?? "") ?? std.json.Value.Null), ..h.read_prompt(info, body)? }
+    let _ = h.prompt(info, said, ocb.text_at(body, "delivery") == "queue", mut todo)?
+}

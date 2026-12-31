@@ -1,0 +1,336 @@
+namespace engine
+
+// What the parts of the engine agree on. The engine replaces OpenCode's server: it calls the
+// model, runs tools, asks for permission and saves sessions. The screen talks to it with the same
+// paths, replies and events as OpenCode's own server, so it works with either.
+
+/// How a provider's API is spoken.
+@derive(Copy, Eq, Show)
+pub enum Wire { OpenAi, Anthropic, Responses }
+
+pub struct Provider {
+    pub id: str
+    pub name: str
+    /// Up to and including the version, such as `https://api.openai.com/v1`.
+    pub base: str
+    pub wire: Wire
+    /// The environment variables that may hold the key, first match first.
+    pub env: Vec<str>
+    /// Empty when the person has not connected the provider. Never logged, shown or saved with a session.
+    pub key: str = ""
+    /// The account it can be used with instead of a key, and what the settings say about it.
+    pub account: Account = Account {}
+    pub more: Extras = Extras {}
+}
+
+@derive(Eq, Show)
+pub struct ModelInfo {
+    pub id: str
+    pub provider: str
+    pub name: str
+    pub context: u64 = 0
+    pub output: u64 = 0
+    /// Whether it takes pictures, and whether it takes PDFs.
+    pub sees: bool = false
+    pub reads_pdf: bool = false
+    /// The most that can be sent, when that is less than the context.
+    pub input_limit: u64 = 0
+    /// How hard it can be told to think, and what its tokens cost, the usual price first.
+    pub variants: Vec<Variant> = []
+    pub prices: Vec<Price> = []
+    /// Whether it costs nothing, when that is known.
+    pub free: bool = false
+    /// When it came out, in milliseconds, and which models it belongs to, such as `claude-haiku`.
+    pub released: u64 = 0
+    pub family: str = ""
+    /// What goes along with each of its requests: a JSON object with `model`, the name that the provider knows it by,
+    /// `headers` and `body`. Empty for most.
+    pub request: str = ""
+}
+
+/// A thinking level of a model.
+@derive(Eq, Show)
+pub struct Variant {
+    pub id: str
+    /// What it adds to a request: a JSON object. Empty when `level_body` knows it by the name.
+    pub body: str = ""
+}
+
+/// What one token costs, in trillionths of a dollar: a million of them for 1 $$ are a millionth each. Holds for
+/// requests with more than `above` tokens.
+@derive(Copy, Eq, Show)
+pub struct Price { pub above: u64 = 0, pub input: u64 = 0, pub output: u64 = 0, pub read: u64 = 0, pub write: u64 = 0 }
+
+/// A file or picture that belongs to a message. What is in it is kept in the data directory, never in
+/// memory: see `blobs.blood`.
+@derive(Eq, Show)
+pub struct Attached {
+    /// The SHA-256 of what is in it, which is also the name it is kept under.
+    pub hash: str
+    /// Such as `image/png`. A text is `text/plain`, and the names in a folder are `application/x-directory`.
+    pub mime: str
+    pub name: str = ""
+    pub size: u64 = 0
+    /// Where it was read, as a `file:` address, or empty when it was pasted.
+    pub from: str = ""
+    /// The words in the prompt that stand for it, and which bytes of the prompt they are.
+    pub mention: str = ""
+    pub start: u64 = 0
+    pub end: u64 = 0
+}
+
+/// A piece of a conversation as models see it.
+@derive(Eq, Show)
+pub enum Block {
+    Text { text: str }
+    /// `signature` is Anthropic's, and must go back unchanged.
+    Thought { text: str, signature: str }
+    /// `args` is the JSON object the model wrote.
+    Call { id: str, name: str, args: str }
+    Result { id: str, text: str, failed: bool, files: Vec<Attached> = [] }
+    File { file: Attached }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Speaker {
+    User
+    Model
+    /// This program, about what has changed since the system prompt. Each API has a place of its own for that.
+    System
+}
+
+@derive(Eq, Show)
+pub struct Turn { pub who: Speaker, pub blocks: Vec<Block> }
+
+pub struct ToolSpec {
+    pub name: str
+    pub about: str
+    /// A JSON Schema object.
+    pub schema: str
+}
+
+pub struct ModelCall {
+    pub model: str
+    pub system: str
+    /// How much of `system` is the same in every project, for the cache of the provider. 0 when that is not known.
+    pub head: u64 = 0
+    pub turns: Vec<Turn>
+    pub tools: Vec<ToolSpec>
+    pub max_output: u64 = 0
+    /// The engine's data directory, where attached files are kept.
+    pub data: str = ""
+    /// Headers that plugins add.
+    pub headers: Vec<(str, str)> = []
+    /// The thinking level, or nothing for the model's usual one.
+    pub variant: str = ""
+    /// The session by which providers find what they have cached: this one, or the one it came from.
+    pub session: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct Tokens {
+    /// Input tokens that did not come from the cache.
+    pub input: u64 = 0
+    pub output: u64 = 0
+    pub reasoning: u64 = 0
+    pub cache_read: u64 = 0
+    pub cache_write: u64 = 0
+    /// What the provider says it charged, in trillionths of a dollar. Only a reply that has just come has it.
+    pub charged: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Finish { Stop, ToolCalls, Length, Filtered, Unknown }
+
+/// What a model's reply is made of, in the order it arrives.
+@derive(Eq, Show)
+pub enum Delta {
+    Text { text: str }
+    Thought { text: str }
+    Signature { text: str }
+    /// Under which name the thoughts that follow came.
+    ThoughtName { name: str }
+    /// Arguments of several calls can be interleaved, so each piece names its call.
+    CallStart { id: str, name: str }
+    CallArgs { id: str, json: str }
+    Usage { tokens: Tokens }
+    Finish { reason: Finish }
+}
+
+@derive(Eq, Show)
+pub struct ModelError {
+    /// 0 when there was no HTTP reply.
+    pub status: u16 = 0
+    /// Safe to show: never holds the key.
+    pub message: str
+    pub retry_after_ms: u64 = 0
+    /// Whether trying again may help: rate limits, overload, dropped connections.
+    pub again: bool = false
+    /// What the provider said, when that was no reply.
+    pub body: str = ""
+}
+
+/// Where a session works. `home` and `data` come from the environment once, at the start: reading
+/// the environment from a background task is not thread-safe, and Blood refuses it.
+pub struct Place {
+    /// The project directory, resolved.
+    pub root: str
+    pub home: str
+    /// The engine's own data directory.
+    pub data: str
+    pub room: Room = Room {}
+}
+
+/// What must be allowed before a tool runs. An empty `action` needs nothing.
+@derive(Eq, Show)
+pub struct Gate {
+    pub action: str = ""
+    /// What the person is shown: the whole command, or the paths.
+    pub resources: Vec<str> = []
+    /// The patterns "Allow always" would save.
+    pub save: Vec<str> = []
+    /// A JSON object. For edits it holds `files`, each with `file`, `patch`, `additions` and `deletions`.
+    pub metadata: str = "{}"
+    /// Those of the resources that need leave, each with all its names.
+    pub open: Vec<Vec<str>> = []
+    /// What has to be asked after this.
+    pub then: Vec<Gate> = []
+    /// Where the paths of the call led when it was judged. The tool goes nowhere else.
+    pub paths: Vec<str> = []
+    /// Whether the file must not be read, so that nothing of it is told.
+    pub unread: bool = false
+    /// The rules, when they forbid to read some files, for a tool that looks into many.
+    pub hides: Vec<Rule> = []
+}
+
+/// How a tool call ended.
+@derive(Eq, Show)
+pub struct Outcome {
+    /// What the model reads.
+    pub text: str
+    pub metadata: str = "{}"
+    pub failed: bool = false
+    pub files: Vec<Attached> = []
+    /// What `text` ends with that the tool did not print, such as the exit code.
+    pub note: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum CallState { Running, Done, Failed }
+
+@derive(Eq, Show)
+pub enum Piece {
+    Text { text: str }
+    /// When it began and ended is only known since that is kept.
+    Thought { text: str, signature: str, began: u64 = 0, ended: u64 = 0 }
+    /// `ran` and `ended` are when it began to run and when it was over, or 0 when nobody noted that. `fault` is OpenCode's
+    /// name for how it failed, when that is not the usual one.
+    Tool { id: str, name: str, args: str, state: CallState, text: str, metadata: str, error: str, files: Vec<Attached> = [], ran: u64 = 0, ended: u64 = 0, fault: str = "" }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SavedKind {
+    User
+    Assistant
+    Compaction
+    /// Something the model is told that no person typed, such as what a subagent found. OpenCode calls
+    /// it synthetic.
+    Report
+    /// A command the person ran: see `Ran`.
+    Shell
+    /// A skill that was put in: its instructions are in `text`, its name in `about`.
+    Skill
+    /// The end of a run. Nobody sees it, and models are not told.
+    Idle
+}
+
+/// A message as it is saved. A compaction's `text` stands for everything before it.
+@derive(Eq, Show)
+pub struct Saved {
+    pub id: str
+    pub kind: SavedKind
+    pub text: str = ""
+    /// What a report is about, in a few words for the person.
+    pub about: str = ""
+    pub files: Vec<Attached> = []
+    pub agent: str = ""
+    pub provider: str = ""
+    pub model: str = ""
+    pub pieces: Vec<Piece> = []
+    pub created: u64 = 0
+    pub completed: u64 = 0
+    pub tokens: Tokens = Tokens {}
+    pub finish: Finish = .Unknown
+    pub error: str = ""
+    /// The thinking level of the model, or nothing for its usual one.
+    pub variant: str = ""
+    /// What it cost, in trillionths of a dollar.
+    pub cost: u64 = 0
+    /// When the first token of a reply came, and when its last one had.
+    pub first_token: u64 = 0
+    pub streamed: u64 = 0
+    /// The project's files before a step and after it, as trees of `snapshots.blood`, and which ones it changed.
+    pub tree_before: str = ""
+    pub tree_after: str = ""
+    pub changed: Vec<str> = []
+    /// What made it when no person did, such as the ID of a goal. For a skill its ID, and for the end of a run
+    /// how it ended: `succeeded`, `failed` or `interrupted`. See `is_only_cost` for others of that kind.
+    pub note: str = ""
+    /// The command of a `Shell`. What it printed is in `text`.
+    pub ran: Option<Ran> = .None
+    /// Said to the model before a prompt, as a report of its own once that is delivered.
+    pub before: str = ""
+}
+
+/// A command that the person ran themselves.
+@derive(Eq, Show)
+pub struct Ran {
+    /// Its ID, `sh_…`.
+    pub shell: str
+    pub command: str
+    /// `running`, `exited`, `timeout` or `killed`.
+    pub status: str = "running"
+    pub exit: Option<u64> = .None
+    /// The file with all it printed.
+    pub path: str = ""
+}
+
+@derive(Eq, Show)
+pub struct SessionInfo {
+    pub id: str
+    pub directory: str
+    pub title: str = ""
+    pub agent: str = "build"
+    pub provider: str = ""
+    pub model: str = ""
+    pub created: u64 = 0
+    pub updated: u64 = 0
+    /// The session this one was started by, for a subagent's.
+    pub parent: str = ""
+    /// `Project.id` of its folder, or nothing for one from before that was kept.
+    pub project: str = ""
+    /// The thinking level of its model, or nothing for the usual one.
+    pub variant: str = ""
+    /// When it was put away, or 0.
+    pub archived: u64 = 0
+    /// The session it is a copy of, and the program it came from when that was not ocb.
+    pub fork: str = ""
+    pub origin: str = ""
+    /// Prompts that are taken back for now, and the goal it works for: JSON objects as OpenCode's API has them.
+    pub revert: str = ""
+    pub goal: str = ""
+}
+
+pub struct Session {
+    pub info: SessionInfo
+    pub messages: Vec<Saved>
+    /// What it used beside its messages, for some that were undone, and what of theirs another session paid for.
+    pub more: Used = Used {}
+    pub less: Used = Used {}
+}
+
+/// Services background tasks may use.
+pub bundle Io = { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.tasks.Tasks }
+
+/// The session whose requests start like those of this one: the one that began it or that it is a copy of.
+pub fn SessionInfo.affinity(s: SessionInfo) -> str { if !s.parent.is_empty() { s.parent.clone() } else if !s.fork.is_empty() { s.fork.clone() } else { s.id.clone() } }

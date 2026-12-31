@@ -1,0 +1,83 @@
+namespace engine
+
+// A conversation as OpenCode's `context` hook has it, and back. A tool's results are messages of their
+// own there. What cannot be made again from words alone, a file or a signature, goes along as a mark.
+
+priv fn part_json(b: Block, names: Map<str, str>) -> str {
+    match b {
+        .Text { text } => "{\"type\":\"text\",\"text\":${ocb.quote(text)}}",
+        .Thought { text, signature } => "{\"type\":\"reasoning\",\"text\":${ocb.quote(text)},\"providerMetadata\":{\"ocb\":{\"signature\":${ocb.quote(signature)}}}}",
+        .Call { id, name, args } => "{\"type\":\"tool-call\",\"id\":${ocb.quote(id)},\"name\":${ocb.quote(name)},\"input\":${object_or_empty(args)}}",
+        .Result { id, text, failed, files } => "{\"type\":\"tool-result\",\"id\":${ocb.quote(id)},\"name\":${ocb.quote(names.lookup(id) ?? "")},\"result\":{\"type\":\"${if failed { "error" } else { "text" }}\",\"value\":${ocb.quote(text)}},\"providerMetadata\":{\"ocb\":{\"files\":${list_json([f.hash.clone() for f in files])}}}}",
+        .File { file } => "{\"type\":\"media\",\"media\":\"media:${file.hash}\",\"mediaType\":${ocb.quote(file.mime)},\"filename\":${ocb.quote(file.label())}}",
+    }
+}
+
+/// The conversation as a list of messages.
+pub fn turns_json(turns: Vec<Turn>) -> str {
+    let names: Map<str, str> = Map.new()
+    for t in turns { for b in t.blocks { if b is .Call { id, name, .. } { names.insert(id.clone(), name.clone()) } } }
+    let out: Vec<str> = []
+    for t in turns {
+        let results = [part_json(b, names) for b in t.blocks if b is .Result { .. }]
+        let others = [part_json(b, names) for b in t.blocks if !(b is .Result { .. })]
+        if !results.is_empty() { out.push("{\"role\":\"tool\",\"content\":[${std.text.join(results, ",")}]}") }
+        if !others.is_empty() { out.push("{\"role\":\"${match t.who { .Model => "assistant", .User => "user", .System => "system" }}\",\"content\":[${std.text.join(others, ",")}]}") }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// Every file a conversation holds, once.
+priv fn files_of_turns(turns: Vec<Turn>) -> Vec<Attached> {
+    let out: Vec<Attached> = []
+    for t in turns { for b in t.blocks {
+        let found: Vec<Attached> = if b is .File { file } { [file.clone()] } else if b is .Result { files, .. } { files.clone() } else { [] }
+        for f in found { if !out.any({ x => x.hash == f.hash }) { out.push(f.clone()) } }
+    } }
+    out
+}
+
+/// What the program that runs the plugins put beside a part.
+priv fn own_mark(p: std.json.Value) -> Option<std.json.Value> {
+    let m = p.get_view("providerMetadata")?
+    let own = m.get_view("ocb")?
+    .Some(own.to_owned())
+}
+
+priv fn block_of(p: std.json.Value, files: Vec<Attached>) -> Option<Block> {
+    match ocb.text_at(p, "type") {
+        "text" => .Some(.Text { text: ocb.text_at(p, "text") }),
+        "reasoning" => .Some(.Thought { text: ocb.text_at(p, "text"), signature: if own_mark(p) is .Some(m) { ocb.text_at(m, "signature") } else { "" } }),
+        "tool-call" => .Some(.Call { id: ocb.text_at(p, "id"), name: ocb.text_at(p, "name"), args: if p.get_view("input") is .Some(x) { object_or_empty(x.encode()) } else { "{}" } }),
+        "tool-result" => {
+            let r = p.get_view("result")?
+            let text = if r.get_view("value") is .Some(x) { x.as_str() ?? x.encode() } else { r.as_str() ?? r.encode() }
+            let hashes: Vec<str> = if own_mark(p) is .Some(m) { ocb.texts_at(m, "files") } else { [] }
+            .Some(.Result { id: ocb.text_at(p, "id"), text, failed: ocb.text_at(r, "type") == "error", files: [f.clone() for f in files if hashes.contains(f.hash)] })
+        },
+        "media" => {
+            let hash = ocb.text_at(p, "media").replace("media:", "")
+            for f in files { if f.hash == hash { return .Some(.File { file: f.clone() }) } }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// The conversation that a hook made of `before`.
+pub fn turns_of(list: std.json.Value, before: Vec<Turn>) -> Vec<Turn> {
+    let files = files_of_turns(before)
+    let out: Vec<Turn> = []
+    for i in 0..list.len() {
+        let .Some(m) = list.at_view(i) else { continue }
+        let who: Speaker = match ocb.text_at(m, "role") { "assistant" => .Model, "system" => .System, _ => .User }
+        let blocks: Vec<Block> = []
+        if m.get_view("content") is .Some(c) {
+            if c.is_str() { blocks.push(.Text { text: c.as_str() ?? "" }) }
+            for k in 0..(if c.is_array() { c.len() } else { 0 }) { if c.at_view(k) is .Some(p) { if block_of(p, files) is .Some(b) { blocks.push(b) } } }
+        }
+        if blocks.is_empty() { continue }
+        out.push(Turn { who, blocks })
+    }
+    out
+}

@@ -1,0 +1,354 @@
+namespace engine
+
+// The tool that changes files by a patch in the form that OpenAI's models were taught. It takes the place of `edit` and
+// `write` for them. The reading of patches follows OpenCode's step by step, down to what it says when one is wrong.
+
+const PATCH: str = "patch"
+const PATCH_ABOUT: str = "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\nIt is important to remember:\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n"
+const PATCH_SCHEMA: str = r#"{"type":"object","properties":{"patchText":{"type":"string","description":"The full patch text describing add, update, and delete operations"}},"required":["patchText"],"additionalProperties":false}"#
+
+/// A run of lines to be replaced. `context` is a line before them that says which place is meant.
+@derive(Eq, Show)
+pub struct Chunk { old: Vec<str> = [], new: Vec<str> = [], context: str = "", at_end: bool = false }
+
+/// What a patch does to one file.
+@derive(Eq, Show)
+pub enum FilePatch {
+    Add { path: str, text: str }
+    Delete { path: str }
+    Update { path: str, to: str, chunks: Vec<Chunk> }
+}
+
+/// Why a patch cannot be used.
+pub struct BadPatch { text: str }
+
+// --- Reading a patch ---
+
+priv fn bad_hunk(line: u64, why: str) -> BadPatch { BadPatch { text: "Invalid hunk at line $line: $why" } }
+priv fn odd_line(line: str) -> str { "Unexpected line found in update hunk: '$line'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)" }
+priv fn is_word(s: str) -> bool { for c in std.bytes.of_str(s) { if !(is_letter(c) || (c >= '0' && c <= '9') || c == '_') { return false } }; true }
+priv fn is_header(line: str) -> bool { line == "*** End Patch" || line.starts_with("*** Add File: ") || line.starts_with("*** Delete File: ") || line.starts_with("*** Update File: ") }
+
+/// Takes away the shell command that some models wrap a patch in.
+priv fn without_heredoc(text: str) -> str {
+    let t = if text.starts_with("cat") { text[3..].trim_start().clone() } else { text.clone() }
+    if !t.starts_with("<<") { return text.clone() }
+    let first = t.find("\n") ?? return text.clone()
+    let word = t[2..first].trim().clone()
+    for quote in ["'", "\""] { if word.len() > 2 && word.starts_with(quote) && word.ends_with(quote) { word = word[1..word.len() - 1].clone() } }
+    if word.is_empty() || !is_word(word) { return text.clone() }
+    let body = t[first + 1..].trim_end().clone()
+    if body.ends_with("\n$word") { body[..body.len() - word.len() - 1].clone() } else { text.clone() }
+}
+
+pub fn read_patch(text: str) -> Vec<FilePatch> fails { BadPatch } {
+    let clean = without_heredoc(text.trim().clone())
+    let lines: Vec<str> = [if l.ends_with("\r") { l[..l.len() - 1].clone() } else { l.clone() } for l in clean.split("\n")]
+    if lines[0].trim() != "*** Begin Patch" { fail BadPatch { text: "The first line of the patch must be '*** Begin Patch'" } }
+    let end = lines.len() - 1
+    if end == 0 || lines[end].trim() != "*** End Patch" { fail BadPatch { text: "The last line of the patch must be '*** End Patch'" } }
+    let out: Vec<FilePatch> = []
+    let at: u64 = 1
+    while at < end {
+        let line = lines[at].trim().clone()
+        if at == 1 && line.starts_with("*** Environment ID:") && !line[19..].trim().is_empty() { at += 1; continue }
+        if line.starts_with("*** Add File: ") {
+            let path = line[14..].trim().clone()
+            let body = ""
+            at += 1
+            while at < end && !is_header(lines[at].trim()) {
+                if !lines[at].starts_with("+") { fail bad_hunk(at + 1, "Invalid Add File line for '$path': expected a line starting with '+', got '${lines[at].trim()}'") }
+                body.push("${lines[at][1..]}\n")
+                at += 1
+            }
+            out.push(.Add { path, text: body })
+        } else if line.starts_with("*** Delete File: ") {
+            let path = line[17..].trim().clone()
+            at += 1
+            if at < end && !is_header(lines[at].trim()) {
+                let next = lines[at].trim().clone()
+                fail bad_hunk(at + 1, if next.starts_with("*** ") { no_header(next) } else { "Unexpected line after Delete File '$path': '$next'. Delete hunks do not contain body lines" })
+            }
+            out.push(.Delete { path })
+        } else if line.starts_with("*** Update File: ") {
+            let path = line[17..].trim().clone()
+            let first = at
+            at += 1
+            while lines[at].trim_end() == "*** End of File" { at += 1 }
+            let to = ""
+            let next = lines[at].trim_end().clone()
+            if next == "*** Move to:" || next.starts_with("*** Move to: ") {
+                to = next[12..].trim().clone()
+                if to.is_empty() { fail bad_hunk(at + 1, "Move destination for '$path' must not be empty") }
+                at += 1
+            }
+            let (chunks, after) = read_chunks(lines, at, end, path, first)?
+            out.push(.Update { path, to, chunks })
+            at = after
+        } else { fail bad_hunk(at + 1, no_header(line)) }
+    }
+    out
+}
+
+priv fn no_header(line: str) -> str { "'$line' is not a valid hunk header. Valid hunk headers: '*** Add File: {path}', '*** Delete File: {path}', '*** Update File: {path}'" }
+
+priv fn Chunk.is_blank(c: Chunk) -> bool { c.old.is_empty() && c.new.is_empty() }
+
+/// Reads the changes of one file, from line `from` on. `first` is the line that names it.
+priv fn read_chunks(lines: Vec<str>, from: u64, end: u64, path: str, first: u64) -> (Vec<Chunk>, u64) fails { BadPatch } {
+    let out: Vec<Chunk> = []
+    let at = from
+    let ended = false
+    while at < end {
+        let raw = lines[at].clone()
+        let line = raw.trim_end().clone()
+        let marks = line == "@@" || line.starts_with("@@ ")
+        let n = out.len()
+        if ended {
+            if line.is_empty() { at += 1; continue }
+            if marks { ended = false } else if is_header(line) { break } else { fail bad_hunk(at + 1, "Expected update hunk to start with a @@ context marker, got: '$raw'") }
+        }
+        if line == "*** End of File" {
+            if n > 0 && out[n - 1].is_blank() { fail bad_hunk(at + 1, "Update hunk does not contain any lines") }
+            if n > 0 { out[n - 1].at_end = true; ended = true }
+            at += 1
+            continue
+        }
+        if is_header(line) { break }
+        if marks {
+            if n > 0 && out[n - 1].is_blank() { fail bad_hunk(at + 1, odd_line(raw)) }
+            out.push(Chunk { context: if line == "@@" { "" } else { line[3..].clone() } })
+            at += 1
+            continue
+        }
+        if n == 0 { out.push(Chunk {}); n = 1 }
+        if raw.is_empty() { out[n - 1].old.push(""); out[n - 1].new.push("") }
+        else if raw.starts_with(" ") { out[n - 1].old.push(raw[1..].clone()); out[n - 1].new.push(raw[1..].clone()) }
+        else if raw.starts_with("-") { out[n - 1].old.push(raw[1..].clone()) }
+        else if raw.starts_with("+") { out[n - 1].new.push(raw[1..].clone()) }
+        else { fail bad_hunk(at + 1, if out[n - 1].is_blank() { odd_line(raw) } else { "Expected update hunk to start with a @@ context marker, got: '$raw'" }) }
+        at += 1
+    }
+    if out.is_empty() { fail bad_hunk(first + 1, "Update file hunk for path '$path' is empty") }
+    if out[out.len() - 1].is_blank() {
+        let line = lines[at].trim().clone()
+        fail bad_hunk(at + 1, if line == "*** End Patch" { "Update hunk does not contain any lines" } else { odd_line(line) })
+    }
+    (out, at)
+}
+
+// --- Finding the place ---
+
+/// Letters with a sign above or below, written as two characters and then as one.
+priv const COMPOSED: str = "A\u{300}À A\u{301}Á A\u{302}Â A\u{303}Ã A\u{308}Ä A\u{30a}Å C\u{327}Ç E\u{300}È E\u{301}É E\u{302}Ê E\u{308}Ë I\u{300}Ì I\u{301}Í I\u{302}Î I\u{308}Ï N\u{303}Ñ O\u{300}Ò O\u{301}Ó O\u{302}Ô O\u{303}Õ O\u{308}Ö U\u{300}Ù U\u{301}Ú U\u{302}Û U\u{308}Ü Y\u{301}Ý a\u{300}à a\u{301}á a\u{302}â a\u{303}ã a\u{308}ä a\u{30a}å c\u{327}ç e\u{300}è e\u{301}é e\u{302}ê e\u{308}ë i\u{300}ì i\u{301}í i\u{302}î i\u{308}ï n\u{303}ñ o\u{300}ò o\u{301}ó o\u{302}ô o\u{303}õ o\u{308}ö u\u{300}ù u\u{301}ú u\u{302}û u\u{308}ü y\u{301}ý y\u{308}ÿ A\u{304}Ā a\u{304}ā A\u{306}Ă a\u{306}ă A\u{328}Ą a\u{328}ą C\u{301}Ć c\u{301}ć C\u{302}Ĉ c\u{302}ĉ C\u{307}Ċ c\u{307}ċ C\u{30c}Č c\u{30c}č D\u{30c}Ď d\u{30c}ď E\u{304}Ē e\u{304}ē E\u{306}Ĕ e\u{306}ĕ E\u{307}Ė e\u{307}ė E\u{328}Ę e\u{328}ę E\u{30c}Ě e\u{30c}ě G\u{302}Ĝ g\u{302}ĝ G\u{306}Ğ g\u{306}ğ G\u{307}Ġ g\u{307}ġ G\u{327}Ģ g\u{327}ģ H\u{302}Ĥ h\u{302}ĥ I\u{303}Ĩ i\u{303}ĩ I\u{304}Ī i\u{304}ī I\u{306}Ĭ i\u{306}ĭ I\u{328}Į i\u{328}į I\u{307}İ J\u{302}Ĵ j\u{302}ĵ K\u{327}Ķ k\u{327}ķ L\u{301}Ĺ l\u{301}ĺ L\u{327}Ļ l\u{327}ļ L\u{30c}Ľ l\u{30c}ľ N\u{301}Ń n\u{301}ń N\u{327}Ņ n\u{327}ņ N\u{30c}Ň n\u{30c}ň O\u{304}Ō o\u{304}ō O\u{306}Ŏ o\u{306}ŏ O\u{30b}Ő o\u{30b}ő R\u{301}Ŕ r\u{301}ŕ R\u{327}Ŗ r\u{327}ŗ R\u{30c}Ř r\u{30c}ř S\u{301}Ś s\u{301}ś S\u{302}Ŝ s\u{302}ŝ S\u{327}Ş s\u{327}ş S\u{30c}Š s\u{30c}š T\u{327}Ţ t\u{327}ţ T\u{30c}Ť t\u{30c}ť U\u{303}Ũ u\u{303}ũ U\u{304}Ū u\u{304}ū U\u{306}Ŭ u\u{306}ŭ U\u{30a}Ů u\u{30a}ů U\u{30b}Ű u\u{30b}ű U\u{328}Ų u\u{328}ų W\u{302}Ŵ w\u{302}ŵ Y\u{302}Ŷ y\u{302}ŷ Y\u{308}Ÿ Z\u{301}Ź z\u{301}ź Z\u{307}Ż z\u{307}ż Z\u{30c}Ž z\u{30c}ž O\u{31b}Ơ o\u{31b}ơ U\u{31b}Ư u\u{31b}ư A\u{30c}Ǎ a\u{30c}ǎ I\u{30c}Ǐ i\u{30c}ǐ O\u{30c}Ǒ o\u{30c}ǒ U\u{30c}Ǔ u\u{30c}ǔ Æ\u{304}Ǣ æ\u{304}ǣ G\u{30c}Ǧ g\u{30c}ǧ K\u{30c}Ǩ k\u{30c}ǩ O\u{328}Ǫ o\u{328}ǫ Ʒ\u{30c}Ǯ ʒ\u{30c}ǯ j\u{30c}ǰ G\u{301}Ǵ g\u{301}ǵ N\u{300}Ǹ n\u{300}ǹ Æ\u{301}Ǽ æ\u{301}ǽ Ø\u{301}Ǿ ø\u{301}ǿ A\u{30f}Ȁ a\u{30f}ȁ A\u{311}Ȃ a\u{311}ȃ E\u{30f}Ȅ e\u{30f}ȅ E\u{311}Ȇ e\u{311}ȇ I\u{30f}Ȉ i\u{30f}ȉ I\u{311}Ȋ i\u{311}ȋ O\u{30f}Ȍ o\u{30f}ȍ O\u{311}Ȏ o\u{311}ȏ R\u{30f}Ȑ r\u{30f}ȑ R\u{311}Ȓ r\u{311}ȓ U\u{30f}Ȕ u\u{30f}ȕ U\u{311}Ȗ u\u{311}ȗ S\u{326}Ș s\u{326}ș T\u{326}Ț t\u{326}ț H\u{30c}Ȟ h\u{30c}ȟ A\u{307}Ȧ a\u{307}ȧ E\u{327}Ȩ e\u{327}ȩ O\u{307}Ȯ o\u{307}ȯ Y\u{304}Ȳ y\u{304}ȳ"
+
+/// A line with its look-alikes made the same: letters written in two ways, and typographic quotes, dashes and spaces.
+priv fn alike(line: str) -> str {
+    let out = line.trim().clone()
+    let plain = true
+    for c in std.bytes.of_str(out) { if c >= 128 { plain = false } }
+    if plain { return out }
+    if out.contains("\u{300}") || out.contains("\u{301}") || out.contains("\u{302}") || out.contains("\u{303}") || out.contains("\u{308}") || out.contains("\u{30a}") || out.contains("\u{30c}") || out.contains("\u{327}") {
+        for p in COMPOSED.split(" ") {
+            let one = [c for c in p.chars()]
+            if one.len() == 3 { out = out.replace("${std.text.from_scalar(one[0])}${std.text.from_scalar(one[1])}", std.text.from_scalar(one[2])) }
+        }
+    }
+    for (to, many) in [("'", "\u{2018}\u{2019}\u{201a}\u{201b}"), ("\"", "\u{201c}\u{201d}\u{201e}\u{201f}"), ("-", "\u{2010}\u{2011}\u{2012}\u{2013}\u{2014}\u{2015}\u{2212}"), (" ", "\u{a0}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{202f}\u{205f}\u{3000}")] {
+        for c in many.chars() { out = out.replace(std.text.from_scalar(c), to) }
+    }
+    out
+}
+
+/// Whether two lines are the same: exactly, but for blanks at the end, but for blanks at both ends, or as `alike` has them.
+priv fn is_same_line(a: str, b: str, how: u64) -> bool {
+    match how { 0 => a == b, 1 => a.trim_end() == b.trim_end(), 2 => a.trim() == b.trim(), _ => alike(a) == alike(b) }
+}
+
+/// Where some lines stand in a file, from line `from` on: the first place that fits exactly, or else more loosely.
+priv fn find_lines(lines: Vec<str>, wanted: Vec<str>, from: u64, at_end: bool) -> Option<u64> {
+    let (n, m) = (lines.len(), wanted.len())
+    if m == 0 || m > n { return .None }
+    let first = if at_end { n - m } else { from }
+    if first < from { return .None }
+    for how in 0..4 {
+        // Looking for look-alikes is slow, so both are made alike only once.
+        let (here, there) = if how == 3 { ([alike(l) for l in lines], [alike(l) for l in wanted]) } else { (Vec.new<str>(), Vec.new<str>()) }
+        for i in first..n - m + 1 {
+            let same = for k in 0..m { if !(if how == 3 { here[i + k] == there[k] } else { is_same_line(lines[i + k], wanted[k], how) }) { break false } } else { true }
+            if same { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// What a file says after its changes. It always ends in a line break then, as in OpenCode.
+pub fn patched(path: str, chunks: Vec<Chunk>, text: str) -> str fails { BadPatch } {
+    let lines: Vec<str> = [l.clone() for l in text.split("\n")]
+    if lines[lines.len() - 1].is_empty() { let _ = lines.pop() ?? "" }
+    // Where, how many lines go, and which ones come: in the order of the places.
+    let changes: Vec<(u64, u64, Vec<str>)> = []
+    let from: u64 = 0
+    for c in chunks {
+        if !c.context.is_empty() {
+            let .Some(i) = find_lines(lines, [c.context.clone()], from, false) else { fail BadPatch { text: "Failed to find context '${c.context}' in $path" } }
+            from = i + 1
+        }
+        if c.old.is_empty() { changes.push((lines.len(), 0, c.new.clone())); continue }
+        let (old, new) = (c.old.clone(), c.new.clone())
+        let place = find_lines(lines, old, from, c.at_end)
+        // The last empty line may only stand for the end of the file.
+        if place.is_none() && old[old.len() - 1].is_empty() {
+            let _ = old.pop() ?? ""
+            if !new.is_empty() && new[new.len() - 1].is_empty() { let _ = new.pop() ?? "" }
+            place = find_lines(lines, old, from, c.at_end)
+        }
+        let .Some(i) = place else {
+            if !c.old.any({ l => !l.is_empty() }) { fail BadPatch { text: "Failed to find ${if c.old.len() == 1 { "an expected blank line" } else { "${c.old.len()} consecutive blank lines" }} in $path" } }
+            fail BadPatch { text: "Failed to find expected lines in $path:\n${std.text.join(c.old, "\n")}" }
+        }
+        changes.push((i, old.len(), new))
+        from = i + old.len()
+    }
+    changes.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<str> = []
+    let at: u64 = 0
+    for (i, gone, new) in changes {
+        while at < i { out.push(lines[at].clone()); at += 1 }
+        out.append_cloned(new)
+        at += gone
+    }
+    while at < lines.len() { out.push(lines[at].clone()); at += 1 }
+    "${std.text.join(out, "\n")}\n"
+}
+
+// --- Doing it ---
+
+/// The change of one file, worked out before anything is written.
+priv struct Planned {
+    p: ToolPath
+    /// Where a file that is moved goes.
+    to: Option<ToolPath> = .None
+    before: Option<Original>
+    /// The new bytes, or nothing for a file that goes away.
+    after: Option<std.bytes.Bytes>
+    change: FileChange
+    /// Whether the patch said that the file is new.
+    adds: bool = false
+}
+
+/// The files that a patch names. None for one that cannot be read, which changes nothing.
+pub fn patch_files(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in read_patch(text) ?? return [] {
+        match x { .Add { path, .. } => out.push(path.clone()), .Delete { path } => out.push(path.clone()), .Update { path, to, .. } => { out.push(path.clone()); if !to.is_empty() { out.push(to.clone()) } } }
+    }
+    out
+}
+
+/// What a patch wants to do, for the rules.
+pub fn patch_wants(args: std.json.Value, place: Place) -> Vec<Want> needs { std.sys.Fs } {
+    let out: Vec<Want> = []
+    for f in patch_files(arg_text(args, "patchText") ?? return []) { for w in path_wants("edit", locate_path(f, place) ?? continue, place) { if !out.contains(w) { out.push(w.clone()) } } }
+    out
+}
+
+/// Where the files of a patch lead, which it is held to.
+pub fn patch_gate(args: std.json.Value, place: Place) -> Gate needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    for f in patch_files(arg_text(args, "patchText") ?? "") { paths.push((locate_path(f, place) ?? continue).real.clone()) }
+    Gate { paths }
+}
+
+/// The letter for what was done to a file. One that is written over counts as added, as in OpenCode.
+priv fn Planned.letter(x: Planned) -> str { if x.adds || x.change.status == "added" { "A" } else if x.change.status == "deleted" { "D" } else { "M" } }
+
+priv fn wrong_patch(why: str) -> ToolFault { ToolFault { text: "patch verification failed: $why" } }
+
+/// What a file holds once the parts of the patch before this one are done. The outer `None` is for one that they do not
+/// touch, the inner one for one they take away.
+priv fn after_plans(plans: Vec<Planned>, real: str) -> Option<Option<Original>> {
+    let i = plans.len()
+    while i > 0 {
+        i -= 1
+        let x = plans[i]
+        let now: Option<Original> = if x.after is .Some(b) { .Some(Original { bytes: b.clone(), mode: if x.before is .Some(o) { o.mode } else { 0o644 } }) } else { .None }
+        if x.to is .Some(t) { if t.real == real { return .Some(now) }; if x.p.real == real { return .Some(.None) } } else if x.p.real == real { return .Some(now) }
+    }
+    .None
+}
+
+priv fn plan_patch(hunks: Vec<FilePatch>, place: Place, given: Option<Gate>) -> Vec<Planned> needs { std.sys.Fs } fails { ToolFault } {
+    let plans: Vec<Planned> = []
+    for x in hunks {
+        let path = match x { .Add { path, .. } => path.clone(), .Delete { path } => path.clone(), .Update { path, .. } => path.clone() }
+        let p = enter_path(path, .Edit, place, given)?
+        let before = if after_plans(plans, p.real) is .Some(o) { o.clone() } else { read_original(p, place) catch { ToolFault { text, .. } => fail wrong_patch("Failed to read ${p.shown}: $text"), std.sys.IoError { kind, .. } => fail wrong_patch("Failed to read ${p.shown}: ${kind.message()}") } }
+        match x {
+            .Add { text, .. } => {
+                let bytes = std.bytes.Bytes.new()
+                bytes.push_str(text)
+                plans.push(Planned { change: write_change(p, before, bytes), p, before, after: .Some(bytes), adds: true })
+            },
+            .Delete { .. } => {
+                let .Some(old) = before else { fail wrong_patch("Failed to delete ${p.shown}: file does not exist") }
+                plans.push(Planned { change: file_change(p.shown, after_bom(old.bytes.view_of()), [], "deleted"), p, before: .Some(old), after: .None })
+            },
+            .Update { to, chunks, .. } => {
+                let .Some(old) = before else { fail wrong_patch("Failed to read file to update ${p.real}: file does not exist") }
+                let source = after_bom(old.bytes.view_of())
+                if !std.bytes.is_valid_utf8(source) { fail wrong_patch("Failed to read file to update ${p.real}: file is not valid UTF-8") }
+                let text = patched(path, chunks, std.text.from_utf8_lossy(source)) catch { BadPatch { text: why } => fail wrong_patch(why) }
+                let bytes = std.bytes.Bytes.new()
+                if has_bom(old.bytes.view_of()) { bytes.push_bytes(BOM) }
+                bytes.push_str(text)
+                let goal: Option<ToolPath> = if to.is_empty() { .None } else { .Some(enter_path(to, .Edit, place, given)?) }
+                if goal is .Some(g) && g.real == p.real { goal = .None }
+                let shown = if goal is .Some(g) { g.shown.clone() } else { p.shown.clone() }
+                plans.push(Planned { change: file_change(shown, source, std.bytes.of_str(text), "modified"), p, to: goal, before: .Some(old), after: .Some(bytes) })
+            },
+        }
+    }
+    plans
+}
+
+/// Puts one change on disk.
+priv fn Planned.carry_out(x: Planned, place: Place) needs { std.sys.Fs } fails { ToolFault, std.sys.IoError } {
+    if x.to is .Some(t) {
+        // A file that is there already is written over, as in OpenCode.
+        let there = read_original(t, place)?
+        if x.after is .Some(b) { replace_file(t, place, there, b.view_of())? }
+        remove_named(x.p, place)?
+        return
+    }
+    if x.after is .Some(b) { replace_file(x.p, place, x.before, b.view_of())? } else { remove_named(x.p, place)? }
+}
+
+/// Takes a file away. Of a link only the link goes.
+priv fn remove_named(p: ToolPath, place: Place) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = if p.asked.starts_with("/") { p.asked.clone() } else if p.asked.starts_with("~/") { "${place.home}${p.asked[1..]}" } else { "${place.root}/${p.asked}" }
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(full)
+    let is_link = if st is .Some(s) { s.kind is .Symlink } else { false }
+    std.sys.Fs.remove(if is_link { full } else { p.real })?
+}
+
+/// Applies a patch, all of it or nothing as long as nothing goes wrong on the disk. Gives the files that were written, too.
+pub fn run_patch(args: std.json.Value, place: Place, given: Option<Gate> = .None) -> (Outcome, Vec<str>) needs { std.sys.Fs } fails { ToolFault } {
+    let text = need_text(args, PATCH, "patchText")?
+    if text.is_empty() { fail ToolFault { text: "patchText is required" } }
+    let hunks = read_patch(text) catch { BadPatch { text: why } => fail wrong_patch(why) }
+    if hunks.is_empty() { fail ToolFault { text: "patch rejected: empty patch" } }
+    let plans = plan_patch(hunks, place, given)?
+    let done: Vec<str> = []
+    let written: Vec<str> = []
+    for x in plans {
+        let name = if x.to is .Some(t) { t.shown.clone() } else { x.p.shown.clone() }
+        let why = ""
+        try { x.carry_out(place)? } catch { ToolFault { text: t, .. } => { why = t }, std.sys.IoError { kind, .. } => { why = kind.message().clone() } }
+        if !why.is_empty() { fail ToolFault { text: "Failed to ${if x.after.is_none() { "delete" } else { "write" }} $name: $why${if done.is_empty() { "" } else { ". Completed before failure: ${std.text.join(done, ", ")}" }}" } }
+        done.push(name.clone())
+        if x.after.is_some() { written.push(name) }
+    }
+    let list = std.text.join(["${x.letter()} ${x.change.file}" for x in plans], "\n")
+    (Outcome { text: "Success. Updated the following files:\n$list", metadata: "{\"files\":[${std.text.join([x.change.json() for x in plans], ",")}],\"truncated\":false}" }, written)
+}

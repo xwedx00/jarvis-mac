@@ -1,0 +1,189 @@
+namespace jarvis
+
+// Reads a shell command only as far as the questions about it need: which programs it starts, with which words, and
+// where it writes. What it can't be sure about it says so, and then the user is asked.
+
+@derive(Eq, Show)
+pub struct Word {
+    pub text: str
+    /// Whether the shell takes the text as it stands: no variables, patterns or `~`.
+    pub plain: bool = true
+    pub quoted: bool = false
+}
+
+/// The words of one program start.
+@derive(Eq, Show)
+pub struct Simple {
+    pub words: Vec<Word> = []
+    /// `NAME=value` before the program.
+    pub settings: Vec<str> = []
+    /// Files that it writes or appends to.
+    pub targets: Vec<Word> = []
+}
+
+pub struct Line {
+    pub parts: Vec<Simple> = []
+    /// Whether something in it runs commands that aren't in `parts`, or it isn't complete.
+    pub hidden: bool = false
+}
+
+priv fn is_reserved(p: str) -> bool { p is "if" | "then" | "else" | "elif" | "fi" | "for" | "while" | "until" | "do" | "done" | "case" | "esac" | "in" | "function" | "{" | "}" | "!" }
+
+/// The name of a program without its folder.
+pub fn leaf(path: str) -> str { path[(if (try path.rfind("/")).ok() is .Some(i) { i + 1 } else { 0 })..].clone() }
+
+pub fn Simple.program(s: Simple) -> str { if s.words.is_empty() { "" } else { s.words[0].text.clone() } }
+
+pub fn read_line(command: str) -> Line {
+    let line = Line {}
+    let now = Simple {}
+    let word = Word { text: "" }
+    let open = false
+    let into_target = false
+    let n = command.len()
+    let i: u64 = 0
+    let bytes = std.bytes.Bytes.new()
+    while i <= n {
+        let c: u8 = if i < n { command.byte(i) } else { '\n' }
+        let ends = c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '&' || c == '|' || c == '<' || c == '>' || c == '(' || c == ')'
+        if ends && open {
+            word.text = std.text.from_utf8_lossy(bytes)
+            let done = std.mem.replace(mut word, Word { text: "" })
+            bytes.clear()
+            open = false
+            if into_target { now.targets.push(done); into_target = false }
+            else if now.words.is_empty() && !done.quoted && is_reserved(done.text) { line.hidden = true }
+            else if now.words.is_empty() && is_setting(done.text) { now.settings.push(done.text.clone()) }
+            else { now.words.push(done) }
+        }
+        if c == '\'' {
+            let end = (try command.find_from("'", i + 1)).ok()
+            open = true
+            word.quoted = true
+            if end is .Some(e) { bytes.push_str(command[i + 1..e]); i = e + 1 } else { line.hidden = true; i = n }
+            continue
+        }
+        if c == '"' {
+            open = true
+            word.quoted = true
+            i += 1
+            while i < n && command.byte(i) != '"' {
+                let d = command.byte(i)
+                if d == '`' || (d == '$' && i + 1 < n && command.byte(i + 1) == '(') { line.hidden = true }
+                if d == '$' || d == '`' { word.plain = false }
+                if d == '\\' && i + 1 < n { i += 1 }
+                bytes.push_byte(command.byte(i))
+                i += 1
+            }
+            if i >= n { line.hidden = true }
+            i += 1
+            continue
+        }
+        if c == '\\' && i + 1 < n {
+            if command.byte(i + 1) != '\n' { open = true; bytes.push_byte(command.byte(i + 1)) }
+            i += 2
+            continue
+        }
+        if c == '#' && !open {
+            while i < n && command.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if c == '>' {
+            // `2>&1` and `>&2` only join streams.
+            if i + 1 < n && command.byte(i + 1) == '&' {
+                i += 2
+                while i < n && (std.text.is_ascii_digit(command.byte(i)) || command.byte(i) == '-') { i += 1 }
+                drop_number(mut now)
+                continue
+            }
+            if i + 1 < n && (command.byte(i + 1) == '>' || command.byte(i + 1) == '|') { i += 1 }
+            drop_number(mut now)
+            into_target = true
+        } else if c == '<' {
+            // Here-documents and `<(...)` hold more than this reads.
+            if i + 1 < n && (command.byte(i + 1) == '<' || command.byte(i + 1) == '(') { line.hidden = true }
+        } else if c == '(' || c == ')' || c == '`' { line.hidden = true }
+        if c == '\n' || c == ';' || c == '&' || c == '|' || c == '(' || c == ')' {
+            if into_target { line.hidden = true; into_target = false }
+            let done = std.mem.replace(mut now, Simple {})
+            if !done.words.is_empty() || !done.settings.is_empty() || !done.targets.is_empty() { line.parts.push(done) }
+        } else if !ends {
+            open = true
+            if c == '$' || c == '*' || c == '?' || c == '[' || c == '~' || c == '{' || c == '`' { word.plain = false }
+            if c == '$' && i + 1 < n && command.byte(i + 1) == '(' { line.hidden = true }
+            bytes.push_byte(c)
+        }
+        i += 1
+    }
+    line
+}
+
+/// Takes back the number before `>`: `2>` isn't an argument.
+priv fn drop_number(mut s: Simple) {
+    let n = s.words.len()
+    if n == 0 { return }
+    let w = s.words[n - 1].text.clone()
+    if w == "1" || w == "2" { s.words.truncate(n - 1) }
+}
+
+priv fn is_number(w: str) -> bool {
+    for i in 0..w.len() { if !std.text.is_ascii_digit(w.byte(i)) { return false } }
+    !w.is_empty()
+}
+
+priv fn is_setting(w: str) -> bool {
+    let at = w.find("=") ?? 0
+    if at == 0 { return false }
+    for i in 0..at { let c = w.byte(i); if !(std.text.is_ascii_alnum(c) || c == '_') { return false } }
+    !std.text.is_ascii_digit(w.byte(0))
+}
+
+/// Every run of letters that could be a name, also inside quotes and nested commands.
+pub fn loose_words(command: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..command.len() + 1 {
+        let part = i < command.len() && is_name_byte(command.byte(i))
+        if part { continue }
+        if i > from { out.push(command[from..i].clone()) }
+        from = i + 1
+    }
+    out
+}
+
+priv fn is_name_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c >= 128 || c == '_' || c == '-' || c == '.' || c == '/' || c == '~' }
+
+/// Whether a command starts something that takes much memory: a browser, a build, a package manager or a container.
+pub fn is_heavy(command: str) -> bool {
+    for s in read_line(command).parts {
+        let words = [w.text.clone() for w in s.words]
+        // Programs that only start another one.
+        while words.len() > 1 && leaf(words[0]) is "env" | "time" | "nice" | "nohup" | "exec" | "command" | "caffeinate" | "sudo" {
+            let _ = words.remove(0) ?? ""
+            while words.len() > 1 && (words[0].starts_with("-") || is_setting(words[0]) || is_number(words[0])) { let _ = words.remove(0) ?? "" }
+        }
+        if words.is_empty() { continue }
+        let p = leaf(words[0])
+        let rest = words.view_of()[1..]
+        if p is "cargo" | "xcodebuild" | "docker" | "docker-compose" | "podman" | "playwright" | "firefox" | "safari" | "Safari" { return true }
+        if is_browser(p) { return true }
+        if p is "npm" | "pnpm" | "yarn" | "bun" {
+            for w in rest { if w is "install" | "i" | "ci" | "add" | "build" | "test" | "t" | "dev" | "start" { return true } }
+            if p == "yarn" && rest.len() == 0 { return true }
+        }
+        if p == "swift" { for w in rest { if w is "build" | "test" | "run" { return true } } }
+        if p is "npx" | "bunx" | "pnpx" | "node" | "python3" | "python" | "pnpm" | "yarn" | "bun" | "npm" {
+            for w in rest { if leaf(w).starts_with("playwright") || leaf(w).starts_with("puppeteer") { return true } }
+        }
+        if p is "open" | "xdg-open" { for w in rest { if w.starts_with("http") || is_browser(w) || w.ends_with(".html") { return true } } }
+        if is_shell(p) { for i in 1..words.len() { if words[i - 1] == "-c" && words[i] != command && is_heavy(words[i]) { return true } } }
+    }
+    false
+}
+
+priv fn is_browser(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    n.contains("chrome") || n.contains("chromium") || n.contains("firefox") || n is "safari" | "safari.app" | "brave" | "brave-browser" | "microsoft-edge" | "arc"
+}
+
+pub fn is_shell(program: str) -> bool { program is "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" }

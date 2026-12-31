@@ -1,0 +1,104 @@
+namespace engine
+
+// LM Studio, vLLM and Ollama: servers on this computer that need no key. They are there when they answer, which is
+// asked at the start and again whenever the list of models opens. Paths and fields are OpenCode's.
+
+/// ID, name, address, and the variable that may hold a key.
+const LOCAL_SERVERS: [(str, str, str, str); 3] = [
+    ("lmstudio", "LM Studio", "http://127.0.0.1:1234/v1", "LMSTUDIO_API_KEY"),
+    ("vllm", "vLLM", "http://127.0.0.1:8000/v1", "VLLM_API_KEY"),
+    ("ollama", "Ollama", "http://127.0.0.1:11434/v1", ""),
+]
+
+/// The key of one that asks for none. An empty one would mean that it is not connected. It is not sent.
+const LOCAL_KEY: str = "local"
+
+pub fn is_local_server(id: str) -> bool { LOCAL_SERVERS.any({ s => s.0 == id }) }
+
+/// Those that this computer may have. `at` is a stand-in for them, which has each under its name.
+fn local_servers(env: std.sys.EnvMap, saved: std.json.Value, more: Extras, at: str) -> Vec<Provider> {
+    let out: Vec<Provider> = []
+    for (id, name, base, variable) in LOCAL_SERVERS {
+        let key = if variable.is_empty() { "" } else { env_key(env, [variable.clone()]) }
+        if key.is_empty() && saved.get_view(id) is .Some(entry) { key = kept_key(entry) }
+        out.push(Provider { id: id.clone(), name: name.clone(), base: if at.is_empty() { base.clone() } else { "$at/$id/v1" }, wire: .OpenAi, env: [], key: if key.is_empty() { LOCAL_KEY } else { key }, more: more.clone() })
+    }
+    out
+}
+
+/// Its address without what stands behind it for one of its APIs.
+priv fn server_root(base: str) -> str {
+    for end in ["/api/v1", "/v1", "/api"] { if base.ends_with(end) { return base[..base.len() - end.len()].clone() } }
+    base.clone()
+}
+
+/// Whether something listens at an address on this computer. That takes no time and no program, and most people run none
+/// of these servers. Of an address elsewhere nothing is said.
+priv fn is_listening(base: str) -> bool needs { std.sys.Net } {
+    if !http_is_local(base) { return true }
+    let after = base[(base.find("://") ?? return false) + 3..].clone()
+    let place = after[..after.find("/") ?? after.len()].clone()
+    let colon = place.rfind(":") ?? return true
+    let port = std.num.parse_u64(place[colon + 1..]) ?? return true
+    if port == 0 || port > 65_535 { return false }
+    for at in [std.sys.SocketAddr.localhost(port.to_u16()), std.sys.SocketAddr.localhost_v6(port.to_u16())] {
+        let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(at, .None)
+        if move got is .Ok(fd) { std.sys.Net.close_quiet(move fd); return true }
+    }
+    false
+}
+
+priv fn local_json(p: Provider, path: str, body: str, stop: std.sync.Atomic<bool>) -> std.json.Value needs { Io } {
+    let ask = HttpAsk { url: "${server_root(p.base)}$path", headers: provider_headers(p), idle_ns: LIST_IDLE_NS, open: p.is_open() }
+    ask.body.push_str(body)
+    if !body.is_empty() { ask.headers.push("Content-Type: application/json") }
+    let (status, reply) = http_fetch(move ask, LIST_MAX, stop)
+    if status < 200 || status > 299 { return .Null }
+    std.json.Value.parse_bytes(reply.view_of()) ?? .Null
+}
+
+/// The models that a local server has, by name. Nothing when it does not answer.
+fn local_models(p: Provider, stop: std.sync.Atomic<bool>) -> Vec<ModelInfo> needs { Io } {
+    if !is_listening(p.base) { return [] }
+    let found = match p.id {
+        "lmstudio" => [studio_model(p, m) for m in objects_at(local_json(p, "/api/v1/models", "", stop), "models") if ocb.text_at(m, "type") == "llm" && !ocb.text_at(m, "key").is_empty()],
+        "vllm" => [ModelInfo { id: ocb.text_at(m, "id"), provider: p.id.clone(), name: ocb.text_at(m, "id"), context: count_at(m, "max_model_len") } for m in objects_at(local_json(p, "/v1/models", "", stop), "data") if ocb.text_at(m, "owned_by") == "vllm" && !ocb.text_at(m, "id").is_empty()],
+        _ => ollama_models(p, stop),
+    }
+    found.sort_by { a, b => a.id.cmp(b.id) }
+    found
+}
+
+priv fn studio_model(p: Provider, m: std.json.Value) -> ModelInfo {
+    let id = ocb.text_at(m, "key")
+    let name = ocb.text_at(m, "display_name")
+    // One that is loaded has the context it was loaded with.
+    let context: u64 = 0
+    for one in objects_at(m, "loaded_instances") {
+        let n = if one.get_view("config") is .Some(c) { count_at(c, "context_length") } else { 0 }
+        if context == 0 || n < context { context = n }
+    }
+    if context == 0 { context = count_at(m, "max_context_length") }
+    let sees = if m.get_view("capabilities") is .Some(c) { ocb.flag_at(c, "vision") } else { ocb.flag_at(m, "has_vision_adapter") }
+    ModelInfo { id: id.clone(), provider: p.id.clone(), name: if name.is_empty() { id } else { name }, context, sees, family: ocb.text_at(m, "architecture") }
+}
+
+/// The most models of Ollama that are asked about, each with a request of its own.
+priv const MOST_SHOWN: u64 = 100
+
+priv fn ollama_models(p: Provider, stop: std.sync.Atomic<bool>) -> Vec<ModelInfo> needs { Io } {
+    let out: Vec<ModelInfo> = []
+    for m in objects_at(local_json(p, "/api/tags", "", stop), "models") {
+        let id = ocb.text_at(m, "model")
+        if id.is_empty() || out.len() == MOST_SHOWN || stop.load(.Acquire) { continue }
+        let more = local_json(p, "/api/show", "{\"model\":${ocb.quote(id)}}", stop)
+        let can = ocb.texts_at(more, "capabilities")
+        // Others only turn texts into numbers.
+        if !can.contains("completion") { continue }
+        let name = ocb.text_at(m, "name")
+        let context: u64 = 0
+        if more.get_view("model_info") is .Some(about) { for k in fields_of(about) { if k.ends_with(".context_length") && context == 0 { context = count_at(about, k) } } }
+        out.push(ModelInfo { id: id.clone(), provider: p.id.clone(), name: if name.is_empty() { id } else { name }, context, sees: can.contains("vision"), family: if m.get_view("details") is .Some(d) { ocb.text_at(d, "family") } else { "" } })
+    }
+    out
+}

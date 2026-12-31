@@ -1,0 +1,577 @@
+namespace engine
+
+// Providers that the settings add, and what they change about the known ones. `Settings.providers` has
+// them, already merged and in one spelling.
+
+/// What is said about a provider beyond its name, address and key.
+pub struct Extras {
+    /// The engine's data directory, which has the sign-ins and the lists of models.
+    pub data: str = ""
+    /// Whether only the settings know it.
+    pub own: bool = false
+    /// The provider that the settings say it is like: the catalogue has its models under that name.
+    pub like: str = ""
+    /// Whether OpenAI's own package is what speaks to it, which asks GPT models for more than they do by themselves.
+    pub native: bool = false
+    /// Whether its key stands in the settings, or it needs none.
+    pub key_from: str = ""
+    /// The keys that are saved for it, by ID, with their labels. The one in use comes first.
+    pub keys: Vec<(str, str)> = []
+    pub headers: Vec<(str, str)> = []
+    /// A JSON object that goes over the body of its requests, or nothing.
+    pub body: str = ""
+    pub models: Vec<OwnModel> = []
+    /// The name it knows the model of a request by, when that is another than here.
+    pub sent: str = ""
+    /// The model of it that the settings name as the one to use.
+    pub wanted: str = ""
+    pub wanted_level: str = ""
+    /// Whether the settings say to ask the provider itself which models it has.
+    pub asks: bool = false
+    /// Whether the settings say that it takes `prompt_cache_key`, or that it does not.
+    pub cache_key: Option<bool> = .None
+    /// Where the catalogue is, when that is not the usual place.
+    pub catalogue: str = ""
+    /// What goes along with the requests for one model, once `fitted` knows which: `ModelInfo.request`, and what its
+    /// thinking level adds. JSON objects, or nothing.
+    pub request: str = ""
+    pub level: str = ""
+    /// Whether the settings say where it is, and whether this is about a model that the provider has somewhere else.
+    pub fixed: bool = false
+    pub moved: bool = false
+    /// The addresses at which it may be spoken to without https: see `ProviderDef.open`.
+    pub open: Vec<str> = []
+}
+
+/// A model as the settings have it. What they leave out stays as the provider's own list has it.
+pub struct OwnModel {
+    pub id: str
+    pub name: str = ""
+    pub sent: str = ""
+    pub context: u64 = 0
+    pub output: u64 = 0
+    pub sees: Option<bool> = .None
+    pub reads_pdf: Option<bool> = .None
+    pub off: bool = false
+    /// Where it is reached, when it is not where the provider's others are.
+    pub wire: Option<Wire> = .None
+    pub native: bool = false
+    pub base: str = ""
+    pub key: str = ""
+    pub headers: Vec<(str, str)> = []
+    pub body: str = ""
+    /// Its thinking levels: the controls it has, and levels with what each adds, in OpenCode's words.
+    pub controls: Option<Controls> = .None
+    pub levels: Vec<(str, std.json.Value)> = []
+    pub prices: Vec<Price> = []
+    pub released: u64 = 0
+    pub family: str = ""
+}
+
+/// The key of a provider that takes none. It is not sent.
+const NO_KEY: str = "(none)"
+const FROM_SETTINGS: str = "your settings"
+
+/// The packages OpenCode loads whose API is spoken here, and the address each has built in.
+const PACKAGES: [(str, Wire, str); 16] = [
+    ("@ai-sdk/openai-compatible", .OpenAi, ""),
+    ("@ai-sdk/openai", .Responses, "https://api.openai.com/v1"),
+    ("@ai-sdk/anthropic", .Anthropic, "https://api.anthropic.com/v1"),
+    ("@openrouter/ai-sdk-provider", .OpenAi, "https://openrouter.ai/api/v1"),
+    ("@ai-sdk/alibaba", .OpenAi, "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
+    ("@ai-sdk/cerebras", .OpenAi, "https://api.cerebras.ai/v1"),
+    ("@ai-sdk/deepinfra", .OpenAi, "https://api.deepinfra.com/v1/openai"),
+    ("@ai-sdk/deepseek", .OpenAi, "https://api.deepseek.com"),
+    ("@ai-sdk/groq", .OpenAi, "https://api.groq.com/openai/v1"),
+    ("@ai-sdk/mistral", .OpenAi, "https://api.mistral.ai/v1"),
+    ("@ai-sdk/togetherai", .OpenAi, "https://api.together.xyz/v1"),
+    ("@ai-sdk/xai", .Responses, "https://api.x.ai/v1"),
+    ("@ai-sdk/gateway", .OpenAi, "https://ai-gateway.vercel.sh/v1"),
+    ("@ai-sdk/cohere", .OpenAi, "https://api.cohere.ai/compatibility/v1"),
+    ("venice-ai-sdk-provider", .OpenAi, "https://api.venice.ai/api/v1"),
+    ("@saladtechnologies-oss/ai-sdk-provider", .OpenAi, "https://ai.salad.cloud/v1"),
+]
+
+/// Providers whose own API is not spoken here, which OpenCode knows without being told their package.
+const UNSPOKEN: str = " amazon-bedrock azure azure-cognitive-services cloudflare-ai-gateway github-copilot gitlab google-vertex google-vertex-anthropic perplexity sap-ai-core watsonx "
+
+/// Whether a package is OpenAI's own.
+priv fn is_native(package: str) -> bool { package.ends_with("@ai-sdk/openai") || package.ends_with("/providers/openai") || package.ends_with("/providers/openai/responses") }
+
+/// The provider that a catalogue, a service and the levels of a model know this one as.
+pub fn Provider.known_as(p: Provider) -> str { if !p.more.like.is_empty() { p.more.like.clone() } else if p.more.native { "openai" } else { p.id.clone() } }
+
+/// The API of a package and the address built into it, or nothing when it is not spoken here.
+pub fn package_api(name: str) -> Option<(Wire, str)> {
+    let plain = if name.starts_with("aisdk:") { name[6..].clone() } else { name.clone() }
+    let own = "@opencode/ai/providers/"
+    if plain.starts_with(own) {
+        plain = plain[own.len()..].clone()
+        for (end, wire) in [("/chat", Wire.OpenAi), ("/messages", .Anthropic), ("/responses", .Responses), ("anthropic-compatible", .Anthropic)] {
+            if plain.ends_with(end) { return .Some((wire, "")) }
+        }
+        plain = if plain == "openrouter" { "@openrouter/ai-sdk-provider" } else { "@ai-sdk/$plain" }
+    }
+    for row in PACKAGES { if row.0 == plain { return .Some((row.1, row.2.clone())) } }
+    .None
+}
+
+/// An address without what makes no difference at its end.
+fn bare_address(url: str) -> str {
+    let out = url.trim().clone()
+    while out.ends_with("/") { out = out[..out.len() - 1].clone() }
+    out
+}
+
+/// The addresses without https that settings name for a provider and its models.
+fn open_addresses(config: std.json.Value) -> Vec<str> {
+    let all: Vec<str> = [setting(config, "baseURL")]
+    if config.get_view("models") is .Some(models) { for id in fields_of(models) { if models.get_view(id) is .Some(m) { all.push(setting(m, "baseURL")) } } }
+    [bare_address(x) for x in all if x.starts_with("http://")]
+}
+
+/// Whether the provider may be asked where it is without https. OpenCode does that anywhere. Here the person themselves has
+/// to have named the address, because what is written and the key can be read on the way there.
+pub fn Provider.is_open(p: Provider) -> bool { p.more.open.contains(bare_address(p.base)) }
+
+/// Why an address of the settings cannot be used, in words that go on after the name of what is there.
+priv fn address_fault(d: ProviderDef, base: str) -> str {
+    if base.is_empty() { return "" }
+    let why = http_refusal(HttpAsk { url: base.clone(), who: "it", open: d.open.contains(bare_address(base)) })
+    if why.is_empty() { return "" }
+    // The words are about "it" there, which reads well after its name too.
+    let words = why.replace("it's address", "its address")
+    if base.starts_with("http://") && http_refusal(HttpAsk { url: base.clone(), open: true }).is_empty() { "$words, because a key would go there for all to read. For another computer without it, name the address in your own settings, not in those of a project" } else { words }
+}
+
+/// Why a provider of the settings cannot be used, or nothing.
+priv fn provider_fault(d: ProviderDef) -> str {
+    let package = ocb.text_at(d.config, "package")
+    // A known one is spoken to as before when its own package is named.
+    let usual = PROVIDERS.any({ row => row.0 == d.id }) && setting(d.config, "baseURL").is_empty() && package.ends_with("@ai-sdk/${d.id}")
+    if !package.is_empty() && !usual && package_api(package).is_none() { return "this program does not speak the API of $package. It speaks those of @ai-sdk/openai-compatible, @ai-sdk/openai and @ai-sdk/anthropic" }
+    if package.is_empty() && UNSPOKEN.contains(" ${d.id} ") { return "this program does not speak its API" }
+    if !ocb.text_at(d.config, "identity").is_empty() { return "this program has no `identity` sign-ins" }
+    address_fault(d, setting(d.config, "baseURL"))
+}
+
+/// A text in `settings`.
+priv fn setting(config: std.json.Value, name: str) -> str { if config.get_view("settings") is .Some(s) { ocb.text_at(s, name).trim().clone() } else { "" } }
+
+/// Settings of a provider or model that become fields of the request, and those that mean nothing here
+/// but do no harm.
+const BODY_SETTINGS: str = " reasoningEffort reasoningSummary textVerbosity serviceTier parallelToolCalls extraBody thinking effort speed reasoning include enableThinking thinkingBudget "
+const PLAIN_SETTINGS: str = " baseURL apiKey name setCacheKey "
+
+/// Adds what is wrong with the providers in the settings, and which environment variables hold their keys.
+pub fn note_providers(mut s: Settings) {
+    for d in s.providers.clone() {
+        if !s.may_use(d.id) { continue }
+        let why = provider_fault(d)
+        if !why.is_empty() { s.faults.push("The provider ${d.id} is not used: ${s.unfilled(why)}"); continue }
+        for name in key_variables(d) { if is_variable(name) && !is_everyday(name) && !s.hidden.contains(name) { s.hidden.push(name.clone()) } }
+        note_unused(mut s, d.id, d.config)
+        if d.id == "openai" && !setting(d.config, "baseURL").is_empty() { s.unused.push("a ChatGPT sign-in, because openai has an address of its own") }
+        let .Some(models) = d.config.get_view("models") else { continue }
+        for id in fields_of(models) {
+            let .Some(m) = models.get_view(id) else { continue }
+            let package = ocb.text_at(m, "package")
+            if !package.is_empty() && package_api(package).is_none() { s.faults.push("The model ${d.id}/$id is not offered: this program does not speak the API of ${s.unfilled(package)}") }
+            let away = address_fault(d, setting(m, "baseURL"))
+            if !away.is_empty() { s.faults.push("The model ${d.id}/$id cannot be used: ${s.unfilled(away)}") }
+            note_unused(mut s, "${d.id}/$id", m)
+        }
+    }
+}
+
+priv fn note_unused(mut s: Settings, of: str, config: std.json.Value) {
+    for k in ["realtime"] { if config.get_view(k).is_some() { s.unused.push("$k of $of") } }
+    let .Some(all) = config.get_view("settings") else { return }
+    for k in fields_of(all) { if !BODY_SETTINGS.contains(" $k ") && !PLAIN_SETTINGS.contains(" $k ") { s.unused.push("$k of $of") } }
+}
+
+/// The environment variables that may hold a provider's key. Without any in the settings it is the name
+/// that nearly every provider's has.
+priv fn key_variables(d: ProviderDef) -> Vec<str> {
+    let named = ocb.texts_at(d.config, "env")
+    if !named.is_empty() || !setting(d.config, "apiKey").is_empty() || !setting(d.config, "baseURL").is_empty() { return named }
+    for row in PROVIDERS { if row.0 == d.id { return [] } }
+    let usual = "${std.text.ascii_upper_str(d.id).replace("-", "_").replace(".", "_")}_API_KEY"
+    if is_variable(usual) { [usual] } else { [] }
+}
+
+/// The known providers with those of the settings.
+pub fn with_custom(move known: Vec<Provider>, s: Settings, env: std.sys.EnvMap) -> Vec<Provider> {
+    let stand_in = env.get(STAND_IN_URL) ?? ""
+    let data = if known.is_empty() { "" } else { known[0].more.data.clone() }
+    for d in s.providers {
+        let at = known.find_index({ p => p.id == d.id })
+        let from = ocb.text_at(d.config, "canonical")
+        let p = if at is .Some(i) { known[i].clone() } else { Provider { id: d.id.clone(), name: d.id.clone(), base: "", wire: .OpenAi, env: [], more: Extras { data: data.clone(), own: true } } }
+        if at.is_none() && !from.is_empty() && known.find_index({ k => k.id == from }) is .Some(i) {
+            // It is like that one, but has a key of its own: that one's may be for nobody else.
+            p.base = known[i].base.clone()
+            p.more.open = known[i].more.open.clone()
+            p.wire = known[i].wire
+            p.more.like = from.clone()
+            p.more.native = from == "openai"
+        }
+        known.retain { k => k.id != d.id }
+        if !provider_fault(d).is_empty() { continue }
+        p.take_settings(d, env)
+        // While tests run nothing may leave this computer.
+        if !stand_in.is_empty() {
+            p.more.catalogue = stand_in_catalogue(stand_in)
+            if !p.base.is_empty() && !http_is_local(p.base) { continue }
+        }
+        if at is .Some(i) { known.insert(i, move p) ?? () } else { known.push(move p) }
+    }
+    for p in mut known { if p.id == s.provider { p.more.wanted = s.model.clone(); p.more.wanted_level = s.variant.clone() } }
+    // One without a name is only a key that was saved for a provider the settings do not have any more.
+    known.retain { p => !p.name.is_empty() && s.may_use(p.id) }
+    known
+}
+
+/// Puts what the settings say over what is known.
+priv fn Provider.take_settings(mut p: Provider, d: ProviderDef, env: std.sys.EnvMap) {
+    let c = d.config
+    for x in d.open { if !p.more.open.contains(x) { p.more.open.push(x.clone()) } }
+    // So far there was only a key that was saved for it.
+    if p.name.is_empty() { p.more.own = true }
+    let named = ocb.text_at(c, "name")
+    if !named.is_empty() || p.name.is_empty() { p.name = if named.is_empty() { d.id.clone() } else { named } }
+    let base = bare_address(setting(c, "baseURL"))
+    if package_api(ocb.text_at(c, "package")) is .Some((wire, address)) {
+        // A plan is used in one way only.
+        if !p.account.is_on() || !base.is_empty() { p.wire = wire }
+        if p.base.is_empty() { p.base = address }
+        p.more.native = is_native(ocb.text_at(c, "package"))
+    }
+    if !base.is_empty() && base != p.base {
+        p.more.fixed = true
+        p.base = base
+        // A token is for the one who gave it, and goes to no other address.
+        if p.account.is_on() { p.key = p.account.spare.clone() }
+        p.account = Account {}
+        p.more.own = true
+    }
+    let vars = key_variables(d)
+    if !vars.is_empty() { p.env = vars }
+    let given = setting(c, "apiKey")
+    if !p.account.is_on() {
+        let key = env_key(env, p.env)
+        if !key.is_empty() { p.key = key }
+        if !given.is_empty() {
+            p.key = given
+            p.more.key_from = FROM_SETTINGS
+        }
+    } else if !given.is_empty() { p.account.spare = given }
+    p.more.asks = c.get_view("discovery").is_some()
+    if c.get_view("compatibility") is .Some(x) && x.get_view("supportsPromptCacheKey") is .Some(b) { p.more.cache_key = b.as_bool() }
+    if c.get_view("settings") is .Some(x) && x.get_view("setCacheKey") is .Some(b) { p.more.cache_key = b.as_bool() }
+    p.more.headers = pairs_at(c, "headers")
+    p.more.body = body_of(c)
+    if p.key.is_empty() && p.env.is_empty() && !p.base.is_empty() && p.more.own && (http_is_local(p.base) || p.is_open() || !p.more.headers.is_empty()) {
+        p.key = NO_KEY
+        p.more.key_from = FROM_SETTINGS
+    }
+    let .Some(models) = c.get_view("models") else { return }
+    p.more.models = [own_model(id, m) for id in fields_of(models) if models.get_view(id) is .Some(m) && m.is_object()]
+}
+
+priv fn own_model(id: str, m: std.json.Value) -> OwnModel {
+    let kind = ocb.text_at(m, "type")
+    let package = ocb.text_at(m, "package")
+    let api = package_api(package)
+    let out = OwnModel {
+        id: id.clone(), name: ocb.text_at(m, "name"), sent: ocb.text_at(m, "modelID"), base: setting(m, "baseURL"), key: setting(m, "apiKey"),
+        headers: pairs_at(m, "headers"), body: body_of(m),
+        off: ocb.flag_at(m, "disabled") || !(kind is "" | "chat") || (!package.is_empty() && api.is_none()),
+    }
+    if api is .Some((wire, _)) { out.wire = .Some(wire); out.native = is_native(package) }
+    if m.get_view("cost") is .Some(c) { out.prices = prices_of(c) }
+    out.family = ocb.text_at(m, "family")
+    let day = ocb.text_at(m, "releaseDate")
+    out.released = day_ms(if day.is_empty() { ocb.text_at(m, "release_date") } else { day })
+    out.controls = said_controls(m)
+    out.levels = said_levels(m)
+    if m.get_view("limit") is .Some(l) {
+        out.context = count_at(l, "context")
+        out.output = count_at(l, "output")
+    }
+    if m.get_view("capabilities") is .Some(can) && can.get_view("input").is_some() {
+        let takes = ocb.texts_at(can, "input")
+        out.sees = .Some(takes.contains("image"))
+        out.reads_pdf = .Some(takes.contains("pdf"))
+    }
+    out
+}
+
+/// The controls that the settings give a model.
+priv fn said_controls(m: std.json.Value) -> Option<Controls> {
+    let r = m.get_view("capabilities")?.get_view("reasoning")?
+    if !ocb.flag_at(r, "supported") { return .Some(Controls {}) }
+    let out = Controls { toggle: ocb.flag_at(r, "toggle") }
+    if r.get_view("effort").is_some() { out.efforts = .Some([x.clone() for x in ocb.texts_at(r, "effort") if x != "default"]) }
+    if r.get_view("budget") is .Some(b) {
+        out.budget = true
+        out.least = count_at(b, "min")
+        if count_at(b, "max") > 0 { out.most = count_at(b, "max") }
+    }
+    .Some(out)
+}
+
+/// The levels that the settings name: a list with `id`, `settings` and `body`, or by name as in the older spelling.
+priv fn said_levels(m: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    let .Some(all) = m.get_view("variants") else { return out }
+    if all.is_array() {
+        for v in objects_in(all) {
+            let id = ocb.text_at(v, "id")
+            if id.is_empty() { continue }
+            out.push((id, merged(if v.get_view("settings") is .Some(s) { s.to_owned() } else { std.json.object().finish() }, if v.get_view("body") is .Some(b) { b.to_owned() } else { std.json.object().finish() })))
+        }
+        return out
+    }
+    for id in fields_of(all) {
+        let .Some(v) = all.get_view(id) else { continue }
+        let said = std.json.object()
+        for k in fields_of(v) { if k != "disabled" && v.get_view(k) is .Some(x) { said.push(k, x) } }
+        out.push((id.clone(), said.finish()))
+    }
+    out
+}
+
+/// What goes over the body of a request, from `body` and from the settings that end up there.
+priv fn body_of(config: std.json.Value) -> str {
+    let out = std.json.object()
+    let any = false
+    for from in ["settings", "body"] {
+        let .Some(v) = config.get_view(from) else { continue }
+        for k in fields_of(v) {
+            if from == "settings" && !BODY_SETTINGS.contains(" $k ") { continue }
+            if v.get_view(k) is .Some(x) { out.push(k, x); any = true }
+        }
+    }
+    if any { out.finish().encode() } else { "" }
+}
+
+/// The model the settings name, once its provider is connected. It is the one to take where none was used yet.
+pub fn State.model_of_settings(s: State) -> Option<(str, str)> {
+    for p in s.providers { if !p.more.wanted.is_empty() && !p.key.is_empty() { return .Some((p.id.clone(), p.more.wanted.clone())) } }
+    .None
+}
+
+// --- At work ---
+
+/// Whether there is nothing to look up before it is asked.
+pub fn Provider.is_plain(p: Provider) -> bool { !p.account.is_on() && !p.more.own && p.more.models.is_empty() }
+
+/// The provider with all that a request for this model needs.
+@cold
+pub fn Provider.made_ready(p: Provider, model: str, stop: std.sync.Atomic<bool>) -> Provider needs { Io } fails { ModelError } { p.placed()?.serving(model).signed_in("", stop)? }
+
+/// The provider as one of its models needs it.
+pub fn Provider.serving(p: Provider, model: str) -> Provider {
+    let q = p.clone()
+    for m in p.more.models {
+        if m.id != model { continue }
+        q.more.sent = m.sent.clone()
+        // Neither goes along when the model is somewhere else than the account or key is for.
+        if !m.base.is_empty() && m.base != p.base {
+            q.base = m.base.clone()
+            if p.account.is_on() { q.key = p.account.spare.clone(); q.account = Account {} }
+        }
+        if m.wire is .Some(wire) && !q.account.is_on() { q.wire = wire; q.more.native = m.native }
+        if !m.key.is_empty() { q.key = m.key.clone(); q.account = Account {} }
+        for h in m.headers {
+            q.more.headers.retain { o => std.text.ascii_lower_str(o.0) != std.text.ascii_lower_str(h.0) }
+            q.more.headers.push(h.clone())
+        }
+        if !m.body.is_empty() { q.more.body = if q.more.body.is_empty() { m.body.clone() } else { merged(parsed(q.more.body), parsed(m.body)).encode() } }
+    }
+    q
+}
+
+priv fn parsed(json: str) -> std.json.Value { std.json.Value.parse(json) ?? .Null }
+
+/// The headers of the settings, and `usual` ones where those say nothing else.
+pub fn Provider.with_headers(p: Provider, usual: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for u in usual {
+        let name = std.text.ascii_lower_str(u[..u.find(":") ?? u.len()].clone())
+        if !p.more.headers.any({ h => std.text.ascii_lower_str(h.0) == name }) { out.push(u.clone()) }
+    }
+    for h in p.more.headers { out.push("${h.0}: ${h.1}") }
+    out
+}
+
+/// Fields of a request that settings cannot change: without them it is no request, or no stream.
+const FIXED_FIELDS: str = " model messages input system tools stream "
+
+/// Adds the options of a request. Over `own`, a JSON object that is not empty, goes what the catalogue says of the
+/// model, then the settings, and then the thinking level.
+pub fn put_options(mut out: std.bytes.Bytes, p: Provider, own: str) {
+    let text = own.clone()
+    if !p.more.body.is_empty() || !p.more.request.is_empty() || !p.more.level.is_empty() { text = put_over_body(p, own) }
+    out.push_byte(',')
+    out.push_str(text[1..text.len() - 1])
+}
+
+@cold
+priv fn put_over_body(p: Provider, own: str) -> str {
+    let all = parsed(own)
+    let request = if parsed(p.more.request).get_view("body") is .Some(b) { b.encode() } else { "" }
+    for text in [request, p.more.body.clone(), p.more.level.clone()] {
+        if text.is_empty() { continue }
+        let over = std.json.object()
+        let said = spelled_for(p.wire, parsed(text))
+        for k in fields_of(said) { if !FIXED_FIELDS.contains(" $k ") && said.get_view(k) is .Some(x) { over.push(k, x) } }
+        all = merged_options(all, over.finish())
+    }
+    all.encode()
+}
+
+/// `merged`, but one way of thinking goes in the place of another: the budget of the one means nothing to the other.
+priv fn merged_options(under: std.json.Value, over: std.json.Value) -> std.json.Value {
+    if under.get_view("thinking") is .Some(a) && over.get_view("thinking") is .Some(b) && b.is_object() && a.is_object() && ocb.text_at(a, "type") != ocb.text_at(b, "type") {
+        let rest = std.json.object()
+        for k in fields_of(under) { if k != "thinking" && under.get_view(k) is .Some(x) { rest.push(k, x) } }
+        return merged(rest.finish(), over)
+    }
+    merged(under, over)
+}
+
+/// Options in the words of OpenCode's packages, as each API has them. Others stay as they are.
+@cold
+priv fn spelled_for(wire: Wire, v: std.json.Value) -> std.json.Value {
+    let out = std.json.object().finish()
+    for k in fields_of(v) {
+        let .Some(x) = v.get_view(k) else { continue }
+        let field = std.json.object()
+        match k {
+            "reasoningEffort" => if wire is .Responses { field.push("reasoning", one_field("effort", x)) } else if wire is .OpenAi { field.push("reasoning_effort", x) },
+            "reasoningSummary" => if wire is .Responses { field.push("reasoning", one_field("summary", x)) },
+            "textVerbosity" => if wire is .Responses { field.push("text", one_field("verbosity", x)) } else if wire is .OpenAi { field.push("verbosity", x) },
+            "effort" => if wire is .Anthropic { field.push("output_config", one_field("effort", x)) } else { field.push(k, x) },
+            "enableThinking" => field.push("enable_thinking", x),
+            "thinkingBudget" => field.push("thinking_budget", x),
+            "serviceTier" => field.push("service_tier", x),
+            "parallelToolCalls" => field.push("parallel_tool_calls", x),
+            "extraBody" => { out = merged(out, x); continue },
+            "thinking" => if wire is .Anthropic && x.get_view("budgetTokens") is .Some(n) {
+                let thinking = std.json.object()
+                for f in fields_of(x) { if f != "budgetTokens" && x.get_view(f) is .Some(y) { thinking.push(f, y) } }
+                thinking.push("budget_tokens", n)
+                field.push("thinking", thinking.finish())
+            } else { field.push(k, x) },
+            _ => field.push(k, x),
+        }
+        out = merged(out, field.finish())
+    }
+    out
+}
+
+priv fn one_field(name: str, v: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push(name, v)
+    out.finish()
+}
+
+/// The provider with its address. One that the settings only name has it from the catalogue, where it
+/// was found together with the models.
+pub fn Provider.placed(p: Provider) -> Provider needs { std.sys.Fs } fails { ModelError } {
+    if !p.base.is_empty() || !p.more.own { return p.clone() }
+    let list = read_list("${p.more.data}/models/${p.id}.json", p)
+    p.at_place(list.api, list.package) ?? fail ModelError { message: if list.package.is_empty() { "Where ${p.name} is reached is not known. Give it a `baseURL` in the settings." } else { "This program does not speak the API of ${p.name} (${list.package})." } }
+}
+
+/// The provider at the address the catalogue gives, if its API is spoken here.
+fn Provider.at_place(p: Provider, api: str, package: str) -> Option<Provider> {
+    let (wire, built_in) = package_api(package)?
+    let base = if api.is_empty() { built_in } else { api.clone() }
+    while base.ends_with("/") { base = base[..base.len() - 1].clone() }
+    // A stand-in for the catalogue leads nowhere but to this computer.
+    if !p.more.catalogue.is_empty() && !http_is_local(base) { return .None }
+    if base.is_empty() || !http_refusal(HttpAsk { url: base.clone() }).is_empty() { .None } else { .Some(Provider { base, wire, more: Extras { native: p.more.native || is_native(package), ..p.more.clone() }, ..p.clone() }) }
+}
+
+/// The models a provider offers, with what the settings say about them on top. Those that only the
+/// settings know come first: the person wants them.
+pub fn with_own_models(p: Provider, found: Vec<ModelInfo>) -> Vec<ModelInfo> {
+    let added: Vec<ModelInfo> = []
+    let rest = found.clone()
+    for m in p.more.models {
+        let at = rest.find_index({ x => x.id == m.id })
+        // OpenCode sends pictures to a model of which nobody says what it takes.
+        let info = ModelInfo { id: m.id.clone(), provider: p.id.clone(), name: "", sees: true }
+        if at is .Some(i) { info = rest[i].clone() }
+        else if rest.find_index({ x => x.id == m.sent }) is .Some(i) { info = ModelInfo { id: m.id.clone(), ..rest[i].clone() } }
+        if !m.name.is_empty() || info.name.is_empty() { info.name = if m.name.is_empty() { m.id.clone() } else { m.name.clone() } }
+        if m.context > 0 { info.context = m.context }
+        if m.output > 0 { info.output = m.output }
+        if !m.prices.is_empty() { info.prices = m.prices.clone(); info.free = is_free(m.prices) }
+        if m.released > 0 { info.released = m.released }
+        if !m.family.is_empty() { info.family = m.family.clone() }
+        info.take_levels(p, m, at.is_some() || found.any({ x => x.id == m.sent }))
+        info.sees = m.sees ?? info.sees
+        info.reads_pdf = m.reads_pdf ?? info.reads_pdf
+        if at is .Some(i) { if m.off { let _ = std.Vec.remove(mut rest, i) ?? info } else { rest[i] = info } } else if !m.off { added.push(info) }
+    }
+    added.append_move(rest)
+    added
+}
+
+/// The thinking levels of a model that the settings name. One that nobody else knows has the usual ones of its API.
+priv fn ModelInfo.take_levels(mut info: ModelInfo, p: Provider, m: OwnModel, known: bool) {
+    let wire = m.wire ?? p.wire
+    let who = Provider { more: Extras { native: if m.wire.is_some() { m.native } else { p.more.native }, ..p.more.clone() }, ..p.clone() }.known_as()
+    let sent = if m.sent.is_empty() { m.id.clone() } else { m.sent.clone() }
+    // What the settings name is all there is for a model that nobody else knows.
+    let fresh = info.variants.is_empty() && !known && m.levels.is_empty()
+    if m.controls is .Some(c) { info.variants = levels_of(who, wire, sent, info.output, c) }
+    else if fresh || wire != p.wire { info.variants = levels_of(who, wire, sent, info.output, Controls.usual()) }
+    else { info.variants = [Variant { id: v.id.clone(), body: level_words(p, info, v) } for v in info.variants] }
+    for (id, said) in m.levels {
+        let body = spelled_for(wire, said)
+        if info.variants.find_index({ v => v.id == id }) is .Some(i) { info.variants[i].body = merged_options(parsed(info.variants[i].body), body).encode() }
+        else { info.variants.push(Variant { id: id.clone(), body: body.encode() }) }
+    }
+    info.variants = brief_levels(who, wire, sent, info.output, info.variants)
+}
+
+/// All that a level adds to a request.
+priv fn level_words(p: Provider, info: ModelInfo, v: Variant) -> str {
+    if !v.body.is_empty() { return v.body.clone() }
+    level_body(p.known_as(), p.wire, info.sent_as(), info.output, v.id) ?? ""
+}
+
+/// The name that the catalogue says the provider knows a model by.
+priv fn ModelInfo.sent_as(m: ModelInfo) -> str {
+    if m.request.is_empty() { return m.id.clone() }
+    let name = ocb.text_at(parsed(m.request), "model")
+    if name.is_empty() { m.id.clone() } else { name }
+}
+
+/// The provider with what goes along with every request for this model at this thinking level. A level that the
+/// model does not have is left out, as in OpenCode.
+pub fn Provider.fitted(p: Provider, info: ModelInfo, variant: str) -> Provider {
+    let q = p.clone()
+    q.more.request = info.request.clone()
+    q.more.level = ""
+    if !info.request.is_empty() && !p.more.fixed && !p.account.is_on() {
+        let there = parsed(info.request)
+        let base = ocb.text_at(there, "base")
+        if !base.is_empty() && !p.base.is_empty() && same_site(http_host(base), http_host(p.base)) {
+            q.base = base
+            q.wire = match ocb.text_at(there, "wire") { "messages" => .Anthropic, "responses" => .Responses, _ => .OpenAi }
+        }
+    }
+    if variant.is_empty() { return q }
+    let own = q.serving(info.id)
+    for v in info.variants {
+        if v.id != variant { continue }
+        q.more.level = if v.body.is_empty() { level_words(Provider { wire: own.wire, ..q.clone() }, ModelInfo { id: if own.more.sent.is_empty() { info.id.clone() } else { own.more.sent.clone() }, ..info.clone() }, v) } else { v.body.clone() }
+    }
+    q
+}

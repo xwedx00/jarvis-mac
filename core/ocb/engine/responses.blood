@@ -1,0 +1,413 @@
+namespace engine
+
+// OpenAI's Responses API: what is sent, and what its events mean. Nothing is stored there, so every
+// request has the whole conversation in it.
+
+// --- Requests ---
+
+/// The start of a signature that holds what the model needs back of a thought. After it comes a JSON
+/// object: `for` whom it was made, the `id` and encrypted `data` of the thought, how long its parts
+/// are, and the `phase` of the text that came after it.
+const RESPONSES_MARK: str = "openai:"
+
+/// Tells accounts and keys apart. A thought is locked for the one it was made for, and another one's
+/// request with it in it is refused.
+fn thought_owner(p: Provider) -> str {
+    let hash = std.hash.blake3(std.bytes.of_str("${p.base}\n${if p.account.is_on() { p.account.client.clone() } else { p.key.clone() }}"))
+    std.enc.hex_str(hash[0..6])
+}
+
+/// `quiet` asks for no summary of the thoughts: OpenAI gives those only to organizations it has verified.
+@cold
+priv fn responses_body(p: Provider, call: ModelCall, quiet: bool) -> Body {
+    let b = Body { data: call.data.clone() }
+    b.out.push_byte('{')
+    put_field(mut b.out, "model", sent_model(p, call))
+    b.out.push_str(",\"input\":[")
+    // With a plan OpenAI takes tools only here or in groups, not one by one beside the input.
+    let plan = p.account.is_on()
+    if plan && !call.tools.is_empty() {
+        b.out.push_str("{\"type\":\"additional_tools\",\"role\":\"developer\"")
+        responses_tools(mut b.out, call.tools)
+        b.out.push_byte('}')
+    }
+    if !call.system.is_empty() {
+        put_comma(mut b.out)
+        b.out.push_str("{\"type\":\"message\",\"role\":\"developer\",")
+        put_field(mut b.out, "content", call.system)
+        b.out.push_byte('}')
+    }
+    let owner = thought_owner(p)
+    for t in call.turns {
+        match t.who {
+            .Model => responses_reply(mut b.out, t, owner),
+            .User => responses_prompt(mut b, t),
+            .System => {
+                put_comma(mut b.out)
+                b.out.push_str("{\"type\":\"message\",\"role\":\"developer\",")
+                put_field(mut b.out, "content", turn_text(t))
+                b.out.push_byte('}')
+            },
+        }
+    }
+    b.out.push_byte(']')
+    if !plan { responses_tools(mut b.out, call.tools) }
+    let options = std.bytes.Bytes.new()
+    put_options(mut options, p, responses_options(p, call, quiet))
+    b.out.push_str(if quiet { without_summary(options.into_str_lossy()) } else { options.into_str_lossy() })
+    b.out.push_byte('}')
+    b
+}
+
+priv fn responses_tools(mut out: std.bytes.Bytes, tools: Vec<ToolSpec>) {
+    if tools.is_empty() { return }
+    out.push_str(",\"tools\":[")
+    for tool in tools {
+        put_comma(mut out)
+        out.push_str("{\"type\":\"function\",")
+        put_field(mut out, "name", tool.name)
+        out.push_byte(',')
+        put_field(mut out, "description", tool.about)
+        out.push_str(",\"parameters\":")
+        out.push_str(tool.schema)
+        // Without a word about it every argument would become one that must be given.
+        out.push_str(",\"strict\":false}")
+    }
+    out.push_byte(']')
+}
+
+priv fn responses_options(p: Provider, call: ModelCall, quiet: bool) -> str {
+    // The thoughts come back locked, for the next request.
+    let out = "{\"stream\":true,\"store\":false,\"include\":[\"reasoning.encrypted_content\"]"
+    // A plan takes no limit, and OpenAI is not told one, as in OpenCode.
+    if call.max_output > 0 && !p.account.is_on() && p.id != "openai" { out.push(",\"max_output_tokens\":${std.num.max(call.max_output, 16)}") }
+    // Requests that start alike are sent to where that start is still known.
+    if !call.session.is_empty() { out.push(",\"prompt_cache_key\":${ocb.quote(call.session)}") }
+    if p.id == "openai" {
+        if call.session.is_empty() {
+            let first = if call.turns.is_empty() { "" } else { turn_text(call.turns[0]) }
+            out.push(",\"prompt_cache_key\":\"${hashed("${call.system}\n$first", 16)}\"")
+        }
+    }
+    if p.id == "openai" || p.more.native {
+        let id = std.text.ascii_lower_str(sent_model(p, call))
+        // As OpenCode asks these for.
+        if id.contains("gpt-5") && !id.contains("-chat") && !id.contains("gpt-5-pro") { out.push(if quiet { ",\"reasoning\":{\"effort\":\"medium\"}" } else { ",\"reasoning\":{\"effort\":\"medium\",\"summary\":\"auto\"}" }) }
+        if is_brief(id) { out.push(",\"text\":{\"verbosity\":\"low\"}") }
+    }
+    out.push("}")
+    out
+}
+
+/// Options without the wish for a summary, which a thinking level can bring back.
+priv fn without_summary(options: str) -> str {
+    let v = parsed("{${options[1..]}}")
+    let .Some(r) = v.get_view("reasoning") else { return options.clone() }
+    let rest = std.json.object()
+    for k in fields_of(r) { if k != "summary" && r.get_view(k) is .Some(x) { rest.push(k, x) } }
+    let short = rest.finish()
+    let out = std.json.object()
+    for k in fields_of(v) { if v.get_view(k) is .Some(x) { if k == "reasoning" { out.push(k, short) } else { out.push(k, x) } } }
+    let text = out.finish().encode()
+    ",${text[1..text.len() - 1]}"
+}
+
+/// Whether a model can be asked to be brief.
+priv fn is_brief(id: str) -> bool {
+    if id.contains("gpt-6") { return true }
+    if id.contains("-chat") || !id.starts_with("gpt-5") { return false }
+    let rest = id[5..].clone()
+    if rest is "" | "-mini" | "-nano" || rest.starts_with("-mini-") || rest.starts_with("-nano-") { return true }
+    for n in ["1", "2", "3", "4", "5", "6"] { if rest == ".$n" || rest.starts_with(".$n-") { return true } }
+    false
+}
+
+/// Whether an error is about summaries of thoughts that this organization may not have.
+priv fn wants_no_summary(e: ModelError) -> bool { e.status == 400 && e.message.contains("verified") && std.text.ascii_lower_str(e.message).contains("reasoning summar") }
+
+/// What tools came back with, and then what the person said.
+priv fn responses_prompt(mut b: Body, t: Turn) {
+    for x in t.blocks {
+        let .Result { id, text, files, .. } = x else { continue }
+        put_comma(mut b.out)
+        b.out.push_str("{\"type\":\"function_call_output\",")
+        put_field(mut b.out, "call_id", responses_call_id(id))
+        b.out.push_str(",\"output\":")
+        if files.is_empty() { std.json.push_str(mut b.out, text) } else {
+            b.out.push_byte('[')
+            if !text.is_empty() { responses_text(mut b.out, text) }
+            for f in files { responses_file(mut b, Attached { mention: FROM_TOOL, name: if f.is_picture() { "" } else { f.name.clone() }, from: "", ..f.clone() }) }
+            b.out.push_byte(']')
+        }
+        b.out.push_byte('}')
+    }
+    if !t.blocks.any({ x => (x is .Text { text } && !text.trim().is_empty()) || x is .File { .. } }) { return }
+    put_comma(mut b.out)
+    b.out.push_str("{\"type\":\"message\",\"role\":\"user\",\"content\":[")
+    for x in t.blocks {
+        if x is .Text { text } { if !text.trim().is_empty() { responses_text(mut b.out, text) } }
+        if x is .File { file } { responses_file(mut b, file) }
+    }
+    b.out.push_str("]}")
+}
+
+priv fn responses_text(mut out: std.bytes.Bytes, text: str) {
+    put_comma(mut out)
+    out.push_str("{\"type\":\"input_text\",")
+    put_field(mut out, "text", text)
+    out.push_byte('}')
+}
+
+priv fn responses_file(mut b: Body, f: Attached) {
+    if f.is_text() {
+        put_comma(mut b.out)
+        b.out.push_str("{\"type\":\"input_text\",")
+        b.quoted_file("text", f)
+        b.out.push_byte('}')
+        return
+    }
+    let title = picture_title(f)
+    if f.is_picture() && !title.is_empty() { responses_text(mut b.out, title) }
+    put_comma(mut b.out)
+    if f.is_picture() { b.out.push_str("{\"type\":\"input_image\",\"detail\":\"auto\",\"image_url\":\"data:${f.mime};base64,") } else {
+        b.out.push_str("{\"type\":\"input_file\",")
+        put_field(mut b.out, "filename", f.label())
+        b.out.push_str(",\"file_data\":\"data:${f.mime};base64,")
+    }
+    b.file(f, false)
+    b.out.push_str("\"}")
+}
+
+/// The model's own turn: thoughts, texts and calls, each in its place.
+priv fn responses_reply(mut out: std.bytes.Bytes, t: Turn, owner: str) {
+    let phase = ""
+    for b in t.blocks {
+        match b {
+            .Thought { text, signature } => {
+                phase = ""
+                if !signature.starts_with(RESPONSES_MARK) { continue }
+                let v = std.json.Value.parse(signature[RESPONSES_MARK.len()..]) ?? std.json.Value.Null
+                phase = ocb.text_at(v, "phase")
+                if ocb.text_at(v, "for") == owner { responses_thought(mut out, text, v) }
+            },
+            .Text { text } => {
+                if text.is_empty() { continue }
+                put_comma(mut out)
+                out.push_str("{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",")
+                put_field(mut out, "text", text)
+                out.push_str("}]")
+                if phase is "commentary" | "final_answer" { out.push_str(",\"phase\":\"$phase\"") }
+                out.push_byte('}')
+            },
+            .Call { id, name, args } => {
+                put_comma(mut out)
+                out.push_str("{\"type\":\"function_call\",\"status\":\"completed\",")
+                put_field(mut out, "call_id", responses_call_id(id))
+                out.push_byte(',')
+                put_field(mut out, "name", sent_name(name))
+                out.push_byte(',')
+                put_field(mut out, "arguments", call_object(args))
+                out.push_byte('}')
+            },
+            .Result { .. } | .File { .. } => {},
+        }
+    }
+}
+
+/// The ID of a call as it was, or one that fits when another provider made it.
+priv fn responses_call_id(id: str) -> str { if id.len() <= 64 && !id.is_empty() { id.clone() } else { "call_${hashed(id, 16)}" } }
+
+priv fn responses_thought(mut out: std.bytes.Bytes, text: str, v: std.json.Value) {
+    let data = ocb.text_at(v, "data")
+    if data.is_empty() { return }
+    put_comma(mut out)
+    out.push_str("{\"type\":\"reasoning\",")
+    put_field(mut out, "id", ocb.text_at(v, "id"))
+    out.push_str(",\"summary\":[")
+    // The parts of it as they came. Between them are two line breaks that were put there for the person.
+    let at: u64 = 0
+    if v.get_view("parts") is .Some(parts) {
+        for i in 0..parts.len() {
+            let n = if parts.at_view(i) is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+            if n > text.len() || at + n > text.len() || !text.is_char_boundary(at) || !text.is_char_boundary(at + n) { break }
+            put_comma(mut out)
+            out.push_str("{\"type\":\"summary_text\",")
+            put_field(mut out, "text", text[at..at + n])
+            out.push_byte('}')
+            at += n + 2
+        }
+    }
+    out.push_str("],")
+    put_field(mut out, "encrypted_content", data)
+    out.push_byte('}')
+}
+
+// --- Replies ---
+
+/// What a reply over this API is made of, while it arrives.
+pub struct Items {
+    /// For whom thoughts are locked: see `thought_owner`.
+    pub owner: str = ""
+    /// The thought being read: which part of it, and how long the ones so far are.
+    part: u64 = 0
+    parts: Vec<u64> = []
+    /// A thought that has ended, until what comes after it says what goes along with it.
+    ended: Option<(str, str)> = .None
+    /// How many items have begun, and whether the text or thought being read has come in pieces. Some
+    /// servers send items only whole.
+    begun: u64 = 0
+    came: bool = false
+    /// Whether the provider said that the reply was refused.
+    refused: bool = false
+}
+
+@cold
+fn Reply.on_responses(mut r: Reply, v: std.json.Value, on: (Delta) -> ()) {
+    let kind = ocb.text_at(v, "type")
+    match kind {
+        "response.output_item.added" => if v.get_view("item") is .Some(item) { r.item_begins(ocb.num_at(v, "output_index"), item, on) },
+        "response.output_item.done" => if v.get_view("item") is .Some(item) { r.item_ends(ocb.num_at(v, "output_index"), item, on) },
+        "response.output_text.delta" | "response.refusal.delta" => {
+            if kind == "response.refusal.delta" { r.items.refused = true }
+            r.items.came = true
+            let text = ocb.text_at(v, "delta")
+            if !text.is_empty() { on(.Text(text)) }
+        },
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" | "response.reasoning.delta" => r.think(ocb.num_at(v, "summary_index"), ocb.text_at(v, "delta"), on),
+        "response.function_call_arguments.delta" => if r.call_at(ocb.num_at(v, "output_index")) is .Some(i) { r.add_args(i, ocb.text_at(v, "delta"), on) },
+        "response.function_call_arguments.done" => if r.call_at(ocb.num_at(v, "output_index")) is .Some(i) { if !r.calls[i].has_args { r.add_args(i, ocb.text_at(v, "arguments"), on) } },
+        "response.completed" | "response.incomplete" => {
+            r.sign_ended("", on)
+            if v.get_view("response") is .Some(x) { r.response_ends(x, kind == "response.incomplete") } else { r.finish = .Some(.Stop) }
+            r.whole = true
+        },
+        "response.failed" | "error" => { r.failed = .Some(responses_error(v, r.head.status)) },
+        _ => if v.get_view("error") is .Some(e) && !e.is_null() && kind.is_empty() { r.failed = .Some(responses_error(v, r.head.status)) },
+    }
+}
+
+/// The call at this place of the output.
+priv fn Reply.call_at(r: Reply, index: u64) -> Option<u64> { r.calls.find_index({ c => c.index == index }) }
+
+priv fn Reply.item_begins(mut r: Reply, index: u64, item: std.json.Value, on: (Delta) -> ()) {
+    let kind = ocb.text_at(item, "type")
+    r.sign_ended(if kind == "message" { ocb.text_at(item, "phase") } else { "" }, on)
+    r.items.came = false
+    r.items.begun = index + 1
+    match kind {
+        "reasoning" => {
+            r.items.part = 0
+            r.items.parts = []
+            r.thought_shown = false
+        },
+        "function_call" => {
+            let id = ocb.text_at(item, "call_id")
+            r.calls.push(OpenCall { index, said: id.clone(), id: if id.is_empty() { "" } else { r.free_id(id) }, name: ocb.text_at(item, "name") })
+            r.open_call(r.calls.len() - 1, on)
+        },
+        _ => {},
+    }
+}
+
+/// An item as a whole. What did not come in pieces is taken from here.
+priv fn Reply.item_ends(mut r: Reply, index: u64, item: std.json.Value, on: (Delta) -> ()) {
+    if index >= r.items.begun { r.item_begins(index, item, on) }
+    match ocb.text_at(item, "type") {
+        "message" => if !r.items.came {
+            for part in objects_at(item, "content") {
+                let text = if ocb.text_at(part, "type") == "refusal" { r.items.refused = true; ocb.text_at(part, "refusal") } else { ocb.text_at(part, "text") }
+                if !text.is_empty() { on(.Text(text)) }
+            }
+        },
+        "reasoning" => {
+            if !r.items.came {
+                let i: u64 = 0
+                for part in objects_at(item, "summary") { r.think(i, ocb.text_at(part, "text"), on); i += 1 }
+            }
+            r.items.ended = .Some((ocb.text_at(item, "id"), ocb.text_at(item, "encrypted_content")))
+        },
+        "function_call" => {
+            let .Some(i) = r.call_at(index) else { return }
+            if !r.calls[i].has_args { r.add_args(i, ocb.text_at(item, "arguments"), on) }
+        },
+        _ => {},
+    }
+}
+
+priv fn objects_at(v: std.json.Value, name: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(list) = v.get_view(name) else { return out }
+    if list.is_array() { for i in 0..list.len() { if list.at_view(i) is .Some(x) && x.is_object() { out.push(x.to_owned()) } } }
+    out
+}
+
+/// Shows more of a thought. Its parts are headed paragraphs, and come without anything between them.
+priv fn Reply.think(mut r: Reply, part: u64, text: str, on: (Delta) -> ()) {
+    if text.is_empty() { return }
+    r.items.came = true
+    if r.items.parts.is_empty() { r.items.part = part; r.items.parts.push(0) }
+    else if part != r.items.part {
+        r.items.part = part
+        r.items.parts.push(0)
+        r.show_thought("\n\n", on)
+    }
+    r.items.parts[r.items.parts.len() - 1] += text.len()
+    r.show_thought(text, on)
+}
+
+/// Ends the thought that was read last, together with the phase of the text that follows it.
+priv fn Reply.sign_ended(mut r: Reply, phase: str, on: (Delta) -> ()) {
+    let .Some((id, data)) = std.mem.take(mut r.items.ended) else { return }
+    // One that says nothing and cannot go back is none.
+    if data.is_empty() && !r.thought_shown { return }
+    let parts = ["$n" for n in r.items.parts]
+    r.sign("$RESPONSES_MARK{\"for\":${ocb.quote(r.items.owner)},\"id\":${ocb.quote(id)},\"parts\":[${std.text.join(parts, ",")}],\"phase\":${ocb.quote(phase)},\"data\":${ocb.quote(data)}}", on)
+}
+
+priv fn Reply.response_ends(mut r: Reply, x: std.json.Value, cut: bool) {
+    if x.get_view("usage") is .Some(u) && u.is_object() { r.tokens = responses_tokens(u); r.counted = true }
+    let why = if x.get_view("incomplete_details") is .Some(d) { ocb.text_at(d, "reason") } else { "" }
+    r.finish = .Some(match why {
+        "max_output_tokens" => .Length,
+        "content_filter" => .Filtered,
+        _ => if cut { .Unknown } else if r.items.refused && r.calls.is_empty() { .Filtered } else { .Stop },
+    })
+}
+
+/// Cached tokens are counted within the input, and thoughts within the output; here each is counted once.
+priv fn responses_tokens(u: std.json.Value) -> Tokens {
+    let (cached, written) = if u.get_view("input_tokens_details") is .Some(d) { (count_at(d, "cached_tokens"), count_at(d, "cache_write_tokens")) } else { (0u64, 0u64) }
+    let reasoning = if u.get_view("output_tokens_details") is .Some(d) { count_at(d, "reasoning_tokens") } else { 0 }
+    Tokens { input: minus_or_zero(count_at(u, "input_tokens"), cached + written), output: minus_or_zero(count_at(u, "output_tokens"), reasoning), reasoning, cache_read: cached, cache_write: written, charged: charged_in(u) }
+}
+
+/// An error in the stream: at the top, under `error`, or under the response's own.
+priv fn responses_error(v: std.json.Value, status: u16) -> ModelError {
+    let e = v.clone()
+    if v.get_view("response") is .Some(x) && x.get_view("error") is .Some(y) && !y.is_null() { e = y.to_owned() }
+    if v.get_view("error") is .Some(x) && !x.is_null() { e = x.to_owned() }
+    let words = if e.is_str() { e.as_str() ?? "" } else { ocb.text_at(e, "message") }
+    let code = ocb.text_at(e, "code")
+    if words.trim().is_empty() { words = if code.is_empty() { "The provider reported an error in the middle of the reply." } else { code.clone() } }
+    let refused = code.starts_with("invalid_") || code is "context_length_exceeded" | "insufficient_quota" | "model_not_found" | "unsupported_parameter"
+    plan_error(ModelError { status, message: short_error(words), again: !refused && !is_quota(v.encode()) }, v.encode())
+}
+
+// --- Plans ---
+
+/// Errors that are about the use of a ChatGPT plan, by the codes OpenAI gives them, in words for the
+/// person. `said` is all that came.
+pub fn plan_error(e: ModelError, said: str) -> ModelError {
+    for code in ["subscription_sharing_usage_limit_exceeded", "subscription_sharing_workplace_individual_usage_limit_exceeded"] {
+        if said.contains(code) { return ModelError { status: 429, message: "A usage limit of your ChatGPT plan is reached, or the one for this app. See and change it at $PLAN_USAGE" } }
+    }
+    for code in ["subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable"] { if said.contains(code) { return ModelError { again: true, ..e.clone() } } }
+    if said.contains("subscription_sharing_user_not_eligible") { return ModelError { again: false, message: "Your ChatGPT plan cannot be used here: ${e.message}", ..e.clone() } }
+    for code in ["subscription_sharing_", "chatpass_v2_"] { if said.contains(code) { return ModelError { again: false, ..e.clone() } } }
+    e.clone()
+}
+
+/// What is said of a request that is larger than ChatGPT takes.
+priv fn plan_size_error(e: ModelError, bytes: u64) -> ModelError {
+    ModelError { status: 413, message: "ChatGPT did not take this request: it is ${bytes / 100_000 / 10}.${bytes / 100_000 % 10} MB with the files in it. Use smaller pictures, or start a new session.", ..e.clone() }
+}

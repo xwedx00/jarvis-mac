@@ -1,0 +1,194 @@
+namespace engine
+
+// What a prompt brings along: files, folders and pictures that were named or pasted. `blobs.blood`
+// keeps them, and `model.blood` sends them.
+
+/// A prompt as the screen sends it: `text`, and `files` and `agents` as in OpenCode. Of an agent only
+/// the words in the text reach the model.
+pub fn Hub.read_prompt(h: Hub, info: SessionInfo, body: std.json.Value) -> Saved needs { Io } fails { Refusal } {
+    let files: Vec<Attached> = []
+    if body.get_view("files") is .Some(list) { for i in 0..(if list.is_array() { list.len() } else { 0 }) {
+        let .Some(f) = list.at_view(i) else { continue }
+        try { files.push(h.attach(f)?) } catch { Refusal { status, tag, message, about } => {
+            // The prompt is not sent, so what was read for it is not kept either.
+            drop_blobs(h.setup.place.data, [x.hash.clone() for x in files])
+            fail Refusal { status, tag, message, about }
+        } }
+    } }
+    h.state.with { mut s => s.files.forget() }
+    files.append_move(h.read_skills(info.directory, body)?)
+    Saved { id: "", kind: .User, text: ocb.text_at(body, "text"), files, before: ocb.text_at(body, "before") }
+}
+
+/// Reads one of them. Naming a file is the person's own act, so nobody is asked: only the screen sends
+/// prompts, and nothing a model wrote gets here.
+fn Hub.attach(h: Hub, f: std.json.Value) -> Attached needs { Io } fails { Refusal } {
+    let uri = ocb.text_at(f, "uri")
+    let name = ocb.text_at(f, "name")
+    let data = h.setup.place.data.clone()
+    let a = try {
+        if uri.starts_with("media:") { attach_pasted(data, uri[6..].clone(), name)? }
+        else if uri.starts_with("file:///") { attach_file(data, uri, name, h.keys())? }
+        else { fail AttachFault { text: "Only files on this computer can be attached" } }
+    } catch { AttachFault { text } => fail invalid(text) }
+    // `ocb run` reads its files itself, as OpenCode's does: where they are is not told.
+    if ocb.flag_at(f, "inline") { a.from = "" }
+    if f.get_view("source") is .Some(s) && ocb.text_at(s, "uri").starts_with("file:///") { a.from = ocb.text_at(s, "uri") }
+    if f.get_view("mention") is .Some(m) {
+        a.mention = ocb.text_at(m, "text")
+        a.start = ocb.num_at(m, "start")
+        a.end = ocb.num_at(m, "end")
+    }
+    a
+}
+
+/// Why something cannot be attached, in words for the person.
+@derive(Eq, Show)
+pub struct AttachFault { pub text: str }
+
+/// The path in a `file:` address.
+pub fn path_of_uri(uri: str) -> str {
+    let end = uri.find("?") ?? uri.len()
+    // Only queries write a space as `+`.
+    decoded(uri[std.num.min(7, end)..end].clone().replace("+", "%2B"))
+}
+
+/// The lines a `file:` address asks for, as in `?start=7&end=20`: from the first to the last, both 1
+/// or more. An end of 0 is the end of the file, and a start of 0 means all of it.
+priv fn lines_of_uri(uri: str) -> (u64, u64) {
+    let r = Route.parse(uri[(uri.find("?") ?? uri.len())..].clone())
+    (std.text.parse_u64(r.get("start")) ?? 0, std.text.parse_u64(r.get("end")) ?? 0)
+}
+
+/// Keeps a file or the names in a folder. `keys` are left out of a text, as they are out of what tools
+/// read: a key must not get to another provider than its own.
+pub fn attach_file(data: str, uri: str, name: str, keys: Vec<str>) -> Attached needs { std.sys.Fs, std.sys.Process } fails { AttachFault } {
+    let path = path_of_uri(uri)
+    let label = if name.is_empty() { leaf_of(path) } else { name }
+    try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd)?
+        let base = "file://${ocb.encoded(path)}"
+        if st.kind is .Dir {
+            let names = folder_names(path)?
+            return Attached { hash: keep_blob(data, names)?, mime: "application/x-directory", name: label, size: names.len(), from: base }
+        }
+        if !(st.kind is .File) { fail AttachFault { text: "$label is neither a file nor a folder" } }
+        if st.len > ATTACHED_MAX { fail AttachFault { text: "$label is too large to attach: ${size_text(ATTACHED_MAX)} is the most" } }
+        let bytes = std.sys.Fs.read_regular_bounded_fd(fd, ATTACHED_MAX)?
+        let mime = sort_of_bytes(bytes.view_of())
+        if mime == "text/plain" {
+            let (first, last) = lines_of_uri(uri)
+            let text = bytes.to_str() ?? ""
+            if first > 0 { text = cut_lines(text, first, last) }
+            text = hide_keys(text, keys)
+            let from = if first == 0 { base } else { "$base?start=$first${if last > 0 { "&end=$last" } else { "" }}" }
+            return Attached { hash: keep_blob(data, text)?, mime, name: label, size: text.len(), from }
+        }
+        if mime.starts_with("image/") {
+            let p = fit_picture(move bytes, label, data)?
+            return Attached { hash: keep_blob(data, p.bytes.view_of())?, mime: p.mime, name: label, size: p.bytes.len(), from: base }
+        }
+        // Of what no model takes only the name is of use.
+        if mime != "application/pdf" { bytes.clear() }
+        Attached { hash: keep_blob(data, bytes.view_of())?, mime, name: label, size: bytes.len(), from: base }
+    } catch {
+        AttachFault { text } => fail AttachFault { text },
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => fail AttachFault { text: "$label is not there any more" },
+        std.sys.IoError { kind, .. } => fail AttachFault { text: "$label could not be read: ${kind.message()}" },
+    }
+}
+
+/// The lines `first` to `last` of a text, as `attach_file` counts them.
+priv fn cut_lines(text: str, first: u64, last: u64) -> str {
+    let b: [u8] = text
+    let from: u64 = 0
+    let line: u64 = 1
+    while line < first && from < b.len() { from = std.num.min(std.bytes.find_byte(b, from, b.len(), '\n') + 1, b.len()); line += 1 }
+    if last < first { return text[from..].clone() }
+    let to = from
+    while line < last && to < b.len() { to = std.num.min(std.bytes.find_byte(b, to, b.len(), '\n') + 1, b.len()); line += 1 }
+    text[from..std.bytes.find_byte(b, to, b.len(), '\n')].clone()
+}
+
+/// What is in a folder: folders first, each with a `/`, then files. Links are left out, as in OpenCode.
+priv fn folder_names(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(path)?
+    entries.sort_by { a, b => std.text.cmp(std.text.ascii_lower_str(a.name), std.text.ascii_lower_str(b.name)) }
+    let names: Vec<str> = ["${e.name}/" for e in entries if e.kind is .Dir]
+    for e in entries { if e.kind is .File { names.push(e.name.clone()) } }
+    std.text.join(names, "\n")
+}
+
+// --- Pasted things ---
+
+/// Where what was pasted waits until its prompt is sent, one folder for each running program. It is
+/// kept there as `keep_blob` keeps things, for this user only.
+pub fn pasted_dir(data: str) -> str needs { std.sys.Process } { "$data/pasted/${std.sys.Process.pid()}" }
+
+/// Makes a folder that only this user can look into.
+pub fn make_private_dir(dir: str) -> Result<(), std.sys.IoError> needs { std.sys.Fs } { try make_log_dirs(dir) }
+
+/// Keeps what was pasted with the sessions.
+priv fn attach_pasted(data: str, hash: str, name: str) -> Attached needs { std.sys.Fs, std.sys.Process } fails { AttachFault } {
+    let label = if name.is_empty() { "What was pasted" } else { name }
+    if blob_path(data, hash).is_none() {
+        let .Some(from) = blob_path(pasted_dir(data), hash) else { fail AttachFault { text: "$label is not there any more. Paste it again." } }
+        // It stays where it is too: the prompt may be sent again after its session is deleted.
+        let moved: Result<(), std.sys.IoError> = try { make_log_dirs("$data/$BLOBS")?; std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str("$data/$BLOBS/$hash"))? }
+        if moved is .Err(e) && !(e.kind is .Exists) {
+            let bytes = read_blob(pasted_dir(data), hash) ?? []
+            let kept: Result<str, std.sys.IoError> = try keep_blob(data, bytes)
+            if kept is .Err(k) { fail AttachFault { text: "$label could not be kept: ${k.kind.message()}" } }
+        }
+    }
+    let .Some(bytes) = read_blob(data, hash) else { fail AttachFault { text: "$label could not be read" } }
+    Attached { hash: hash.clone(), mime: sort_of_bytes(bytes), name: name.clone(), size: bytes.len() }
+}
+
+/// Removes what programs that have ended left there, and what this one did when `own` is set.
+pub fn drop_pasted(data: str, own: bool) needs { std.sys.Fs, std.sys.Process } {
+    for e in std.sys.Fs.list("$data/pasted") ?? [] {
+        let pid = std.text.parse_u64(e.name) ?? continue
+        let mine = pid == std.sys.Process.pid().to_u64()
+        if is_ended(pid) || (mine && own) { std.sys.Fs.remove_tree("$data/pasted/${e.name}") ?? () }
+    }
+}
+
+// --- Finding files ---
+
+/// What is in a folder, folders first, as paths relative to `root`.
+priv fn list_folder(root: str, path: str) -> (u16, str) needs { std.sys.Fs } fails { Refusal } {
+    let dir = std.path.normalize(if path.starts_with("/") { path.clone() } else { "$root/$path" })
+    let names = folder_names(dir) catch { _ => fail Refusal { status: 404, tag: "FileNotFoundError", message: "Directory not found: $path", about: "\"path\":${ocb.quote(path)}," } }
+    let items: Vec<str> = []
+    for n in names.split("\n") {
+        if n.is_empty() { continue }
+        let kind = if n.ends_with("/") { "directory" } else { "file" }
+        items.push("{\"path\":${ocb.quote(std.path.relative(root, "$dir/$n"))},\"type\":\"$kind\"}")
+    }
+    (200, "{\"location\":{\"directory\":${ocb.quote(root)}},\"data\":[${std.text.join(items, ",")}]}")
+}
+
+/// `/api/fs/find`, for finding files to name.
+pub fn Hub.on_files(h: Hub, method: str, parts: Vec<str>, r: Route, mut todo: Vec<Job>) -> (u16, str) needs { Io } fails { Refusal } {
+    if method != "get" || !(parts == ["find"] || parts == ["list"]) { fail no_such(method, r) }
+    let root = r.get("location[directory]")
+    if root.is_empty() { root = h.setup.place.root.clone() }
+    if parts == ["list"] { return list_folder(root, r.get("path"))? }
+    root = std.sys.Fs.resolve(root) ?? root
+    let sort: PathSort = match r.get("type") { "file" => .File, "directory" => .Folder, _ => .Any }
+    let now = now_ms()
+    // The list is out of the shared state while it is searched, so nobody else has to wait.
+    let (lists, due, edition, whole, cut) = h.state.with { mut s =>
+        let (lists, due) = s.files.take_out(root, now)
+        (lists, due, s.files.edition, s.files.whole, s.files.cut)
+    }
+    if due { todo.push(.Files { root: root.clone(), edition }) }
+    let found = find_paths(lists, r.get("query"), sort, std.num.clamp(std.text.parse_u64(r.get("limit")) ?? 50, 1, 1_000))
+    h.state.with { mut s => s.files.put_back(edition, lists) }
+    let entries = ["{\"path\":${ocb.quote(p)},\"type\":\"${if p.ends_with("/") { "directory" } else { "file" }}\"}" for p in found]
+    // `scanning` and `cut` are not in OpenCode's answer, which waits until it has them all.
+    (200, "{\"location\":{\"directory\":${ocb.quote(root)}},\"data\":[${std.text.join(entries, ",")}],\"scanning\":${!whole},\"cut\":$cut}")
+}

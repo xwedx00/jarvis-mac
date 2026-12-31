@@ -1,0 +1,40 @@
+namespace engine
+
+// References: folders and repositories beside the project that the person and the model can go by a name.
+
+/// A reference with the folder it stands for.
+@derive(Eq, Show)
+pub struct Reference { pub name: str, pub path: str, pub about: Option<str> = .None, pub hidden: bool = false, pub repository: str = "", pub branch: str = "" }
+
+/// The references, in the order the settings have them. A repository stands for the folder it is fetched into.
+pub fn Settings.references(s: Settings, place: Place) -> Vec<Reference> {
+    let out: Vec<Reference> = []
+    for x in s.small.references {
+        if x.path.is_empty() {
+            let r = read_repository(x.repository) ?? continue
+            out.push(Reference { name: x.name.clone(), path: r.folder(place.data, x.branch), about: if x.about.is_empty() { .None } else { .Some(x.about.clone()) }, hidden: x.hidden, repository: x.repository.clone(), branch: x.branch.clone() })
+            continue
+        }
+        let path = if x.path == "~" || x.path.starts_with("~/") { "${place.home}${x.path[1..]}" } else if x.path.starts_with("/") { x.path.clone() } else { "${x.dir}/${x.path}" }
+        out.push(Reference { name: x.name.clone(), path: std.path.normalize(path), about: if x.about.is_empty() { .None } else { .Some(x.about.clone()) }, hidden: x.hidden })
+    }
+    out
+}
+
+/// `/api/reference`.
+pub fn Hub.on_references(h: Hub, method: str, parts: Vec<str>, r: Route, body: std.json.Value, mut todo: Vec<Job>) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    let root = r.get("location[directory]")
+    if root.is_empty() { root = h.setup.place.root.clone() }
+    // Not in OpenCode, which fetches at the start.
+    if method == "post" && parts == ["fetch"] { h.fetch_due(root); return NOTHING }
+    if method != "get" || !parts.is_empty() { fail no_such(method, r) }
+    h.look_again(root, mut todo)
+    h.fetch_missing(root)
+    let items: Vec<str> = []
+    for x in h.settings_for(root).references(h.setup.place) {
+        let path = ocb.quote(x.path)
+        let about = if x.about is .Some(a) { ",\"description\":${ocb.quote(a)}" } else { "" }
+        items.push("{\"name\":${ocb.quote(x.name)},\"path\":$path$about${if x.hidden { ",\"hidden\":true" } else { "" }},\"source\":${if x.repository.is_empty() { "{\"type\":\"local\",\"path\":$path}" } else { "{\"type\":\"git\",\"repository\":${ocb.quote(x.repository)}${if x.branch.is_empty() { "" } else { ",\"branch\":${ocb.quote(x.branch)}" }}}" }}}")
+    }
+    (200, "{\"location\":{\"directory\":${ocb.quote(root)}},\"data\":[${std.text.join(items, ",")}]}")
+}

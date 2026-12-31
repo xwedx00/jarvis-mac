@@ -1,0 +1,478 @@
+namespace engine
+
+// What messages to and from MCP servers mean: the greeting, the list of tools, what a tool came back
+// with, and the questions that a server has itself. The words follow OpenCode's.
+
+priv fn hello_json() -> str {
+    "{\"protocolVersion\":\"${MCP_VERSIONS[0]}\",\"capabilities\":{\"elicitation\":{\"form\":{},\"url\":{}},\"roots\":{}},\"clientInfo\":{\"name\":\"ocb\",\"version\":\"${ocb.VERSION}\"}}"
+}
+
+/// A call of a tool. Being told how far it is keeps some connections open that would be closed for silence.
+priv fn call_json(tool: str, args: std.json.Value, call: str, sid: str) -> str {
+    "{\"name\":${ocb.quote(tool)},\"arguments\":${args.encode()},\"_meta\":{\"progressToken\":${ocb.quote(call)},\"ai.opencode/sessionID\":${ocb.quote(sid)}}}"
+}
+
+// --- What comes without being asked for ---
+
+/// Takes a message that is no answer. `by` is the call it came for, when that is known.
+pub fn Hub.hear_line(h: Hub, name: str, line: str, by: Option<McpCaller>) needs { Io, Parts } {
+    let v = std.json.Value.parse(line) ?? std.json.Value.Null
+    if v.is_array() { for m in messages_in(line) { h.hear_line(name, m, by) }; return }
+    if !v.is_object() {
+        // OpenCode goes on, too. It can say why a server that never answers does not.
+        h.on_server(name) { mut x => if x.now.stray.is_empty() { x.now.stray = ocb.fit(ocb.tidy(line), 200) } }
+        return
+    }
+    let method = ocb.text_at(v, "method")
+    if method.is_empty() { return }
+    let id = if v.get_view("id") is .Some(x) { x.encode() } else { "" }
+    let params = if v.get_view("params") is .Some(p) { p.to_owned() } else { std.json.Value.Null }
+    if id.is_empty() {
+        match method {
+            "notifications/tools/list_changed" => h.tools_changed(name),
+            "notifications/prompts/list_changed" => h.server_chore(name, .Prompts),
+            "notifications/cancelled" => if params.get_view("requestId") is .Some(x) { h.question_gone(name, x.encode()) },
+            "notifications/elicitation/complete" => h.link_done(name, ocb.text_at(params, "elicitationId")),
+            _ => {},
+        }
+        return
+    }
+    match method {
+        "ping" => h.say(name, answer_json(id, "{}")),
+        "roots/list" => h.say(name, answer_json(id, "{\"roots\":[{\"uri\":${ocb.quote("file://${ocb.encoded(h.setup.place.root)}")}}]}")),
+        "elicitation/create" => h.server_chore(name, .Ask { id, params, by: by.clone() }),
+        _ => h.say(name, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"),
+    }
+}
+
+priv fn answer_json(id: str, result: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}" }
+
+/// The server says that its tools changed. While it is still being greeted they are about to be listed.
+fn Hub.tools_changed(h: Hub, name: str) {
+    let due = false
+    h.on_server(name) { mut x =>
+        x.now.stale = true
+        due = x.phase == .Connected && !x.now.listing && !x.chores.any({ c => c is .List })
+    }
+    if due { h.server_chore(name, .List) }
+}
+
+// --- Tools ---
+
+/// The most pages of tools that are read, and the most a tool may say about itself.
+priv const MCP_PAGES: u64 = 100
+/// After so many no more are asked for. Fewer are offered.
+priv const MCP_TOOLS: u64 = 1_000
+priv const MCP_TOOL_MAX: u64 = 200_000
+/// How many of the tools that cannot be used are named.
+priv const MCP_FAULTS: u64 = 8
+
+/// Lists the tools of a server and puts them on the table.
+pub fn Hub.take_tools(h: Hub, name: str, slot: u64) -> Result<(), McpFault> needs { Io, Parts } {
+    let ms = if h.server_def(name) is .Some(d) { d.list_ms } else { 0 }
+    let found: Vec<ExtraTool> = []
+    let faults: Vec<str> = []
+    let cursor = ""
+    for _ in 0..MCP_PAGES {
+        let got = h.ask_patiently(name, "tools/list", if cursor.is_empty() { "{}" } else { "{\"cursor\":${ocb.quote(cursor)}}" }, slot, or_else(ms, MCP_LIST_MS))
+        if got is .Err(e) { return .Err(McpFault { text: "Its tools could not be listed. ${e.text}", ..e.clone() }) }
+        let v = std.json.Value.parse(got.ok() ?? "") ?? std.json.Value.Null
+        if v.get_view("tools") is .Some(list) {
+            for i in 0..list.len() {
+                let .Some(t) = list.at_view(i) else { continue }
+                match read_tool(name, t) { .Ok(x) => found.push(x.clone()), .Err(why) => faults.push(why.clone()) }
+            }
+        }
+        let next = ocb.text_at(v, "nextCursor")
+        if next.is_empty() || next == cursor || found.len() > MCP_TOOLS { break }
+        cursor = next
+    }
+    faults.append_move(h.offer(name, found))
+    let left = [ocb.fit(ocb.tidy(faults[i]), 200) for i in 0..std.num.min(faults.len(), MCP_FAULTS)]
+    if faults.len() > MCP_FAULTS { left.push("and ${faults.len() - MCP_FAULTS} more") }
+    h.on_server(name) { mut x => x.left_out = left.clone() }
+    h.keep_tools(name, found)
+    .Ok(())
+}
+
+/// Offers the tools of a server in place of those it had. The order does not depend on the server, so that
+/// a provider can use what it has cached.
+pub fn Hub.offer(h: Hub, name: str, tools: Vec<ExtraTool>) -> Vec<str> needs { Parts } {
+    let all = tools.clone()
+    all.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    h.set_tools(.Mcp { server: name.clone() }, all)
+}
+
+/// A tool as a server lists it, or what is wrong with it.
+priv fn read_tool(server: str, v: std.json.Value) -> Result<ExtraTool, str> {
+    let own = ocb.text_at(v, "name")
+    if v.encode().len() > MCP_TOOL_MAX { return .Err("${ocb.fit(own, 64)}: its description is too long") }
+    if own.is_empty() { return .Err("a tool without a name") }
+    let input: std.json.Value = if v.get_view("inputSchema") is .Some(x) { x.to_owned() } else { .Null }
+    if !input.is_object() { return .Err("$own: what it takes is not described") }
+    if input.get_view("type") is .Some(t) && t.as_str() != .Some("object") { return .Err("$own: what it takes is not an object") }
+    let reads = v.get_view("annotations") is .Some(a) && ocb.flag_at(a, "readOnlyHint")
+    let tool = ExtraTool { name: tool_name(server, own), own_name: own.clone(), maker: .Mcp { server: server.clone() }, about: ocb.text_at(v, "description"), schema: tool_schema(input), reads }
+    .Ok(tool)
+}
+
+/// What a tool takes, with the parts that providers insist on, and in an order that stays the same.
+priv fn tool_schema(v: std.json.Value) -> str {
+    let out = "{\"type\":\"object\""
+    if v.get_view("properties") is .Some(p) && p.is_object() { out.push(",\"properties\":"); sorted_json(p, "", false, mut out) }
+    if v.get_view("required") is .Some(r) && all_texts(r) { out.push(",\"required\":"); sorted_json(r, "required", false, mut out) }
+    let names = fields_of(v)
+    names.sort()
+    for n in names {
+        if n is "type" | "properties" | "required" { continue }
+        if v.get_view(n) is .Some(x) { out.push(",${ocb.quote(n)}:"); sorted_json(x, n, false, mut out) }
+    }
+    out.push("}")
+    out
+}
+
+priv fn all_texts(v: std.json.Value) -> bool {
+    if !v.is_array() { return false }
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) && !x.is_str() { return false } }
+    true
+}
+
+/// Writes JSON with the fields of its objects sorted. `name` is that of the field it stands in. What stands
+/// for a value stays as it is: only lists of required names are sorted.
+priv fn sorted_json(v: std.json.Value, name: str, literal: bool, mut out: str) {
+    if v is .List { items } {
+        if !literal && name == "required" && all_texts(v) {
+            let names = [items.get(i).as_str() ?? "" for i in 0..items.len()]
+            names.sort()
+            out.push(list_json(names))
+            return
+        }
+        out.push("[")
+        for i in 0..items.len() { if i > 0 { out.push(",") }; sorted_json(items[i], "", literal, mut out) }
+        out.push("]")
+        return
+    }
+    if !v.is_object() { out.push(v.encode()); return }
+    let names = fields_of(v)
+    names.sort()
+    out.push("{")
+    let first = true
+    for n in names {
+        let .Some(x) = v.get_view(n) else { continue }
+        out.push("${if first { "" } else { "," }}${ocb.quote(n)}:")
+        first = false
+        sorted_json(x, n, literal || n is "const" | "default" | "example" | "examples" | "enum", mut out)
+    }
+    out.push("}")
+}
+
+// --- What a tool came back with ---
+
+/// Whether what is of a type can be read as text.
+priv fn is_textual(mime: str) -> bool {
+    mime.is_empty() || mime.starts_with("text/") || mime.ends_with("+json") || mime.ends_with("+xml") || mime is "application/json" | "application/xml" | "application/javascript" | "application/x-javascript"
+}
+
+/// The ending for a file of a type, or nothing.
+priv fn ending_for(mime: str) -> str {
+    match mime {
+        "audio/mpeg" => ".mp3", "audio/wav" | "audio/x-wav" => ".wav", "audio/ogg" => ".ogg", "audio/mp4" => ".m4a", "audio/flac" => ".flac", "video/mp4" => ".mp4", "video/webm" => ".webm",
+        "image/bmp" => ".bmp", "image/tiff" => ".tiff", "image/avif" => ".avif", "image/heic" => ".heic", "application/zip" => ".zip", "application/gzip" => ".gz", "application/x-tar" => ".tar",
+        "application/octet-stream" => ".bin", _ => "",
+    }
+}
+
+/// The result of a call, as the model gets it.
+priv fn mcp_outcome(v: std.json.Value, data: str, room: Room = Room {}) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let texts: Vec<str> = []
+    let files: Vec<Attached> = []
+    let omitted: u64 = 0
+    let structured = if v.get_view("structuredContent") is .Some(x) && !x.is_null() { x.encode() } else { "" }
+    let failed = ocb.flag_at(v, "isError")
+    let list = v.get_view("content")
+    if list is .Some(items) {
+        for i in 0..(if items.is_array() { items.len() } else { 0 }) {
+            let .Some(p) = items.at_view(i) else { continue }
+            let kind = ocb.text_at(p, "type")
+            let inner = p.get_view("resource")
+            if kind == "text" { texts.push(ocb.text_at(p, "text")) }
+            else if kind == "resource_link" { texts.push(ocb.text_at(p, "uri")) }
+            else if kind == "resource" && inner is .Some(x) && x.get_view("text").is_some() { texts.push(ocb.text_at(x, "text")) }
+            else if kind == "resource" && inner is .Some(x) && (x.get_view("blob").is_none() || ocb.text_at(x, "mimeType").is_empty()) { texts.push(ocb.text_at(x, "uri")) }
+            else {
+                let from: std.json.Value = if kind == "resource" && inner is .Some(x) { x.to_owned() } else if kind is "image" | "audio" { p.to_owned() } else { continue }
+                if failed { continue }
+                match keep_media(from, if kind == "resource" { "blob" } else { "data" }, data) {
+                    .File { file } => files.push(file.clone()),
+                    .Said { text } => texts.push(text.clone()),
+                    .Omitted => { omitted += 1 },
+                }
+            }
+        }
+    }
+    let text = std.text.join(texts, "\n")
+    if failed {
+        text = text.trim().clone()
+        if text.is_empty() { text = if structured.is_empty() { "MCP tool returned an error" } else { structured } }
+        return Outcome { text: fit_output(text, data, room), failed: true }
+    }
+    if omitted > 0 { text = "$text${if text.is_empty() { "" } else { "\n" }}[$omitted image${if omitted == 1 { "" } else { "s" }} omitted: could not be decoded.]" }
+    if texts.is_empty() && files.is_empty() && omitted == 0 { text = structured }
+    Outcome { text: fit_output(text, data, room), files }
+}
+
+/// What became of something that is not text.
+priv enum Media { File { file: Attached }, Said { text: str }, Omitted }
+
+/// Keeps what `field` of a part of a result holds, as base64.
+priv fn keep_media(part: std.json.Value, field: str, data: str) -> Media needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let (encoded, said, uri) = (ocb.text_at(part, field), ocb.text_at(part, "mimeType"), ocb.text_at(part, "uri"))
+    let mime = std.text.ascii_lower_str(said[..said.find(";") ?? said.len()].trim().clone())
+    // Some put line breaks into it.
+    let clean = if encoded.contains("\n") || encoded.contains("\r") || encoded.contains(" ") { encoded.replace("\n", "").replace("\r", "").replace(" ", "") } else { encoded.clone() }
+    if is_media(mime) { return if attach_base64(data, clean, mime, "") is .Some(file) { .File { file } } else { .Omitted } }
+    let label = if uri.is_empty() { "content" } else { uri.clone() }
+    let bytes: Vec<u8> = std.enc.base64_decode_vec(clean, .Standard) ?? return .Said { text: "[Resource $label ($said) could not be decoded]" }
+    if is_textual(mime) { return .Said { text: "[Resource $label ($said)]\n${std.text.from_utf8_lossy(bytes)}" } }
+    let kept: Option<str> = (try save_media(bytes, ending_for(mime), data)).ok()
+    .Said { text: if kept is .Some(path) { "[Binary resource $label ($said, ${bytes.len()} bytes) saved to $path]" } else { "[Binary resource $label ($said, ${bytes.len()} bytes) could not be saved]" } }
+}
+
+/// Saves something among the long outputs, from where it is removed like those.
+priv fn save_media(bytes: [u8], ending: str, data: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let part = new_output_file(data)?
+    errdefer remove_quiet(part)
+    let fd = std.sys.Fs.open(part, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    let path = "${part[..part.len() - 5]}$ending"
+    std.sys.Fs.rename(part, path)?
+    path
+}
+
+// --- Questions a server has for the person ---
+
+/// A field of a question as the screen shows it. The words are OpenCode's.
+priv fn asked_field(key: str, p: std.json.Value, required: bool) -> str {
+    let told = ocb.text_at(p, "title").trim().clone()
+    let about = ocb.text_at(p, "description")
+    // Some servers send "string with format email" for a title.
+    let low = std.text.ascii_lower_str(told)
+    let first = low[..low.find(" ") ?? low.len()].clone()
+    let rest = low[first.len()..].trim().clone()
+    let by_machine = first is "boolean" | "string" | "number" | "integer" | "array" | "object" && (rest.is_empty() || rest == "with" || rest.starts_with("with ") || rest == "in" || rest.starts_with("in "))
+    let title = if !told.is_empty() && !by_machine { told } else if !about.is_empty() { about.clone() } else { key.clone() }
+    let out = "{\"key\":${ocb.quote(key)},\"title\":${ocb.quote(title)}"
+    if !about.is_empty() && about != title { out.push(",\"description\":${ocb.quote(about)}") }
+    if required { out.push(",\"required\":true") }
+    let kind = ocb.text_at(p, "type")
+    let choices = if kind == "array" && p.get_view("items") is .Some(x) { choices_of(x) } else { choices_of(p) }
+    if kind == "array" { out.push(",\"type\":\"multiselect\",\"custom\":false,\"options\":[${std.text.join(choices, ",")}]") }
+    else if kind is "boolean" | "number" | "integer" { out.push(",\"type\":\"$kind\"") }
+    else {
+        out.push(",\"type\":\"string\"")
+        if !choices.is_empty() { out.push(",\"custom\":false,\"options\":[${std.text.join(choices, ",")}]") }
+    }
+    for limit in ["default", "minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems", "format"] { if p.get_view(limit) is .Some(x) { out.push(",\"$limit\":${x.encode()}") } }
+    out.push("}")
+    out
+}
+
+/// The answers to pick from, as `anyOf`, `oneOf` or `enum` give them.
+priv fn choices_of(p: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in ["anyOf", "oneOf"] {
+        if p.get_view(name) is .Some(list) {
+            for i in 0..list.len() { if list.at_view(i) is .Some(o) { out.push("{\"value\":${ocb.quote(ocb.text_at(o, "const"))},\"label\":${ocb.quote(ocb.text_at(o, "title"))}}") } }
+            return out
+        }
+    }
+    let (values, names) = (ocb.texts_at(p, "enum"), ocb.texts_at(p, "enumNames"))
+    for i in 0..values.len() { out.push("{\"value\":${ocb.quote(values[i])},\"label\":${ocb.quote(if i < names.len() { names[i] } else { values[i] })}}") }
+    out
+}
+
+/// What `asked_field` calls the one question of a form that has none, and that of a link.
+priv const JUST_YES: str = "ok"
+priv const LINK_FIELD: str = "elicitation"
+
+/// The fields for a question, or nothing when it is none.
+priv fn asked_fields(params: std.json.Value) -> Vec<str> {
+    if ocb.text_at(params, "mode") == "url" {
+        let url = ocb.text_at(params, "url")
+        if origin_of(url).is_empty() { return [] }
+        return ["{\"key\":\"$LINK_FIELD\",\"type\":\"external\",\"url\":${ocb.quote(url)}}"]
+    }
+    let .Some(schema) = params.get_view("requestedSchema") else { return [] }
+    let needed = ocb.texts_at(schema, "required")
+    let .Some(all) = schema.get_view("properties") else { return [] }
+    let out = [asked_field(key, all.get(key) ?? std.json.Value.Null, needed.contains(key)) for key in fields_of(all)]
+    // OpenCode says yes to these by itself. A server that only wants a yes should get it from the person.
+    if out.is_empty() { ["{\"key\":\"$JUST_YES\",\"type\":\"boolean\",\"title\":\"Do you agree?\",\"required\":true}"] } else { out }
+}
+
+/// What is wrong with the answers to a server's question, or nothing. The screen checks the rest.
+priv fn asked_fault(form: str, answer: std.json.Value) -> str {
+    if !answer.is_object() { return "The answer must be an object" }
+    let v = std.json.Value.parse(form) ?? std.json.Value.Null
+    let .Some(fields) = v.get_view("fields") else { return "" }
+    let known: Vec<str> = []
+    for i in 0..fields.len() {
+        let .Some(f) = fields.at_view(i) else { continue }
+        let key = ocb.text_at(f, "key")
+        known.push(key.clone())
+        let .Some(x) = answer.get_view(key) else {
+            if ocb.flag_at(f, "required") || ocb.text_at(f, "type") == "external" { return "This needs an answer: $key" }
+            continue
+        }
+        let right = match ocb.text_at(f, "type") { "boolean" | "external" => x.is_bool(), "number" | "integer" => x.is_number(), "multiselect" => all_texts(x), _ => x.is_str() }
+        if !right { return "Wrong kind of answer for form field: $key" }
+    }
+    for key in fields_of(answer) { if !known.contains(key) { return "Unknown form field: $key" } }
+    ""
+}
+
+/// The most questions of one server that wait at once.
+priv const MCP_QUESTIONS: u64 = 8
+
+/// Shows a server's question in the session it works for, and sends back the answer.
+pub fn Hub.ask_person(h: Hub, name: str, id: str, params: std.json.Value, by: Option<McpCaller>) needs { Io, Parts } {
+    // A program on this computer does not say which call it asks for. The last one is the best guess.
+    let who = by.clone()
+    if who.is_none() { h.on_server(name) { mut x => for c in x.callers { who = .Some(c.clone()) } } }
+    let fields = asked_fields(params)
+    let many = false
+    h.on_server(name) { mut x => many = x.now.asking.len() >= MCP_QUESTIONS }
+    if many { h.say(name, answer_json(id, "{\"action\":\"cancel\"}")); return }
+    let .Some(c) = who else {
+        // There is no session to show it in.
+        h.say(name, answer_json(id, "{\"action\":\"cancel\"}"))
+        h.emit("mcp.status.changed", h.setup.place.root, "", "{\"server\":${ocb.quote(name)},\"note\":${ocb.quote("The MCP server $name asked for input while no call was under way. It got no answer")}}")
+        return
+    }
+    if fields.is_empty() { h.say(name, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32602,\"message\":\"This question cannot be shown\"}}"); return }
+    let form = Parts.new_id("frm")
+    let link = ocb.text_at(params, "elicitationId")
+    let more = if link.is_empty() { "" } else { ",\"elicitationID\":${ocb.quote(link)}" }
+    let json = "{\"id\":${ocb.quote(form)},\"sessionID\":${ocb.quote(c.sid)},\"title\":${ocb.quote("$name is requesting input")},\"metadata\":{\"kind\":\"mcp-elicitation\",\"server\":${ocb.quote(name)}$more,\"message\":${ocb.quote(ocb.text_at(params, "message"))}},\"fields\":[${std.text.join(fields, ",")}]}"
+    h.on_server(name) { mut x => x.now.asking.push((id.clone(), form.clone())) }
+    h.state.with { mut s => s.forms.push(Form { id: form.clone(), sid: c.sid.clone(), slot: c.slot, directory: c.dir.clone(), json: json.clone(), several: [], by_server: true, call: c.call.clone() }) }
+    h.emit("form.created", c.dir, c.sid, "{\"form\":$json}")
+    while true {
+        // Over when the call is: the server gave up on the answer, or is gone.
+        let over = true
+        h.on_server(name) { mut x => over = h.slots[c.slot].stopped() || !x.callers.contains(c) || !x.now.asking.any({ a => a.1 == form }) }
+        let (end, there) = h.state.with { mut s =>
+            let there = s.forms.any({ f => f.id == form })
+            (take_form(mut s, form, over), there)
+        }
+        if end is .Some(e) {
+            h.question_over(name, form)
+            h.say(name, answer_json(id, given_answer(e, ocb.text_at(params, "mode") == "url")))
+            return
+        }
+        if over {
+            h.question_over(name, form)
+            if there { h.emit("form.cancelled", c.dir, c.sid, "{\"id\":${ocb.quote(form)},\"sessionID\":${ocb.quote(c.sid)}}") }
+            h.say(name, answer_json(id, "{\"action\":\"cancel\"}"))
+            return
+        }
+        h.slots[c.slot].wait(100)
+    }
+}
+
+/// Takes away what was still asked for a call that has ended. This comes before the turn goes on: what a
+/// person types next must not end up in a box that nobody waits for.
+pub fn Hub.end_questions(h: Hub, by: McpCaller) needs { std.sys.Clock, Parts } {
+    let gone = h.state.with { mut s =>
+        let out = [f.id.clone() for f in s.forms if f.by_server && f.sid == by.sid && f.call == by.call && f.end.is_none()]
+        s.forms.retain { f => !out.contains(f.id) }
+        out
+    }
+    for form in gone { h.emit("form.cancelled", by.dir, by.sid, "{\"id\":${ocb.quote(form)},\"sessionID\":${ocb.quote(by.sid)}}") }
+}
+
+/// What the server is told. A link only tells that it was opened.
+priv fn given_answer(e: FormEnd, link: bool) -> str {
+    let .Answered { answer } = e else { return "{\"action\":\"cancel\"}" }
+    let v = std.json.Value.parse(answer) ?? std.json.Value.Null
+    if link { return if ocb.flag_at(v, LINK_FIELD) { "{\"action\":\"accept\"}" } else { "{\"action\":\"cancel\"}" } }
+    if fields_of(v) == [JUST_YES] && v.get_view(JUST_YES) is .Some(x) && x.is_bool() { return if x.as_bool() == .Some(true) { "{\"action\":\"accept\",\"content\":{}}" } else { "{\"action\":\"decline\"}" } }
+    "{\"action\":\"accept\",\"content\":$answer}"
+}
+
+fn Hub.question_over(h: Hub, name: str, form: str) { let _ = h.on_server(name) { mut x => x.now.asking.retain { a => a.1 != form } } }
+
+/// The server takes back its question `id`.
+fn Hub.question_gone(h: Hub, name: str, id: str) {
+    let waiting: Vec<u64> = []
+    h.on_server(name) { mut x =>
+        x.now.asking.retain { a => a.0 != id }
+        waiting = [c.slot for c in x.callers]
+    }
+    for slot in waiting { h.slots[slot].ring() }
+}
+
+/// The server saw by itself that the person is done with its link.
+fn Hub.link_done(h: Hub, name: str, link: str) needs { std.sys.Clock, Parts } {
+    if link.is_empty() { return }
+    let asking: Vec<(str, str)> = []
+    h.on_server(name) { mut x => asking = x.now.asking.clone() }
+    let found: Option<(str, str)> = h.state.with { mut s =>
+        for f in s.forms {
+            let v = std.json.Value.parse(f.json) ?? std.json.Value.Null
+            if asking.any({ a => a.1 == f.id }) && v.get_view("metadata") is .Some(m) && ocb.text_at(m, "elicitationID") == link { return .Some((f.sid.clone(), f.id.clone())) }
+        }
+        .None
+    }
+    if found is .Some(f) { let _ = h.settle_form(f.0, f.1, .Answered { answer: "{\"$LINK_FIELD\":true}" }) }
+}
+
+// --- What a server offered last time ---
+
+// Programs such as `npx` take seconds to start a server. As in OpenCode, its tools from last time are offered
+// at once, and a call waits until it is there.
+
+priv const KEPT_TOOLS: str = "mcp"
+/// How long they are kept without being seen again.
+priv const KEPT_TOOLS_NS: i64 = 2_592_000_000_000_000
+
+/// The file for a server's tools. Its name depends on all that decides what it offers.
+fn Hub.tools_file(h: Hub, d: McpDef) -> str {
+    let about = "${d.name}\n${std.text.join(d.command, "\n")}\n${d.cwd}\n${if d.url.is_empty() { h.setup.place.root } else { d.url }}"
+    for e in d.env { about.push("\n${e.0}=${e.1}") }
+    for x in d.headers { about.push("\n${x.0}: ${x.1}") }
+    "${h.setup.place.data}/$KEPT_TOOLS/${hash_of(about)[..32]}.json"
+}
+
+/// Keeps what a server offers for the next start.
+pub fn Hub.keep_tools(h: Hub, name: str, tools: Vec<ExtraTool>) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(d) = h.server_def(name) else { return }
+    let advice = ""
+    h.on_server(name) { mut x => advice = x.advice.clone() }
+    let rows = ["{\"name\":${ocb.quote(t.own_name)},\"description\":${ocb.quote(t.about)},\"inputSchema\":${t.schema},\"annotations\":{\"readOnlyHint\":${t.reads}}}" for t in tools]
+    let dir = "${h.setup.place.data}/$KEPT_TOOLS"
+    let oldest = std.sys.Clock.wall().ns - KEPT_TOOLS_NS
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let st = std.sys.Fs.stat("$dir/${e.name}") ?? continue
+        if st.modified.ns < oldest { remove_quiet("$dir/${e.name}") }
+    }
+    write_private(h.tools_file(d), std.bytes.of_str("{\"instructions\":${ocb.quote(advice)},\"tools\":[${std.text.join(rows, ",")}]}")) ?? ()
+}
+
+/// Forgets what a server offered: it is not there any more.
+pub fn Hub.forget_kept(h: Hub, name: str) needs { std.sys.Fs } { if h.server_def(name) is .Some(d) { remove_quiet(h.tools_file(d)) } }
+
+/// Offers what a server had when it was here last.
+pub fn Hub.offer_kept(h: Hub, name: str) needs { std.sys.Fs, std.sys.Clock, Parts } {
+    let .Some(d) = h.server_def(name) else { return }
+    let path = h.tools_file(d)
+    let st = std.sys.Fs.stat(path) ?? return
+    if std.sys.Clock.wall().ns - st.modified.ns > KEPT_TOOLS_NS { remove_quiet(path); return }
+    let v = std.json.Value.parse(std.sys.Fs.read_text(path) ?? "") ?? return
+    let .Some(list) = v.get_view("tools") else { return }
+    let tools: Vec<ExtraTool> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(t) && read_tool(name, t) is .Ok(x) { tools.push(x.clone()) } }
+    let _ = h.offer(name, tools)
+    let _ = h.on_server(name) { mut x => x.advice = ocb.text_at(v, "instructions") }
+}

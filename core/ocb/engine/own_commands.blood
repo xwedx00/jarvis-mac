@@ -1,0 +1,336 @@
+namespace engine
+
+// The person's own commands: a text for the model that a name stands for. They are in the settings, and in Markdown
+// files in `command/` and `commands/` of every settings folder. What is typed behind the name goes into the text,
+// and what stands between !` and ` in it is run first.
+
+// --- The files ---
+
+/// The most files one folder is searched for, and how deep.
+priv const MOST_FILES: u64 = 20_000
+priv const MOST_DEEP: u64 = 32
+
+/// A folder that is being searched: where it is, and which folders it stands in, itself included.
+priv struct Below { path: str, inside: Vec<std.sys.FileId> }
+
+/// The files below a folder that are `wanted` by their name, hidden ones too, in the order of their paths. A folder is
+/// only looked into when it is wanted as well, for which `wanted` gets true. With `follows` that goes for links to
+/// folders too, but not for one that leads to where it stands itself. `stamps` gets every folder that was looked at.
+pub fn files_below(dir: str, follows: bool, wanted: (str, bool) -> bool, mut stamps: Vec<Stamp>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let left: Vec<Below> = [Below { path: dir.clone(), inside: [] }]
+    while !left.is_empty() {
+        let at = left.pop() ?? break
+        let .Some(st) = stat_through(at.path) else { continue }
+        let .Some(id) = st.file_id() else { continue }
+        if !(st.kind is .Dir) || at.inside.contains(id) || at.inside.len() >= MOST_DEEP { continue }
+        stamps.push(Stamp { path: at.path.clone(), ns: st.modified.ns, size: st.len })
+        let inside = at.inside.clone()
+        inside.push(id)
+        for e in std.sys.Fs.list(at.path) ?? [] {
+            if out.len() >= MOST_FILES { break }
+            let path = "${at.path}/${e.name}"
+            let kind = if e.kind is .Symlink { if stat_through(path) is .Some(x) { x.kind } else { e.kind } } else { e.kind }
+            if kind is .Dir { if (follows || e.kind is .Dir) && wanted(e.name, true) { left.push(Below { path, inside: inside.clone() }) } }
+            else if kind is .File && wanted(e.name, false) { out.push(path) }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Whether a file is one for a command. macOS does not care about capitals, and neither does OpenCode there.
+priv fn is_markdown(name: str) -> bool { (if std.os.target() is .MacOs { ocb.lower(name) } else { name.clone() }).ends_with(".md") }
+
+/// The file that a path in a settings folder really is, when it is none of the project's own and the folder is.
+pub fn leads_out_of(s: Shelf, top: str, real: str) -> str needs { std.sys.Fs } {
+    if s.voice == .Own { return "" }
+    // Of the project is what is in the folder that has `.opencode`. That, or a folder in it, can be a link itself.
+    let whole = folder_of(s.path)
+    for dir in [if whole == "/" { s.path.clone() } else { whole }, top.clone()] { if path_within(std.sys.Fs.resolve(dir) ?? return real.clone(), real) { return "" } }
+    real.clone()
+}
+
+/// Reads the commands in one settings folder.
+fn Reading.read_commands(mut g: Reading, s: Shelf) needs { std.sys.Fs } {
+    let found: Vec<(str, str)> = []
+    for kind in ["command", "commands"] {
+        let dir = "${s.path}/$kind"
+        for path in files_below(dir, true, { name, folder => folder || is_markdown(name) }, mut g.stamps) {
+            let name = path[dir.len() + 1..].clone()
+            found.push((if name.ends_with(".md") { name[..name.len() - 3].clone() } else { name }, path.clone()))
+        }
+    }
+    for (name, path) in found {
+        g.stamps.push(stamp_of(path))
+        let real = std.sys.Fs.resolve(path) ?? continue
+        let .Some(text) = read_small(real) else { g.faults.push("$path: it cannot be read, or is larger than 1 MB"); continue }
+        let .Some((head, body)) = split_front(text) else { g.faults.push("$path: what stands between the two `---` lines cannot be read"); continue }
+        let v = std.json.object()
+        for k in fields_of(head) { if k != "template" { carry(mut v, head, k, k) } }
+        v.push("template", .Str(body.trim().clone()))
+        let leads = leads_out_of(s, g.top, real)
+        if leads.is_empty() { g.files.push(path.clone()) }
+        g.sheets.push(Sheet { voice: s.voice, dir: s.path.clone(), found: .Command { name: name.clone(), v: v.finish(), leads } })
+    }
+}
+
+/// What is wrong with what somebody says about a command, or nothing. OpenCode leaves such a command out.
+priv fn command_fault(v: std.json.Value) -> str {
+    if !v.is_object() || told(v, "template").is_none() { return "`template` is missing" }
+    for field in ["description", "agent"] { if !is_text_or_none(v, field) { return "`$field` must be a text" } }
+    if v.get_view("model").is_some() && model_named(v, "model").is_none() { return "`model` must be written as provider/model" }
+    for field in ["subagent", "subtask"] { if v.get_view(field) is .Some(x) && x.as_bool().is_none() { return "`$field` must be true or false" } }
+    ""
+}
+
+// --- The text ---
+
+/// A piece of a template: words, or what is to be run.
+@derive(Eq, Show)
+priv struct Bit { text: str, runs: bool }
+
+/// Cuts a template at everything between !` and `.
+priv fn bits_of(template: str) -> Vec<Bit> {
+    let out: Vec<Bit> = []
+    let (from, at) = (0u64, 0u64)
+    while (try template.find_from("!`", at)).ok() is .Some(open) {
+        let close = template.find_from("`", open + 2) ?? break
+        if close == open + 2 { at = open + 2; continue }
+        out.push(Bit { text: template[from..open].clone(), runs: false })
+        out.push(Bit { text: template[open + 2..close].clone(), runs: true })
+        from = close + 1
+        at = from
+    }
+    out.push(Bit { text: template[from..].clone(), runs: false })
+    out
+}
+
+/// What is typed behind a command as single arguments: words, and what stands in quotes or in `[Image 1]` as one.
+/// This is how OpenCode 2.6.6 does it, which also takes the quote in `it's` for the beginning of one.
+pub fn arguments_in(input: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = input
+    let at: u64 = 0
+    while at < b.len() {
+        let c = b[at]
+        if c <= ' ' { at += 1; continue }
+        let picture = picture_end(input, at)
+        if picture > at { out.push(input[at..picture].clone()); at = picture; continue }
+        if c == '"' || c == '\'' {
+            let close = std.bytes.find_byte(b, at + 1, b.len(), c)
+            if close < b.len() { out.push(input[at + 1..close].clone()); at = close + 1 } else { at += 1 }
+            continue
+        }
+        let end = at
+        while end < b.len() && b[end] > ' ' && b[end] != '"' && b[end] != '\'' { end += 1 }
+        out.push(input[at..end].clone())
+        at = end
+    }
+    out
+}
+
+/// Where `[Image 1]` ends that begins at `at`, or `at` when there is none.
+priv fn picture_end(input: str, at: u64) -> u64 {
+    let b: [u8] = input
+    if at + 9 > b.len() || ocb.lower(std.text.from_utf8_lossy(b[at..at + 6])) != "[image" || b[at + 6] > ' ' { return at }
+    let i = at + 6
+    while i < b.len() && b[i] <= ' ' { i += 1 }
+    let digits = i
+    while i < b.len() && std.text.is_ascii_digit(b[i]) { i += 1 }
+    if i > digits && i < b.len() && b[i] == ']' { i + 1 } else { at }
+}
+
+/// The number of a `$1` at `at`, and where it ends. `None` when none is there.
+priv fn place_at(text: str, at: u64) -> Option<(u64, u64)> {
+    let b: [u8] = text
+    if at + 1 >= b.len() || b[at] != '$' || !(b[at + 1] >= '1' && b[at + 1] <= '9') { return .None }
+    let end = at + 1
+    while end < b.len() && std.text.is_ascii_digit(b[end]) { end += 1 }
+    .Some((std.text.parse_u64(text[at + 1..end]) ?? std.u64.MAX, end))
+}
+
+/// The highest number in a template, or 0.
+priv fn last_place(template: str) -> u64 {
+    let most: u64 = 0
+    for i in 0..template.len() { if place_at(template, i) is .Some((n, _)) { most = std.num.max(most, n) } }
+    most
+}
+
+/// Puts what was typed in the place of `$ARGUMENTS` and `$1`. The highest number takes all that is left.
+priv fn with_arguments(text: str, input: str, words: Vec<str>, last: u64) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let next = text.find_from("$$", at) ?? text.len()
+        out.push(text[at..next])
+        at = next
+        if at == text.len() { break }
+        if text[at..].starts_with("$$ARGUMENTS") { out.push(input); at += 10; continue }
+        let .Some((n, end)) = place_at(text, at) else { out.push("$$"); at += 1; continue }
+        if n <= words.len() { out.push(if n == last { std.text.join(words.slice(n - 1, words.len()), " ") } else { words[n - 1].clone() }) }
+        at = end
+    }
+    out
+}
+
+/// The text of a command for what was typed behind it. `run` gives what a command line prints. Only what the
+/// template itself says is run: what was typed is put into its pieces after it was cut.
+pub fn fill_template(template: str, input: str, run: (Vec<str>) -> Result<Vec<str>, NotRun>) -> str fails { NotRun } {
+    let (words, last, bits) = (arguments_in(input), last_place(template), bits_of(template))
+    let lines = [with_arguments(b.text, input, words, last) for b in bits if b.runs]
+    let said: Vec<str> = if lines.is_empty() { [] } else { run(lines)? }
+    let out = ""
+    let i: u64 = 0
+    for b in bits { if b.runs { out.push(if i < said.len() { said[i] } else { "" }); i += 1 } else { out.push(with_arguments(b.text, input, words, last)) } }
+    if last == 0 && !template.contains("$$ARGUMENTS") && !input.trim().is_empty() { out.push("\n\n$input") }
+    out.trim().clone()
+}
+
+/// Why something in a command could not be run.
+@derive(Eq, Show)
+pub struct NotRun { pub why: str }
+
+/// The most that is read of what one line prints.
+priv const MOST_PRINTED: u64 = 5_242_880
+
+/// The program that runs the command lines of the person's own commands, and what comes before a line.
+priv fn own_shell(named: str, env: std.sys.EnvMap) -> (str, Vec<str>) needs { std.sys.Fs } {
+    let program = choose_shell(named, env, true)
+    // zsh would refuse the whole line for a pattern that fits nothing.
+    (program, if leaf_of(program) == "zsh" { ["+o", "nomatch", "-c"] } else { ["-c"] })
+}
+
+/// Runs a program in a folder, for as long as it takes, and gives how it ended and all it printed. It ends with this
+/// program, however that ends: `None` when it was closed meanwhile. `more` are variables for it, which nobody else can
+/// see. It has `most_ns` of time when that is not 0, and also ends when the run with `slot` is stopped.
+pub fn Hub.run_beside(h: Hub, program: str, words: Vec<str>, dir: str, more: Vec<(str, str)> = [], most_ns: u64 = 0, slot: Option<u64> = .None) -> Option<(std.sys.Exit, str)> needs { Io } fails { std.sys.IoError } {
+    let data = h.setup.place.data.clone()
+    let path = new_output_file(data)?
+    defer remove_quiet(path)
+    let lock = hold_lock(data, path)
+    defer { if move lock is .Some(fd) { std.sys.Fs.close_quiet(move fd); remove_quiet(lock_path(data, path)) } }
+    let cmd = under_guard(if lock.is_some() { lock_path(data, path) } else { "" }, program, words)
+    cmd.cwd = dir.clone()
+    if !more.is_empty() {
+        let pairs = ["${e.0}=${e.1}" for e in env_pairs(h.setup.env) if !more.any({ x => x.0 == e.0 })]
+        for e in more { pairs.push("${e.0}=${e.1}") }
+        cmd.env = .Some(pairs)
+    }
+    let until = std.sys.Clock.now() + most_ns
+    let into: std.sys.Stream = .File { path: path.clone(), append: true }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: into.clone(), stderr: into, own_group: true, reset_sigpipe: true, detached: false })?
+    let end: Option<std.sys.Exit> = .None
+    while end.is_none() && !raised(h.quit) && !(slot is .Some(s) && h.slots[s].stopped()) && (most_ns == 0 || std.sys.Clock.now() < until) { end = child.wait_within(COMMAND_QUICK_NS) ?? .Some(.Code { code: 255 }) }
+    end_command(move child, end.is_some())
+    .Some((end?, std.text.from_utf8_lossy(read_part(path, 0, MOST_PRINTED)?.view_of())))
+}
+
+/// Runs a line of a command in the project and gives all it printed. That it failed is no reason to stop, as in
+/// OpenCode: what it said about that is in there.
+fn Hub.run_line(h: Hub, root: str, shell: (str, Vec<str>), line: str) -> str needs { Io } fails { NotRun } {
+    let words = shell.1.clone()
+    words.push(line.clone())
+    let done = h.run_beside(shell.0, words, root) catch { std.sys.IoError { kind, .. } => fail NotRun { why: "Shell interpolation failed for ${ocb.quote(line)}: ${kind.message()}" } }
+    let .Some((_, said)) = done else { fail NotRun { why: "ocb is closing" } }
+    said.clone()
+}
+
+/// Runs the lines of a command, two at a time, and gives what they printed.
+fn Hub.run_lines(h: Hub, root: str, lines: Vec<str>) -> Vec<str> needs { Io } fails { NotRun } {
+    let shell = own_shell(h.small_for(root).shell, h.setup.env)
+    let ends = std.tasks.for_n_bounded(lines.len(), 2, { i => try h.run_line(root, shell, lines[i]) })
+    let out: Vec<str> = []
+    for e in ends { match e { .Ok(text) => out.push(text.clone()), .Err(x) => fail NotRun { why: x.why.clone() } } }
+    out
+}
+
+// --- Using them ---
+
+/// The own command with this name for a folder.
+fn Hub.own_command(h: Hub, root: str, name: str) -> Option<CommandDef> needs { std.sys.Fs } {
+    let all = h.small_for(root).commands
+    if all.find_index({ c => c.name == name }) is .Some(i) { .Some(all[i].clone()) } else { .None }
+}
+
+/// Whether using a command may take long, because it runs something first. `body` is that of the request.
+pub fn Hub.runs_first(h: Hub, sid: str, body: str) -> bool needs { Io, Parts } {
+    let name = ocb.text_at(std.json.Value.parse(body) ?? std.json.Value.Null, "name")
+    if h.mcp_prompts().any({ p => p.1.name == name }) { return true }
+    let root = (h.info(sid) ?? return false).directory
+    if h.own_command(root, name) is .Some(c) { c.template.contains("!`") } else { false }
+}
+
+/// Every command there is, as JSON objects: the built-in ones, and the person's own, of which one can stand in the
+/// place of a built-in one.
+pub fn Hub.all_commands(h: Hub, mut todo: Vec<Job>) -> Vec<str> needs { Io, Parts } {
+    let root = h.setup.place.root.clone()
+    h.look_again(root, mut todo)
+    let all: Vec<(str, str)> = [("init", INIT_ABOUT.clone()), ("review", REVIEW_ABOUT.clone()), ("goal", AIM_ABOUT.clone())]
+    for (_, p) in h.mcp_prompts() { if !all.any({ a => a.0 == p.name }) { all.push((p.name.clone(), p.about.clone())) } }
+    for c in h.small_for(root).commands {
+        if all.find_index({ a => a.0 == c.name }) is .Some(i) { all[i].1 = c.about.clone() } else { all.push((c.name.clone(), c.about.clone())) }
+    }
+    ["{\"name\":${ocb.quote(c.0)}${if c.1.is_empty() { "" } else { ",\"description\":${ocb.quote(c.1)}" }}}" for c in all]
+}
+
+/// What follows `/api/session/ID/`, before the paths of `session_api.blood`. `parts` is empty for the session
+/// itself. `None` leaves the call to the others.
+pub fn Hub.words_path(h: Hub, method: str, info: SessionInfo, parts: Vec<str>, r: Route, body: std.json.Value, mut todo: Vec<Job>) -> Option<(u16, str)> needs { Io, Parts } fails { Refusal } {
+    if method != "post" || parts != ["command"] { return .None }
+    h.look_again(info.directory, mut todo)
+    let name = ocb.text_at(body, "name")
+    let .Some(c) = h.own_command(info.directory, name) else {
+        // The built-in ones are in `session_api.blood`.
+        if name is "init" | "review" { return .None }
+        for (server, p) in h.mcp_prompts() { if p.name == name { h.use_mcp_prompt(server, p, info, body, mut todo)?; return .Some(NOTHING) } }
+        fail Refusal { status: 404, tag: "CommandNotFoundError", message: "Command not found: $name", about: "\"command\":${ocb.quote(name)}," }
+    }
+    h.use_command(c, info, body, mut todo)?
+    .Some(NOTHING)
+}
+
+/// Why a command did not work, as OpenCode's server says it.
+priv fn not_done(name: str, why: str) -> Refusal { Refusal { status: 500, tag: "CommandExecutionError", message: why.clone(), about: "\"command\":${ocb.quote(name)}," } }
+
+/// Does what a command stands for: its text goes to the model as a prompt, here or in a session of its own.
+fn Hub.use_command(h: Hub, c: CommandDef, info: SessionInfo, body: std.json.Value, mut todo: Vec<Job>) needs { Io, Parts } fails { Refusal } {
+    let settings = h.settings_for(info.directory)
+    let agent: Option<AgentInfo> = if c.agent.is_empty() { .None } else { .Some(settings.agent(c.agent) ?? fail not_done(c.name, "Agent not found: ${c.agent}")) }
+    let model = if !c.model.is_empty() { (c.provider.clone(), c.model.clone(), c.variant.clone()) } else if agent is .Some(a) { (a.provider.clone(), a.model.clone(), a.variant.clone()) } else { ("", "", "") }
+    let text = fill_template(c.template, ocb.text_at(body, "text"), { lines => try h.run_lines(info.directory, lines) }) catch { NotRun { why } => fail not_done(c.name, why) }
+    let said = Saved { text, ..h.read_prompt(info, body)? }
+    if c.subagent ?? (if agent is .Some(a) { a.mode == .Subagent } else { false }) {
+        let who = if agent is .Some(a) { a.clone() } else { settings.agent(info.agent) ?? fail not_done(c.name, "Agent not found: ${info.agent}") }
+        h.begin_child(info, who, if c.about.is_empty() { c.name } else { c.about }, model, said, mut todo) catch { NoChild { why } => fail not_done(c.name, why) }
+        return
+    }
+    // The agent first: it can bring a model of its own, which has been looked at above.
+    if agent is .Some(a) && a.id != info.agent {
+        try { let _ = h.edit_info(info.id, Edit { agent: a.id.clone() })? } catch { e => fail unsaved(e) }
+        h.emit("session.agent.selected", info.directory, info.id, "{\"sessionID\":${ocb.quote(info.id)},\"agent\":${ocb.quote(a.id)},\"previous\":${ocb.quote(info.agent)}}")
+    }
+    if !model.1.is_empty() {
+        try { let _ = h.edit_info(info.id, Edit { provider: model.0.clone(), model: model.1.clone(), variant: .Some(model.2.clone()) })? } catch { e => fail unsaved(e) }
+        let before = if info.model.is_empty() { "" } else { ",\"previous\":${model_json_with(info.provider, info.model, info.variant)}" }
+        h.emit("session.model.selected", info.directory, info.id, "{\"sessionID\":${ocb.quote(info.id)},\"model\":${model_json_with(model.0, model.1, model.2)}$before}")
+    }
+    let _ = h.prompt(h.info(info.id) ?? info, said, ocb.text_at(body, "delivery") == "queue", mut todo)?
+}
+
+/// Gives a prompt to a subagent in a new session, whose answer comes back as that of any other.
+fn Hub.begin_child(h: Hub, parent: SessionInfo, agent: AgentInfo, about: str, model: (str, str, str), said: Saved, mut todo: Vec<Job>) needs { Io, Parts } fails { NoChild } {
+    let title = in_one_line(about)
+    let info = h.new_child(parent, agent, title, if model.1.is_empty() { .None } else { .Some(model.clone()) })?
+    h.promise(info, title) catch { e => {
+        h.forget(info.id) ?? ()
+        fail NoChild { why: "Could not save the subagent's session. ${io_text(e)}" }
+    } }
+    let first = Saved { id: Parts.new_id("msg"), created: now_ms(), text: "You are a subagent spawned by another session.\n${said.text}", ..said.clone() }
+    h.show_hooks(first.id)
+    let _ = h.take_in(info, first, false, mut todo) catch { Refusal { message, .. } => {
+        h.call_off(info, message)
+        h.forget(info.id) ?? ()
+        fail NoChild { why: message }
+    } }
+}

@@ -1,0 +1,800 @@
+namespace engine
+
+// Asks a model and turns its streamed reply into deltas. Three APIs are spoken: OpenAI's Chat
+// Completions, which nearly every provider copies, Anthropic's Messages, and OpenAI's Responses,
+// which is in `responses.blood`.
+
+/// Streams one reply. Returns when the reply ends or `stop` is set. The last delta of a whole reply
+/// is its `Finish`; a stopped one has none.
+///
+/// A `Signature` belongs to the `Thought` before it and ends that thought. A thought whose text is
+/// hidden arrives as an empty `Thought` and its `Signature`, and must be kept: some models refuse a
+/// conversation that lost one.
+pub fn stream_model(p: Provider, call: ModelCall, stop: std.sync.Atomic<bool>, on: (Delta) -> ()) needs { Io } fails { ModelError } {
+    stream_model_within(p, call, stop, 300_000_000_000, on)?
+}
+
+priv fn stream_model_within(p: Provider, call: ModelCall, stop: std.sync.Atomic<bool>, idle_ns: u64, on: (Delta) -> ()) needs { Io } fails { ModelError } {
+    let q = if p.is_plain() { p.clone() } else { p.made_ready(call.model, stop)? }
+    let (renewed, quiet) = (false, false)
+    while true {
+        let why = ask_model(q, call, quiet, stop, idle_ns, on) ?? return
+        // Nothing has come of a reply that is refused, so it can be asked for once more: when the token
+        // ended before its time, and without what this organization may not have.
+        if why.status == 401 && q.account.is_on() && !renewed {
+            renewed = true
+            q = q.signed_in(q.key, stop)?
+        } else if q.wire is .Responses && !quiet && wants_no_summary(why) { quiet = true } else { fail why }
+    }
+}
+
+/// Asks once. Returns what went wrong.
+priv fn ask_model(p: Provider, call: ModelCall, quiet: bool, stop: std.sync.Atomic<bool>, idle_ns: u64, on: (Delta) -> ()) -> Option<ModelError> needs { Io } {
+    let r = Reply { wire: p.wire, seed: std.sys.Clock.now(), items: Items { owner: if p.wire is .Responses { thought_owner(p) } else { "" } } }
+    let ask = model_ask(p, call, quiet, idle_ns)
+    let size = if p.account.is_on() { sent_size(ask) } else { 0 }
+    let pace = StreamPace {}
+    let said = Together {}
+    let end = http_follow(move ask, { => stop.load(.Acquire) }, { => pace.rest() }) { head, bytes =>
+        let more = r.take(head, bytes, { d => said.take(d, on) })
+        said.give(on)
+        more
+    }
+    if end is .Stopped { return .None }
+    let done: Result<(), ModelError> = try r.end(end, p.key, on)
+    let .Err(told) = done else { return .None }
+    let e = without_headers(told, p.more.headers)
+    let id = r.head.get("x-request-id")
+    // OpenAI asks for this number when something about a plan has to be looked into.
+    if size > 0 && e.status is 401 | 403 && !id.is_empty() && http_plain(id) && id.len() < 100 { return .Some(ModelError { message: "${e.message} (request $id)", ..e.clone() }) }
+    if size > 0 && (e.status == 413 || std.text.ascii_lower_str(e.message).contains("too large")) { return .Some(plan_size_error(e, size)) }
+    .Some(e.clone())
+}
+
+/// Rests between two looks at a reply that comes faster than it is drawn. Each look is a call of the system, and each
+/// piece an event for the screen. The first pieces, and those of a slow reply, are taken as they come.
+@derive(Copy)
+priv struct StreamPace { last_ns: u64 = 0, quick: u64 = 0 }
+
+/// How many pieces in a row have to come quickly, how quickly, and how long the rest is then.
+priv const QUICK: u64 = 8
+priv const QUICK_NS: u64 = 12_000_000
+priv const REST_MS: i64 = 14
+
+priv fn StreamPace.rest(mut p: StreamPace) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    p.quick = if now - std.num.min(now, p.last_ns) < QUICK_NS { p.quick + 1 } else { 0 }
+    if p.quick >= QUICK { std.sys.Clock.sleep(std.time.millis(REST_MS)) }
+    p.last_ns = std.sys.Clock.now()
+    HTTP_POLL_NS
+}
+
+/// Text or a thought of which several pieces came at once.
+struct Together { text: str = "", thought: bool = false }
+
+fn Together.take(mut t: Together, d: Delta, on: (Delta) -> ()) {
+    let text = match d { .Text { text } | .Thought { text } => text.clone(), _ => "" }
+    let thought = d is .Thought { .. }
+    if text.is_empty() || thought != t.thought { t.give(on) }
+    if text.is_empty() { on(d); return }
+    t.thought = thought
+    t.text.push(text)
+}
+
+/// Passes on what there is.
+fn Together.give(mut t: Together, on: (Delta) -> ()) {
+    if t.text.is_empty() { return }
+    let text = std.mem.take(mut t.text)
+    on(if t.thought { .Thought { text } } else { .Text { text } })
+}
+
+/// How long a body is with its files in it.
+priv fn sent_size(ask: HttpAsk) -> u64 needs { std.sys.Fs } {
+    let n = ask.body.len()
+    for h in ask.holes { if (try std.sys.Fs.lstat(h.path)) is .Ok(s) { n += if h.as_text { s.len } else { s.len / 3 * 4 + 4 } } }
+    n
+}
+
+priv fn model_ask(p: Provider, call: ModelCall, quiet: bool, idle_ns: u64) -> HttpAsk {
+    let ask = match p.wire {
+        .OpenAi => openai_body(p, call).ask("${p.base}/chat/completions", provider_headers(p), idle_ns),
+        .Anthropic => anthropic_body(p, call).ask("${p.base}/messages", provider_headers(p), idle_ns),
+        .Responses => responses_body(p, call, quiet).ask("${p.base}/responses", provider_headers(p), idle_ns),
+    }
+    ask.open = p.is_open()
+    if p.wire is .Anthropic { ask.headers = with_betas(ask.headers, ask.body.view_of()) }
+    // By these a service with many computers finds the one that knows the start of the conversation.
+    if !call.session.is_empty() && http_plain(call.session) { for name in ["x-session-affinity", "X-Session-Id"] { if !p.more.headers.any({ x => ocb.lower(x.0) == ocb.lower(name) }) { ask.headers.push("$name: ${call.session}") } } }
+    if !p.more.request.is_empty() { for x in pairs_at(parsed(p.more.request), "headers") { ask.headers = with_header(ask.headers, x) } }
+    // Those of plugins go in the place of others with the same name, as in OpenCode. The ones that say who
+    // is asking are not among them.
+    for x in call.headers {
+        let name = "${std.text.ascii_lower_str(x.0)}:"
+        ask.headers.retain { o => !std.text.ascii_lower_str(o).starts_with(name) }
+        ask.headers.push("${x.0}: ${x.1}")
+    }
+    ask
+}
+
+/// Adds a header, to what there is of `anthropic-beta`, and else in the place of one with its name.
+priv fn with_header(headers: Vec<str>, x: (str, str)) -> Vec<str> {
+    let name = "${std.text.ascii_lower_str(x.0)}:"
+    let out = headers.clone()
+    if name == BETAS && out.find_index({ o => std.text.ascii_lower_str(o).starts_with(BETAS) }) is .Some(i) {
+        let has = out[i][BETAS.len()..].trim().clone()
+        for b in x.1.split(",") { if !has.contains(b.trim()) { has.push(",${b.trim()}") } }
+        out[i] = "$BETAS $has"
+        return out
+    }
+    out.retain { o => !std.text.ascii_lower_str(o).starts_with(name) }
+    out.push("${x.0}: ${x.1}")
+    out
+}
+
+priv const BETAS: str = "anthropic-beta:"
+/// Has the model think between calls too, which the API lets every model be asked for.
+priv const BETWEEN_CALLS: str = "interleaved-thinking-2025-05-14"
+/// For `block_binding`.
+priv const BINDING_BETA: str = "thinking-binding-controls-2026-08-01"
+
+/// The headers for what Anthropic's API does not do without being told, as OpenCode sends them.
+priv fn with_betas(headers: Vec<str>, body: [u8]) -> Vec<str> {
+    // The field stands before the conversation, which can hold the same words.
+    let end = std.bytes.find(body, 0, body.len(), std.bytes.of_str("\"messages\":[").view_of())
+    let bound = std.bytes.find(body, 0, end, std.bytes.of_str("\"block_binding\":{").view_of()) < end
+    with_header(headers, ("anthropic-beta", if bound { "$BETWEEN_CALLS,$BINDING_BETA" } else { BETWEEN_CALLS }))
+}
+
+/// The name the provider knows the model by.
+priv fn sent_model(p: Provider, call: ModelCall) -> str {
+    if !p.more.sent.is_empty() { return p.more.sent.clone() }
+    let known = if p.more.request.is_empty() { "" } else { ocb.text_at(parsed(p.more.request), "model") }
+    if known.is_empty() { call.model.clone() } else { known }
+}
+
+/// The headers that say who is asking, for replies and for the list of models.
+pub fn provider_headers(p: Provider) -> Vec<str> {
+    let keyless = p.key.is_empty() || (p.key == NO_KEY && p.more.key_from == FROM_SETTINGS) || (p.key == LOCAL_KEY && is_local_server(p.id))
+    p.with_headers(match p.wire {
+        .OpenAi | .Responses => if keyless { [] } else { ["Authorization: Bearer ${p.key}"] },
+        .Anthropic => if keyless { ["anthropic-version: 2023-06-01"] } else { ["x-api-key: ${p.key}", "anthropic-version: 2023-06-01"] },
+    })
+}
+
+// --- Requests ---
+
+/// The body of a request while it is written: its text, and the places in it where files go.
+pub struct Body {
+    pub out: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub holes: Vec<Hole> = []
+    /// The engine's data directory, where the files are.
+    pub data: str = ""
+}
+
+pub fn Body.ask(move b: Body, url: str, move headers: Vec<str>, idle_ns: u64) -> HttpAsk {
+    let Body { out, holes, .. } = move b
+    HttpAsk { url: url.clone(), headers, body: out, holes, idle_ns }
+}
+
+/// Leaves a place for what is in a file, as base64 or as a text inside quotes.
+pub fn Body.file(mut b: Body, f: Attached, as_text: bool) { b.holes.push(Hole { at: b.out.len(), path: "${b.data}/$BLOBS/${f.hash}", as_text }) }
+
+/// Adds what was written apart.
+priv fn Body.add(mut b: Body, move part: Body) {
+    for h in part.holes { b.holes.push(Hole { at: h.at + b.out.len(), path: h.path.clone(), as_text: h.as_text }) }
+    b.out.push_bytes(part.out.view_of())
+}
+
+/// `"type":"text","text":"…"` for a text file or the names in a folder, as OpenCode words it.
+pub fn Body.text_file(mut b: Body, f: Attached) {
+    b.out.push_str("\"type\":\"text\",")
+    b.quoted_file("text", f)
+}
+
+/// `"NAME":"…"` with what is in a text file, after a word about which one it is.
+fn Body.quoted_file(mut b: Body, name: str, f: Attached) {
+    let place = if f.from.starts_with("file://") { decoded(f.from[7..].clone()) } else { f.label() }
+    let title = if f.mime == "application/x-directory" { "Attached directory: $place" } else { "Attached file: ${f.label()}" }
+    let start = ocb.quote("\n\n$title\n\n")
+    b.out.push_str("\"$name\":")
+    b.out.push_str(start[..start.len() - 1])
+    b.file(f, true)
+    b.out.push_byte('"')
+}
+
+pub fn Attached.is_text(f: Attached) -> bool { f.mime is "text/plain" | "application/x-directory" }
+
+/// Stands as the `mention` of a file that a tool came back with.
+const FROM_TOOL: str = "\0"
+
+/// The words before a picture that say which one it is, if there are any, as in OpenCode.
+priv fn picture_title(f: Attached) -> str {
+    if f.mention == FROM_TOOL { return f.name.clone() }
+    if f.from.starts_with("file://") { return "Attached file: ${decoded(f.from[7..].clone())}" }
+    if !f.mention.starts_with("@") { return "" }
+    let said = f.mention[1..].clone()
+    if f.name.is_empty() || f.name == said { return "Attached file: $said" }
+    if leaf_of(f.name) == said { "Attached file: ${f.name}" } else { "Attached file (${f.mention}): ${f.name}" }
+}
+
+/// `"name":"text",`
+priv fn put_field(mut out: std.bytes.Bytes, name: str, text: str) {
+    std.json.push_str(mut out, name)
+    out.push_byte(':')
+    std.json.push_str(mut out, text)
+}
+
+/// The arguments of a call as an object. A reply cut short can leave half of one.
+priv fn call_object(args: str) -> str {
+    let v = std.json.Value.parse(args) ?? return "{}"
+    if v.is_object() { args.clone() } else { "{}" }
+}
+
+/// All that a model said in its turn, blank or not.
+priv fn reply_text(t: Turn) -> str {
+    let out = ""
+    for b in t.blocks {
+        let .Text(text) = b else { continue }
+        if !out.is_empty() && !out.ends_with("\n") && !text.starts_with("\n") { out.push("\n") }
+        out.push(text)
+    }
+    out
+}
+
+/// Everything a turn says as text, a line break between its parts.
+priv fn turn_text(t: Turn) -> str {
+    let out = ""
+    for b in t.blocks {
+        if b is .Text(text) && !text.trim().is_empty() {
+            if !out.is_empty() { out.push("\n") }
+            out.push(text)
+        }
+    }
+    out
+}
+
+priv fn turn_has_calls(t: Turn) -> bool {
+    for b in t.blocks { if b is .Call { .. } { return true } }
+    false
+}
+
+/// The name of a tool a model called, or a call's ID. The model or another provider may have made it
+/// up, and a request that repeats one the API does not allow is refused, now and every time after.
+priv fn sent_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in name.chars() {
+        // Letters, digits, `_` and `-` are all that both APIs take, and 64 of them.
+        let fits = c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '_' || c == '-')
+        if out.len() < 64 { out.push_byte(if fits { c.to_u8() } else { '_' }) }
+    }
+    if out.is_empty() { "_" } else { out.into_str_lossy() }
+}
+
+const GOOGLE_MARK: str = "google:"
+const REDACTED_MARK: str = "redacted:"
+
+/// Gemini signs its calls and refuses them back unsigned. Where the signature is gone, as after a
+/// change of model, this word of Google's own lets the call through.
+const GOOGLE_UNSIGNED: str = "skip_thought_signature_validator"
+
+/// Marks the name of the field that a thought came in.
+const FIELD_MARK: str = "field:"
+
+/// The field an API takes earlier thoughts back in: the one they came in, where nothing else is known.
+priv fn thought_field(p: Provider, t: Turn) -> str {
+    match p.id {
+        "zai" | "zai-coding-plan" | "deepseek" | "moonshotai" | "opencode" => return "reasoning_content",
+        "openrouter" | "groq" | "ollama" => return "reasoning",
+        // These refuse a field they do not know.
+        "openai" | "google" | "mistral" => return "",
+        _ => {},
+    }
+    for b in t.blocks { if b is .Thought { signature, .. } && signature.starts_with(FIELD_MARK) { return signature[FIELD_MARK.len()..].clone() } }
+    "reasoning_content"
+}
+
+/// Models that want their earlier thoughts back, wherever they run.
+priv fn needs_thoughts(model: str) -> bool {
+    let parts = std.text.ascii_lower_str(model).split("/")
+    let name = parts[parts.len() - 1].clone()
+    name.starts_with("glm") || name.starts_with("deepseek") || name.starts_with("kimi")
+}
+
+/// Whether what a model of Anthropic's API thought may go back unsigned. Anthropic itself refuses that.
+priv fn takes_unsigned(p: Provider, model: str) -> bool {
+    let (id, base, of) = (std.text.ascii_lower_str(model), std.text.ascii_lower_str(p.base), p.known_as())
+    of.starts_with("moonshotai") || of.contains("xiaomi") || ["api.kimi.com/coding", "api.moonshot.ai/anthropic", "api.moonshot.cn/anthropic", "xiaomimimo.com"].any({ x => base.contains(x) }) || id.contains("mimo") || ["kimi-", "qwen", "minimax-"].any({ x => id.starts_with(x) })
+}
+
+/// Whether Chat Completions here know that a tool may be called loosely, by a part of the address as in OpenCode.
+priv fn Provider.takes_strict(p: Provider) -> bool {
+    let base = std.text.ascii_lower_str(p.base)
+    !(p.id == "google" || p.known_as() is "moonshotai" | "moonshotai-cn" | "togetherai" | "together" | "cloudflare-ai-gateway" | "nvidia") && !["api.moonshot.", "api.together.", "gateway.ai.cloudflare.com", "integrate.api.nvidia.com"].any({ x => base.contains(x) })
+}
+
+/// These refuse an earlier reply without its thoughts, even when there were none.
+priv fn thoughts_required(p: Provider, model: str) -> bool {
+    match p.id {
+        "zai" | "zai-coding-plan" | "deepseek" | "moonshotai" => true,
+        "opencode" => needs_thoughts(model),
+        _ => p.more.own && (std.text.ascii_lower_str(model).contains("deepseek") || p.base.contains("deepseek.com")),
+    }
+}
+
+/// The ID of a call as this provider accepts it, for calls another one made.
+priv fn openai_call_id(provider: str, id: str) -> str {
+    match provider {
+        "openai" => if id.len() <= 40 { id.clone() } else { "call_${hashed(id, 16)}" },
+        "mistral" => mistral_call_id(id),
+        _ => id.clone(),
+    }
+}
+
+/// `2 * bytes` hexadecimal digits that stand for a text. An ID that is only cut can become another one.
+priv fn hashed(id: str, bytes: u64) -> str {
+    let hash = std.hash.blake3(std.bytes.of_str(id))
+    std.enc.hex_str(hash[0..bytes])
+}
+
+/// Mistral takes exactly nine letters and digits.
+priv fn mistral_call_id(id: str) -> str {
+    let fits = id.len() == 9
+    for i in 0..id.len() { if !std.text.is_ascii_alnum(id.byte(i)) { fits = false } }
+    if fits { return id.clone() }
+    hashed(id, 5)[0..9].clone()
+}
+
+priv fn openai_body(p: Provider, call: ModelCall) -> Body {
+    let b = Body { data: call.data.clone() }
+    openai_whole(mut b, p, call)
+    b
+}
+
+priv fn openai_whole(mut body: Body, p: Provider, call: ModelCall) {
+    let out = std.mem.replace(mut body.out, std.bytes.Bytes.new())
+    out.push_byte('{')
+    put_field(mut out, "model", sent_model(p, call))
+    out.push_str(",\"messages\":[")
+    if !call.system.is_empty() { openai_message(mut out, "system", call.system) }
+    // What the person said last. A turn that failed leaves two prompts in a row, of which Mistral takes only one.
+    let said = ""
+    let single = p.id == "mistral"
+    // Mistral also wants a word from the model between results and the next prompt.
+    let gap = false
+    // The files that go with it. Tools can only answer in text here, so their pictures come along too.
+    let files: Vec<Attached> = []
+    for t in call.turns {
+        if t.who is .Model {
+            // Thoughts alone are no message.
+            if reply_text(t).is_empty() && !turn_has_calls(t) { continue }
+            openai_prompt(mut body, mut out, mut said, mut files, mut gap)
+            openai_reply(mut out, p, sent_model(p, call), t)
+            continue
+        }
+        for b in t.blocks {
+            if b is .Result { id, text, files: found, .. } {
+                openai_result(mut out, openai_call_id(p.id, id), text)
+                gap = p.id == "mistral"
+                for f in found { files.push(Attached { mention: FROM_TOOL, from: "", ..f.clone() }) }
+            }
+        }
+        let text = turn_text(t)
+        // What has changed goes with what was said before it, as there is no other place for it.
+        if t.who is .System {
+            if said.is_empty() && !files.is_empty() { openai_prompt(mut body, mut out, mut said, mut files, mut gap) }
+            text = wrapped_update(text)
+        } else if !single && !(text.is_empty() && !t.blocks.any({ b => b is .File { .. } })) { openai_prompt(mut body, mut out, mut said, mut files, mut gap) }
+        for b in t.blocks { if b is .File { file } { files.push(file.clone()) } }
+        if !said.is_empty() && !text.is_empty() { said.push("\n") }
+        said.push(text)
+    }
+    openai_prompt(mut body, mut out, mut said, mut files, mut gap)
+    out.push_byte(']')
+    openai_options(mut out, p, call)
+    out.push_byte('}')
+    body.out = out
+}
+
+/// A comma, unless this is the first of the list.
+priv fn put_comma(mut out: std.bytes.Bytes) {
+    if !out.is_empty() && out.byte(out.len() - 1) != '[' { out.push_byte(',') }
+}
+
+priv fn openai_message(mut out: std.bytes.Bytes, role: str, text: str) {
+    put_comma(mut out)
+    out.push_byte('{')
+    put_field(mut out, "role", role)
+    out.push_byte(',')
+    put_field(mut out, "content", text)
+    out.push_byte('}')
+}
+
+/// Writes what the person said, with the files that go with it, and forgets both.
+priv fn openai_prompt(mut body: Body, mut out: std.bytes.Bytes, mut said: str, mut files: Vec<Attached>, mut gap: bool) {
+    let sent = std.mem.take(mut files)
+    if said.is_empty() && sent.is_empty() { gap = false; return }
+    if gap { openai_message(mut out, "assistant", "Done.") }
+    gap = false
+    let text = std.mem.take(mut said)
+    if sent.is_empty() { openai_message(mut out, "user", text); return }
+    put_comma(mut out)
+    // The places of files are counted from the start of the body, so it goes on where it belongs.
+    body.out = std.mem.replace(mut out, std.bytes.Bytes.new())
+    body.out.push_str("{\"role\":\"user\",\"content\":[")
+    if !text.is_empty() { put_text_part(mut body.out, text) }
+    for f in sent { openai_file(mut body, f) }
+    body.out.push_str("]}")
+    out = std.mem.replace(mut body.out, std.bytes.Bytes.new())
+}
+
+/// `{"type":"text","text":"…"}`
+priv fn put_text_part(mut out: std.bytes.Bytes, text: str) {
+    put_comma(mut out)
+    out.push_str("{\"type\":\"text\",")
+    put_field(mut out, "text", text)
+    out.push_byte('}')
+}
+
+priv fn openai_file(mut b: Body, f: Attached) {
+    if f.is_text() {
+        put_comma(mut b.out)
+        b.out.push_byte('{')
+        b.text_file(f)
+        b.out.push_byte('}')
+        return
+    }
+    let title = picture_title(f)
+    if f.is_picture() && !title.is_empty() { put_text_part(mut b.out, title) }
+    put_comma(mut b.out)
+    if f.is_picture() { b.out.push_str("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:${f.mime};base64,") } else {
+        b.out.push_str("{\"type\":\"file\",\"file\":{")
+        put_field(mut b.out, "filename", f.label())
+        b.out.push_str(",\"file_data\":\"data:${f.mime};base64,")
+    }
+    b.file(f, false)
+    b.out.push_str("\"}}")
+}
+
+priv fn openai_result(mut out: std.bytes.Bytes, id: str, text: str) {
+    put_comma(mut out)
+    out.push_str("{\"role\":\"tool\",")
+    put_field(mut out, "tool_call_id", id)
+    out.push_byte(',')
+    put_field(mut out, "content", text)
+    out.push_byte('}')
+}
+
+/// The model's own turn.
+priv fn openai_reply(mut out: std.bytes.Bytes, p: Provider, model: str, t: Turn) {
+    let text = reply_text(t)
+    put_comma(mut out)
+    out.push_str("{\"role\":\"assistant\",\"content\":")
+    if text.is_empty() { out.push_str("null") } else { std.json.push_str(mut out, text) }
+    let thoughts = ""
+    for b in t.blocks { if b is .Thought { text: thought, .. } { thoughts.push(thought) } }
+    let field = thought_field(p, t)
+    if !field.is_empty() && (!thoughts.is_empty() || thoughts_required(p, model)) {
+        out.push_byte(',')
+        put_field(mut out, field, thoughts)
+    }
+    if turn_has_calls(t) { openai_calls(mut out, p, t) }
+    out.push_byte('}')
+}
+
+priv fn openai_calls(mut out: std.bytes.Bytes, p: Provider, t: Turn) {
+    out.push_str(",\"tool_calls\":[")
+    let google = p.id == "google"
+    let signature = GOOGLE_UNSIGNED
+    let first = true
+    for b in t.blocks {
+        if b is .Thought { signature: s, .. } && s.starts_with(GOOGLE_MARK) { signature = s[GOOGLE_MARK.len()..] }
+        let .Call { id, name, args } = b else { continue }
+        put_comma(mut out)
+        out.push_byte('{')
+        put_field(mut out, "id", openai_call_id(p.id, id))
+        out.push_str(",\"type\":\"function\",\"function\":{")
+        put_field(mut out, "name", sent_name(name))
+        out.push_byte(',')
+        put_field(mut out, "arguments", call_object(args))
+        out.push_byte('}')
+        // Only the first of several parallel calls is signed.
+        if google && (first || signature != GOOGLE_UNSIGNED) {
+            out.push_str(",\"extra_content\":{\"google\":{")
+            put_field(mut out, "thought_signature", signature)
+            out.push_str("}}")
+        }
+        out.push_byte('}')
+        first = false
+        signature = GOOGLE_UNSIGNED
+    }
+    out.push_byte(']')
+}
+
+priv fn openai_options(mut out: std.bytes.Bytes, p: Provider, call: ModelCall) {
+    if !call.tools.is_empty() {
+        out.push_str(",\"tools\":[")
+        for tool in call.tools {
+            put_comma(mut out)
+            out.push_str("{\"type\":\"function\",\"function\":{")
+            put_field(mut out, "name", tool.name)
+            out.push_byte(',')
+            put_field(mut out, "description", tool.about)
+            out.push_str(",\"parameters\":")
+            out.push_str(tool.schema)
+            if p.takes_strict() { out.push_str(",\"strict\":false") }
+            out.push_str("}}")
+        }
+        out.push_byte(']')
+        // Without this Z.AI holds the arguments of a call back until they are whole. GLM 4.5 does not know it.
+        if p.id.starts_with("zai") && !call.model.starts_with("glm-4.5") { out.push_str(",\"tool_stream\":true") }
+    }
+    let own = "{\"stream\":true,\"stream_options\":{\"include_usage\":true}"
+    if p.id == "openai" { own.push(",\"store\":false") }
+    if !call.session.is_empty() && p.takes_cache_key() { own.push(",\"prompt_cache_key\":${ocb.quote(call.session)}") }
+    let said = parsed(p.more.body)
+    let set = said.get_view("max_tokens").is_some() || said.get_view("max_completion_tokens").is_some()
+    if call.max_output > 0 && !set { own.push(",\"${if p.takes_new_limit() { "max_completion_tokens" } else { "max_tokens" }}\":${call.max_output}") }
+    own.push("}")
+    put_options(mut out, p, own)
+}
+
+/// Services that know the limit only by its old name, by a part of their address, as in OpenCode.
+priv const OLD_LIMIT: str = "deepseek.com api.moonshot.ai api.together. api.z.ai open.bigmodel.cn integrate.api.nvidia.com cerebras.ai llm.chutes.ai gateway.ai.cloudflare.com api.cloudflare.com api.mistral.ai"
+
+/// Whether a provider is given the limit by its new name, which the newer models of OpenAI insist on.
+priv fn Provider.takes_new_limit(p: Provider) -> bool {
+    if p.id is "openai" | "openrouter" { return true }
+    let base = std.text.ascii_lower_str(p.base)
+    let known = if p.more.like.is_empty() { p.id } else { p.more.like }
+    // The same behind another address.
+    if ["deepseek", "moonshotai", "zai", "zhipuai", "kimi-code-plan"].any({ start => known.starts_with(start) }) { return false }
+    p.more.own && !OLD_LIMIT.split(" ").any({ part => base.contains(part) })
+}
+
+/// Providers whose Chat Completions take `prompt_cache_key`: requests with the same one are sent to where the start of
+/// the conversation is still known. The list is OpenCode's, and others refuse a field that they do not know.
+priv const CACHE_KEYS: str = " openai openrouter mistral moonshotai moonshotai-cn kimi-code-plan-global kimi-code-plan-cn abliteration-ai aihubmix anyapi auriko edenai jalapeno llama morph snowflake-cortex tencent-tokenhub upstage venice "
+
+priv fn Provider.takes_cache_key(p: Provider) -> bool { p.more.cache_key ?? CACHE_KEYS.contains(" ${if p.more.like.is_empty() { p.id } else { p.more.like }} ") }
+
+/// Anthropic insists on a limit. OpenCode asks for this much when it knows none.
+const ANTHROPIC_MAX_OUTPUT: u64 = 32_000
+const CACHE_MARK: str = ",\"cache_control\":{\"type\":\"ephemeral\"}"
+
+/// The turns as Anthropic takes them: what has changed is told after what the person said next, by the newest models as a
+/// message of the system, and among what the person says to others.
+priv fn claude_turns(turns: Vec<Turn>, native: bool) -> Vec<Turn> {
+    let out: Vec<Turn> = []
+    let held: Vec<Turn> = []
+    for t in turns {
+        if t.who is .System && native { held.push(t.clone()); continue }
+        if t.who is .System {
+            let more: Block = .Text(wrapped_update(turn_text(t)))
+            let n = out.len()
+            if n > 0 && out[n - 1].who is .User { out[n - 1].blocks.push(more) } else { out.push(Turn { who: .User, blocks: [more] }) }
+            continue
+        }
+        if t.who is .Model { out.append_move(std.mem.take(mut held)) }
+        out.push(t.clone())
+    }
+    out.append_move(held)
+    out
+}
+
+/// Whether a model takes word of the system in the middle of a conversation: Claude Opus 4.8 and those from 5 on.
+priv fn hears_system(model: str) -> bool {
+    let k = Claude.of(model)
+    k.major >= 5 || (k.family == "opus" && k.at_least(4, 8))
+}
+
+/// Four marks tell Anthropic what to cache: the tools, what the system prompt has in every project, all of it, and the
+/// conversation up to its end, which the next request repeats. As in OpenCode.
+priv fn anthropic_body(p: Provider, call: ModelCall) -> Body {
+    let body = Body { data: call.data.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    put_field(mut out, "model", sent_model(p, call))
+    let most = if call.max_output > 0 { call.max_output } else { ANTHROPIC_MAX_OUTPUT }
+    let options = std.bytes.Bytes.new()
+    put_options(mut options, p, "{\"max_tokens\":$most,\"stream\":true}")
+    out.push_str(claude_options(options.into_str_lossy(), sent_model(p, call), most))
+    if !call.system.trim().is_empty() {
+        out.push_str(",\"system\":[")
+        let cut = if call.head < call.system.len() { call.head } else { 0 }
+        for part in [call.system[..cut].trim(), call.system[cut..].trim_start()] {
+            if part.is_empty() { continue }
+            put_comma(mut out)
+            out.push_str("{\"type\":\"text\",")
+            put_field(mut out, "text", part)
+            out.push_str("$CACHE_MARK}")
+        }
+        out.push_byte(']')
+    }
+    anthropic_tools(mut out, call.tools)
+    out.push_str(",\"messages\":[")
+    let turns = claude_turns(call.turns, hears_system(sent_model(p, call)))
+    let ids = CallIds {}
+    let unsigned = takes_unsigned(p, sent_model(p, call))
+    body.out = out
+    for i in 0..turns.len() { anthropic_turn(mut body, turns[i], i == turns.len() - 1, unsigned, mut ids) }
+    body.out.push_str("]}")
+    body
+}
+
+/// Options with a comma before them, once more: from Claude 5.1 on, thoughts that do not fit the conversation any more
+/// are to be dropped and not refused, and a budget for thinking has to fit into the limit. As in OpenCode.
+priv fn claude_options(options: str, model: str, most: u64) -> str {
+    let newer = Claude.of(model).at_least(5, 1)
+    if !newer && !options.contains("\"budget_tokens\"") { return options.clone() }
+    let v = parsed("{${options[1..]}}")
+    let old = if v.get_view("thinking") is .Some(t) { t.to_owned() } else { std.json.object().finish() }
+    let kind = ocb.text_at(old, "type")
+    let said = std.json.object()
+    if newer && kind != "disabled" {
+        if kind.is_empty() { said.push("type", .Str("adaptive")) }
+        said.push("block_binding", parsed("{\"prefix_mismatch_behavior\":\"drop_block\"}"))
+    }
+    let budget = count_at(old, "budget_tokens")
+    let limit = if count_at(v, "max_tokens") > 0 { count_at(v, "max_tokens") } else { most }
+    let fits = if budget > limit / 2 { std.num.max(1_024, limit / 2) } else { budget }
+    let thinking = merged(said.finish(), old)
+    if fits != budget { thinking = merged(thinking, one_field("budget_tokens", parsed("$fits"))) }
+    if fields_of(thinking).is_empty() { return options.clone() }
+    let out = merged(v, one_field("thinking", thinking)).encode()
+    ",${out[1..out.len() - 1]}"
+}
+
+priv fn anthropic_tools(mut out: std.bytes.Bytes, tools: Vec<ToolSpec>) {
+    if tools.is_empty() { return }
+    out.push_str(",\"tools\":[")
+    for tool in tools {
+        put_comma(mut out)
+        out.push_byte('{')
+        put_field(mut out, "name", tool.name)
+        out.push_byte(',')
+        put_field(mut out, "description", tool.about)
+        out.push_str(",\"input_schema\":")
+        out.push_str(tool.schema)
+        out.push_byte('}')
+    }
+    // On the last one.
+    out.truncate(out.len() - 1)
+    out.push_str("$CACHE_MARK}]")
+}
+
+/// The IDs of a conversation's calls. Anthropic refuses one with an ID that comes twice, and
+/// providers that number their calls from 1 in every reply leave just that behind.
+struct CallIds {
+    used: Set<str> = Set.new()
+    /// The calls without a result so far: their ID, and the one that was sent for it.
+    open: Vec<(str, str)> = []
+}
+
+/// The ID to send for the next call.
+priv fn CallIds.call(mut c: CallIds, id: str) -> str {
+    let plain = sent_name(id)
+    let own = plain.clone()
+    let n: u64 = 2
+    while !c.used.insert(own.clone()) {
+        own = "${plain}_$n"
+        n += 1
+    }
+    c.open.push((id.clone(), own.clone()))
+    own
+}
+
+/// The ID that was sent for the call a result belongs to.
+priv fn CallIds.result(mut c: CallIds, id: str) -> str {
+    for i in 0..c.open.len() {
+        if c.open[i].0 != id { continue }
+        let own = c.open[i].1.clone()
+        let _ = std.Vec.remove(mut c.open, i) ?? return own
+        return own
+    }
+    sent_name(id)
+}
+
+/// One message. Anthropic wants results before anything else a user says, and no blank text.
+priv fn anthropic_turn(mut body: Body, t: Turn, mark: bool, unsigned: bool, mut ids: CallIds) {
+    let blocks: Vec<Body> = []
+    for b in t.blocks { if b is .Result { .. } { blocks.push(anthropic_block(b, body.data, unsigned, mut ids)) } }
+    for b in t.blocks {
+        // The words that say which picture it is stand before it.
+        if b is .File { file } { if !file.is_text() && !picture_title(file).is_empty() { blocks.push(anthropic_block(.Text(picture_title(file)), body.data, unsigned, mut ids)) } }
+        if !(b is .Result { .. }) { blocks.push(anthropic_block(b, body.data, unsigned, mut ids)) }
+    }
+    blocks.retain { b => !b.out.is_empty() }
+    if blocks.is_empty() { return }
+    put_comma(mut body.out)
+    body.out.push_str(match t.who { .User => "{\"role\":\"user\",\"content\":[", .Model => "{\"role\":\"assistant\",\"content\":[", .System => "{\"role\":\"system\",\"content\":[" })
+    // The last text is marked, or else what is last.
+    let marked = blocks.len() - 1
+    for i in 0..blocks.len() { if blocks[i].out.view_of().starts_with(b"\"type\":\"text\"") { marked = i } }
+    let i: u64 = 0
+    for b in move blocks {
+        put_comma(mut body.out)
+        body.out.push_byte('{')
+        body.add(move b)
+        if mark && i == marked { body.out.push_str(CACHE_MARK) }
+        i += 1
+        body.out.push_byte('}')
+    }
+    body.out.push_str("]}")
+}
+
+/// A picture or a PDF, without its braces.
+priv fn anthropic_file(mut b: Body, f: Attached) {
+    b.out.push_str("\"type\":\"${if f.is_picture() { "image" } else { "document" }}\",\"source\":{\"type\":\"base64\",\"media_type\":\"${f.mime}\",\"data\":\"")
+    b.file(f, false)
+    b.out.push_str("\"}")
+}
+
+/// What a tool came back with when there are files in it: a list of parts instead of a text.
+priv fn anthropic_parts(mut b: Body, text: str, files: Vec<Attached>) {
+    b.out.push_byte('[')
+    if !text.trim().is_empty() { put_text_part(mut b.out, text) }
+    for f in files {
+        put_comma(mut b.out)
+        b.out.push_byte('{')
+        if f.is_text() { b.text_file(f) } else { anthropic_file(mut b, f) }
+        b.out.push_byte('}')
+    }
+    b.out.push_byte(']')
+}
+
+/// A block without its braces, or nothing when it cannot be sent. Thoughts go back only with
+/// Anthropic's own signature: it refuses others.
+priv fn anthropic_block(b: Block, data: str, unsigned: bool, mut ids: CallIds) -> Body {
+    let part = Body { data: data.clone() }
+    if b is .File { file } { if file.is_text() { part.text_file(file) } else { anthropic_file(mut part, file) }; return part }
+    let out = std.bytes.Bytes.new()
+    match b {
+        .File { .. } => {},
+        .Text(text) => {
+            if text.trim().is_empty() { return part }
+            out.push_str("\"type\":\"text\",")
+            put_field(mut out, "text", text)
+        },
+        .Thought { text, signature } => {
+            if signature.is_empty() || signature.starts_with(FIELD_MARK) || signature.starts_with(GOOGLE_MARK) || signature.starts_with(RESPONSES_MARK) {
+                if !unsigned || text.trim().is_empty() { return part }
+                out.push_str("\"type\":\"thinking\",")
+                put_field(mut out, "thinking", text)
+                out.push_str(",\"signature\":\"\"")
+                part.out = out
+                return part
+            }
+            if signature.starts_with(REDACTED_MARK) {
+                out.push_str("\"type\":\"redacted_thinking\",")
+                put_field(mut out, "data", signature[REDACTED_MARK.len()..])
+            } else {
+                out.push_str("\"type\":\"thinking\",")
+                put_field(mut out, "thinking", text)
+                out.push_byte(',')
+                put_field(mut out, "signature", signature)
+            }
+        },
+        .Call { id, name, args } => {
+            out.push_str("\"type\":\"tool_use\",")
+            put_field(mut out, "id", ids.call(id))
+            out.push_byte(',')
+            put_field(mut out, "name", sent_name(name))
+            out.push_str(",\"input\":")
+            out.push_str(call_object(args))
+        },
+        .Result { id, text, failed, files } => {
+            out.push_str("\"type\":\"tool_result\",")
+            put_field(mut out, "tool_use_id", ids.result(id))
+            out.push_byte(',')
+            part.out = out
+            if files.is_empty() { put_field(mut part.out, "content", text) } else {
+                part.out.push_str("\"content\":")
+                anthropic_parts(mut part, text, files)
+            }
+            if failed { part.out.push_str(",\"is_error\":true") }
+            return part
+        },
+    }
+    part.out = out
+    part
+}

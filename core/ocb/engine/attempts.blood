@@ -1,0 +1,143 @@
+namespace engine
+
+// Sign-ins under way, for providers and MCP servers alike: the screen starts one, shows its address,
+// takes an address that was copied by hand, and can call it off. What is asked and what is done with
+// the code differs, and is in `mcp.blood` and `logins.blood`.
+
+@derive(Copy, Eq, Show)
+pub enum AttemptEnd { Pending, Complete, Failed, Expired }
+
+pub struct Attempt {
+    pub id: str
+    /// What is signed in to: a provider's ID, or `mcp:` and a server's name.
+    pub of: str
+    /// Its name for the person.
+    pub who: str
+    /// Where the browser is sent, once that is known.
+    pub url: str = ""
+    pub end: AttemptEnd = .Pending
+    /// Why it failed.
+    pub message: str = ""
+    pub created: u64 = 0
+    /// An address the person copied from the browser, until it is looked at.
+    pasted: str = ""
+}
+
+priv const ATTEMPT_MINUTES: u64 = 10
+/// How many are remembered, for a screen that asks how one ended.
+priv const ATTEMPTS_KEPT: u64 = 16
+
+/// The start of an MCP server's name among things to sign in to.
+pub const MCP_LOGIN: str = "mcp:"
+
+priv fn Attempt.status(a: Attempt) -> str { match a.end { .Pending => "pending", .Complete => "complete", .Failed => "failed", .Expired => "expired" } }
+
+priv fn Attempt.json(a: Attempt) -> str {
+    let time = "{\"created\":${a.created},\"expires\":${a.created + ATTEMPT_MINUTES * 60_000}}"
+    "{\"attemptID\":${ocb.quote(a.id)},\"integrationID\":${ocb.quote(a.of)},\"url\":${ocb.quote(a.url)},\"instructions\":\"\",\"mode\":\"auto\",\"paste\":true,\"status\":\"${a.status()}\",\"message\":${ocb.quote(a.message)},\"time\":$time}"
+}
+
+/// The attempt with this ID.
+pub fn Hub.attempt(h: Hub, id: str) -> Option<Attempt> {
+    h.state.with { mut s =>
+        for a in s.attempts { if a.id == id { return .Some(a.clone()) } }
+        .None
+    }
+}
+
+/// Notes a new attempt. An older one for the same thing is called off.
+pub fn Hub.new_attempt(h: Hub, of: str, who: str) -> Attempt needs { std.sys.Clock, Parts } {
+    h.cancel_attempts(of)
+    let a = Attempt { id: Parts.new_id("con"), of: of.clone(), who: who.clone(), created: now_ms() }
+    h.state.with { mut s =>
+        if s.attempts.len() >= ATTEMPTS_KEPT { let _ = std.Vec.remove(mut s.attempts, 0) ?? Attempt { id: "", of: "", who: "" } }
+        s.attempts.push(a.clone())
+    }
+    if h.open_partner("login ${a.id}").is_none() { h.change_attempt(a.id) { mut x => x.end = .Failed; x.message = "Too many programs and sign-ins run at once. Switch an MCP server off in /mcps and try again" } }
+    h.attempt(a.id) ?? a
+}
+
+fn Hub.cancel_attempts(h: Hub, of: str) {
+    let ids = h.state.with { mut s => [a.id.clone() for a in s.attempts if a.of == of && a.end == .Pending] }
+    for id in ids { h.stop_partner("login $id") }
+}
+
+/// Changes an attempt and tells the screen.
+fn Hub.change_attempt(h: Hub, id: str, change: (mut Attempt) -> ()) needs { std.sys.Clock, Parts } {
+    let json = h.state.with { mut s =>
+        for a in mut s.attempts { if a.id == id { change(mut a); return a.json() } }
+        ""
+    }
+    // The address can name an account. It goes to the screen of this program and nowhere else.
+    if !json.is_empty() { h.emit("integration.attempt.updated", h.setup.place.root, "", json) }
+}
+
+/// The task of an attempt.
+pub fn Hub.run_login(h: Hub, id: str) needs { Io, Parts } {
+    let .Some(a) = h.attempt(id) else { return }
+    defer h.partner_over("login $id")
+    let .Some(slot) = h.partner_slot("login $id") else { return }
+    let end: Result<(), SignInFault> = if a.of.starts_with(MCP_LOGIN) { try h.sign_in_server(a, h.slots[slot].stop) } else { try h.sign_in_account(a, h.slots[slot].stop) }
+    if raised(h.quit) { return }
+    h.change_attempt(id) { mut x =>
+        x.pasted = ""
+        match end {
+            .Ok(_) => { x.end = .Complete },
+            .Err(e) => { x.end = .Failed; x.message = e.text.clone() },
+        }
+    }
+    if end.is_ok() { h.emit("integration.updated", h.setup.place.root, "", "{}") }
+}
+
+/// Sends the person to the browser and waits for them to come back. `address` makes the address to
+/// open out of the one to come back to and the secret of this try, and `finish` turns the code into
+/// tokens and keeps them.
+pub fn Hub.through_browser(
+    h: Hub, a: Attempt, ask: SignIn, stop: std.sync.Atomic<bool>, address: (str, str) -> Result<str, SignInFault>, finish: (Returned) -> Result<(), SignInFault>,
+) needs { Io, Parts } fails { SignInFault } {
+    sign_in(ask, stop, { redirect, state =>
+        match address(redirect, state) {
+            .Err(e) => .Err(e.clone()),
+            .Ok(url) => {
+                h.change_attempt(a.id) { mut x => x.url = url.clone() }
+                // When this fails the address is still on the screen to copy.
+                let _ = open_in_browser(url, h.setup.env)
+                .Ok(())
+            },
+        }
+    }, { => h.take_pasted(a.id) }, finish)?
+}
+
+fn Hub.take_pasted(h: Hub, id: str) -> str {
+    h.state.with { mut s =>
+        for a in mut s.attempts { if a.id == id { return std.mem.take(mut a.pasted) } }
+        ""
+    }
+}
+
+/// `/api/integration/ID/connect/oauth` and what is below it. `parts` is what follows `oauth`.
+pub fn Hub.on_attempt(h: Hub, method: str, of: str, parts: Vec<str>, r: Route, body: std.json.Value, mut todo: Vec<Job>) -> (u16, str) needs { Io, Parts } fails { Refusal } {
+    if parts.is_empty() {
+        if method != "post" { fail no_such(method, r) }
+        let offered = if of.starts_with(MCP_LOGIN) { h.server_login(of[MCP_LOGIN.len()..].clone()) } else { h.account_login(of) }
+        let .Some(who) = offered else { fail missing("Integration", "integrationID", of) }
+        let a = h.new_attempt(of, who)
+        if a.end == .Pending { todo.push(.Login { id: a.id.clone() }) }
+        return wrapped(a.json())
+    }
+    let id = parts[0].clone()
+    let .Some(a) = h.attempt(id) else { fail missing("IntegrationAttempt", "attemptID", id) }
+    if a.of != of { fail missing("IntegrationAttempt", "attemptID", id) }
+    if parts.len() == 1 && method == "get" { return wrapped(a.json()) }
+    if parts.len() == 1 && method == "delete" {
+        h.stop_partner("login $id")
+        return NOTHING
+    }
+    if parts.len() == 2 && parts[1] == "complete" && method == "post" {
+        let code = ocb.text_at(body, "code").trim().clone()
+        if code.is_empty() { fail invalid("There is no address in this") }
+        h.state.with { mut s => for x in mut s.attempts { if x.id == id && x.end == .Pending { x.pasted = code.clone() } } }
+        return NOTHING
+    }
+    fail no_such(method, r)
+}

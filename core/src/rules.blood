@@ -1,0 +1,135 @@
+namespace jarvis
+
+// What an agent may do without asking. The net for `auto` is made for mistakes, not for an attacker: a command that
+// hides what it does well enough gets through. That is why asking is the usual mode.
+
+@derive(Eq, Show)
+pub enum Verdict {
+    Free
+    /// `always` is the program that a lasting yes would allow, or "" where there is none.
+    Ask { title: str, always: str }
+}
+
+pub struct Ground {
+    /// Folders with their links resolved.
+    pub workspace: str
+    pub skills: str = ""
+    /// Never touched without a yes: `~/.ssh` and `~/.jarvis`.
+    pub guarded: Vec<str> = []
+    pub auto: bool = false
+    /// Programs with a lasting yes in this workspace.
+    pub allowed: Vec<str> = []
+}
+
+/// Whether `path` is `folder` or lies in it. Both are resolved.
+pub fn is_inside(path: str, folder: str) -> bool {
+    !folder.is_empty() && (path == folder || folder == "/" || (path.starts_with(folder) && path.byte(folder.len()) == '/'))
+}
+
+/// The same without regard to capitals, as file systems of the Mac compare.
+priv fn is_guarded(g: Ground, path: str) -> bool {
+    let p = std.text.lower(path)
+    g.guarded.any({ f => is_inside(p, std.text.lower(f)) })
+}
+
+pub fn Ground.judge_path(g: Ground, path: str, write: bool) -> Verdict {
+    if !write && is_inside(path, g.skills) { return .Free }
+    if is_guarded(g, path) { return .Ask { title: if write { "Change a protected file" } else { "Read a protected file" }, always: "" } }
+    if is_inside(path, g.workspace) {
+        // Git runs what lies in there.
+        if write && "$path/".contains("/.git/") { return .Ask { title: "Change Git's own files", always: "" } }
+        return .Free
+    }
+    if g.auto { return .Free }
+    .Ask { title: if write { "Write outside the workspace" } else { "Read outside the workspace" }, always: "" }
+}
+
+priv fn is_deleter(p: str) -> bool { p is "rm" | "rmdir" | "unlink" | "shred" }
+/// Programs that start whatever they are given, so a lasting yes to them would be one to everything.
+priv fn is_starter(p: str) -> bool { p is "env" | "time" | "nice" | "nohup" | "exec" | "command" | "eval" | "xargs" | "find" | "ssh" | "source" | "." | "caffeinate" | "launchctl" | "crontab" | "osascript" | "parallel" | "watch" | "timeout" | "script" | "builtin" }
+
+/// The files that a command deletes with programs it names openly. Nothing when that can't be told for sure.
+pub fn deleted_paths(command: str) -> Option<Vec<str>> {
+    let line = read_line(command)
+    let out: Vec<str> = []
+    let known: u64 = 0
+    let moves = false
+    for s in line.parts {
+        let p = leaf(s.program())
+        if p is "cd" | "pushd" | "popd" { moves = true }
+        if !is_deleter(p) { continue }
+        known += 1
+        for i in 1..s.words.len() {
+            let w = s.words[i]
+            if w.text.starts_with("-") { continue }
+            if !w.plain { return .None }
+            out.push(w.text.clone())
+        }
+    }
+    let named: u64 = 0
+    for w in loose_words(command) { if is_deleter(leaf(w)) { named += 1 } }
+    if named == 0 { return .Some([]) }
+    if named != known || moves || line.hidden { return .None }
+    .Some(out)
+}
+
+/// Why a command needs a yes in every mode, or "". `deletes_outside` is what the caller found out about `deleted_paths`.
+pub fn Ground.always_asks(g: Ground, command: str, deletes_outside: bool) -> str {
+    let words = [leaf(w) for w in loose_words(command)]
+    for w in words { if w is "sudo" | "doas" | "su" | "pkexec" | "osascript" { return "Needs your yes every time: $w" } }
+    if words.contains("git") && words.contains("push") { return "Needs your yes every time: git push" }
+    if deletes_outside || words.contains("-delete") { return "Needs your yes every time: it may delete outside the workspace" }
+    let low = std.text.lower(command)
+    if low.contains(".ssh") || low.contains(".jarvis") || g.guarded.any({ f => low.contains(std.text.lower(f)) }) { return "Needs your yes every time: it names a protected folder" }
+    let line = read_line(command)
+    // What comes out of a pipe can't be read here.
+    for i in 0..line.parts.len() { if is_shell(leaf(line.parts[i].program())) && line.parts[i].words.len() == 1 { return "Needs your yes every time: a shell that reads its commands from elsewhere" } }
+    ""
+}
+
+/// The programs of a command that need a yes, each once. Nothing when more happens in it than starting programs in the
+/// workspace.
+priv fn Ground.programs(g: Ground, command: str) -> Option<Vec<str>> {
+    let line = read_line(command)
+    if line.hidden { return .None }
+    let out: Vec<str> = []
+    for s in line.parts {
+        if !s.settings.is_empty() || s.words.is_empty() || !s.words[0].plain { return .None }
+        for t in s.targets { if !g.writes_inside(t) { return .None } }
+        let p = s.program()
+        if p == "cd" {
+            if s.words.len() != 2 || !g.writes_inside(s.words[1]) { return .None }
+            continue
+        }
+        if !out.contains(p) { out.push(p) }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// The one program that a lasting yes can be given for, or "".
+pub fn Ground.lasting(g: Ground, command: str) -> str {
+    let .Some(programs) = g.programs(command) else { return "" }
+    let fresh = [p.clone() for p in programs if !g.allowed.contains(p)]
+    if fresh.len() != 1 || is_starter(leaf(fresh[0])) || is_shell(leaf(fresh[0])) { return "" }
+    fresh[0].clone()
+}
+
+priv fn Ground.writes_inside(g: Ground, t: Word) -> bool {
+    if t.text == "/dev/null" { return true }
+    if !t.plain || t.text.contains("..") { return false }
+    let path = if t.text.starts_with("/") { t.text.clone() } else { "${g.workspace}/${t.text}" }
+    g.judge_path(path, true) is .Free && is_inside(path, g.workspace)
+}
+
+/// Whether every program of a command has a lasting yes.
+priv fn Ground.is_allowed(g: Ground, command: str) -> bool {
+    let .Some(programs) = g.programs(command) else { return false }
+    programs.all({ p => g.allowed.contains(p) })
+}
+
+pub fn Ground.judge_command(g: Ground, command: str, deletes_outside: bool) -> Verdict {
+    let never = g.always_asks(command, deletes_outside)
+    if !never.is_empty() { return .Ask { title: never, always: "" } }
+    if g.auto || g.is_allowed(command) { return .Free }
+    .Ask { title: "Run a command", always: g.lasting(command) }
+}

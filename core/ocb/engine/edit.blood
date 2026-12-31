@@ -1,0 +1,376 @@
+namespace engine
+
+// The edit tool: finds text the way OpenCode does and replaces it, keeping line endings.
+// It looks for the exact text, then the same text but for typographic quotes, dashes and spaces,
+// then whole lines that differ only in trailing whitespace. Nothing looser.
+
+/// A file's new bytes and how they came about.
+pub struct EditPlan {
+    pub bytes: std.bytes.Bytes
+    pub change: FileChange
+    pub replacements: u64
+}
+
+const HINT_LINES: u64 = 12
+const HINT_LINE_BYTES: u64 = 200
+
+// --- folding look-alike characters ---
+
+/// The plain character a typographic one at `i` stands for and its width, or 0 when it is no such character.
+priv fn plain_at(d: [u8], i: u64) -> (u8, u64) {
+    let c = d[i]
+    if c == 0xC2 && i + 1 < d.len() && d[i + 1] == 0xA0 { return (' ', 2) }
+    if (c != 0xE2 && c != 0xE3) || i + 2 >= d.len() { return (0, 0) }
+    let (b, a) = (d[i + 1], d[i + 2])
+    if c == 0xE3 { return if b == 0x80 && a == 0x80 { (' ', 3) } else { (0, 0) } }
+    if b == 0x88 && a == 0x92 { return ('-', 3) }
+    if b == 0x81 && a == 0x9F { return (' ', 3) }
+    if b != 0x80 { return (0, 0) }
+    if a >= 0x90 && a <= 0x95 { return ('-', 3) }
+    if a >= 0x98 && a <= 0x9B { return ('\'', 3) }
+    if a >= 0x9C && a <= 0x9F { return ('"', 3) }
+    if (a >= 0x82 && a <= 0x8A) || a == 0xAF { return (' ', 3) }
+    (0, 0)
+}
+
+priv fn fold_plain(d: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        let (c, width) = plain_at(d, i)
+        if width > 0 { out.push_byte(c) } else { out.push_byte(d[i]) }
+        i += std.num.max(width, 1)
+    }
+    out
+}
+
+/// Turns places in the folded text into places in `d`. The places must be in order.
+priv fn unfold_places(d: [u8], found: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    let folded: u64 = 0
+    for f in found {
+        while folded < f.0 {
+            i += std.num.max(plain_at(d, i).1, 1)
+            folded += 1
+        }
+        let start = i
+        while folded < f.1 {
+            i += std.num.max(plain_at(d, i).1, 1)
+            folded += 1
+        }
+        out.push((start, i))
+    }
+    out
+}
+
+// --- line endings ---
+
+/// The text with every CRLF as LF, which is how the model saw it.
+priv fn to_lf(d: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    for i in 0..d.len() {
+        if d[i] == '\r' && i + 1 < d.len() && d[i + 1] == '\n' { continue }
+        out.push_byte(d[i])
+    }
+    out
+}
+
+/// Turns places in the LF text into places in the source `d`. A line break is all of its CRLF.
+priv fn source_places(d: [u8], found: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    let seen: u64 = 0
+    for f in found {
+        while seen < f.0 {
+            i += if d[i] == '\r' && i + 1 < d.len() && d[i + 1] == '\n' { 2 } else { 1 }
+            seen += 1
+        }
+        let start = i
+        while seen < f.1 {
+            i += if d[i] == '\r' && i + 1 < d.len() && d[i + 1] == '\n' { 2 } else { 1 }
+            seen += 1
+        }
+        out.push((start, i))
+    }
+    out
+}
+
+priv fn crlf_count(d: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 1..std.num.max(d.len(), 1) {
+        if d[i] == '\n' && d[i - 1] == '\r' { n += 1 }
+    }
+    n
+}
+
+/// Whether most lines end in CRLF. `other` decides when neither kind leads.
+priv fn mostly_crlf(d: [u8], other: bool) -> bool {
+    let crlf = crlf_count(d)
+    let lf = std.bytes.count_byte(d, '\n') - crlf
+    if crlf == lf { other } else { crlf > lf }
+}
+
+/// A line without its line break and trailing whitespace, with look-alikes folded.
+priv fn line_key(d: [u8], line: (u64, u64)) -> std.bytes.Bytes {
+    let folded = fold_plain(d[line.0..line.1])
+    let end = std.bytes.trim_ascii_end(folded.view_of()).len()
+    folded.truncate(end)
+    folded
+}
+
+priv fn line_keys(d: [u8]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    for r in line_ranges(d) { out.push(line_key(d, r)) }
+    out
+}
+
+/// The lines around every line break: a text that ends in one has an empty line after it.
+priv fn split_keys(d: [u8]) -> Vec<std.bytes.Bytes> {
+    let out = line_keys(d)
+    if d.is_empty() || d[d.len() - 1] == '\n' { out.push(std.bytes.Bytes.new()) }
+    out
+}
+
+/// For each line of the replacement, the line of the matched region whose ending it takes: the one
+/// it keeps, or the one it stands in for.
+priv fn ending_sources(before: Vec<std.bytes.Bytes>, after: Vec<std.bytes.Bytes>) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = []
+    let old: u64 = 0
+    for c in line_changes(before.len(), after.len(), { i, j => std.bytes.eq(before[i].view_of(), after[j].view_of()) }) {
+        while out.len() < c.b0 {
+            out.push(.Some(old))
+            old += 1
+        }
+        for j in c.b0..c.b1 { out.push(if c.a0 + j - c.b0 < c.a1 { .Some(c.a0 + j - c.b0) } else { .None }) }
+        old = c.a1
+    }
+    while out.len() < after.len() {
+        out.push(.Some(old))
+        old += 1
+    }
+    out
+}
+
+/// The replacement (written with LF) with the line endings of the region it replaces, so that
+/// unchanged lines inside a match keep their bytes even in a file with mixed endings.
+priv fn with_endings(matched: [u8], replacement: [u8], crlf_default: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(replacement.len() + 16)
+    let old = line_ranges(matched)
+    let new = line_ranges(replacement)
+    let mixed = crlf_count(matched) > 0 && crlf_count(matched) < std.bytes.count_byte(matched, '\n')
+    let sources = if mixed { ending_sources(split_keys(matched), split_keys(replacement)) } else { [] }
+    for j in 0..new.len() {
+        let (from, to) = new[j]
+        if replacement[to - 1] != '\n' {
+            out.push_bytes(replacement[from..to])
+            continue
+        }
+        out.push_bytes(replacement[from..to - 1])
+        let crlf = crlf_default
+        if mixed && sources[j] is .Some(i) && i < old.len() && matched[old[i].1 - 1] == '\n' {
+            crlf = old[i].1 - old[i].0 >= 2 && matched[old[i].1 - 2] == '\r'
+        }
+        out.push_str(if crlf { "\r\n" } else { "\n" })
+    }
+    out
+}
+
+// --- finding ---
+
+priv fn exact_places(d: [u8], needle: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let hit = std.bytes.find(d, at, d.len(), needle)
+        if hit >= d.len() { break }
+        out.push((hit, hit + needle.len()))
+        at = hit + needle.len()
+    }
+    out
+}
+
+/// Runs of whole lines equal to the needle's but for trailing whitespace. A needle without a final
+/// line break leaves the last line's own whitespace in the match, but not its line break.
+priv fn line_places(d: [u8], needle: [u8]) -> Vec<(u64, u64)> {
+    let wanted = line_keys(needle)
+    let ranges = line_ranges(d)
+    let keys = line_keys(d)
+    let ended = needle[needle.len() - 1] == '\n'
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i + wanted.len() <= ranges.len() {
+        let same = for k in 0..wanted.len() {
+            if !std.bytes.eq(keys[i + k].view_of(), wanted[k].view_of()) { break false }
+        } else { true }
+        let (from, to) = ranges[if same { i + wanted.len() - 1 } else { i }]
+        let has_break = d[to - 1] == '\n'
+        if !same || (ended && !has_break) {
+            i += 1
+            continue
+        }
+        let end = if ended || !has_break { to } else if to - from >= 2 && d[to - 2] == '\r' { to - 2 } else { to - 1 }
+        out.push((ranges[i].0, end))
+        i += wanted.len()
+    }
+    out
+}
+
+/// Every place `needle` is found in the LF text `d`, by the first way of looking that finds any.
+priv fn text_places(d: [u8], needle: [u8]) -> Vec<(u64, u64)> {
+    let exact = exact_places(d, needle)
+    if !exact.is_empty() { return exact }
+    let folded = exact_places(fold_plain(d).view_of(), fold_plain(needle).view_of())
+    if !folded.is_empty() { return unfold_places(d, folded) }
+    line_places(d, needle)
+}
+
+// --- a miss ---
+
+/// A line as the hint compares it: look-alikes folded and all whitespace alike.
+priv fn loose_line(d: [u8], line: (u64, u64)) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in fold_plain(d[line.0..line.1]).view_of() {
+        if !std.bytes.is_space(c) { out.push_byte(c) } else if !out.is_empty() && out.byte(out.len() - 1) != ' ' { out.push_byte(' ') }
+    }
+    out.into_str_lossy().trim()
+}
+
+priv fn char_count(d: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in d { if c & 0xC0 != 0x80 { n += 1 } }
+    n
+}
+
+/// Lines such as `}` are everywhere and say nothing about where a text belongs.
+priv fn is_telling(line: str) -> bool {
+    for i in 0..line.len() {
+        let c = std.text.ascii_lower(line.byte(i))
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 128 { return true }
+    }
+    false
+}
+
+/// Where most lines of the searched text would put its start in the file, as old line minus new
+/// line, when at least half of them agree. The shift is kept positive by adding `needle.len()`.
+priv fn likely_shift(lines: Vec<str>, needle: Vec<str>) -> Option<u64> {
+    let places: Map<str, Vec<u64>> = Map.new()
+    for i in 0..lines.len() {
+        if is_telling(lines[i]) { places.push_entry(lines[i].clone(), i) }
+    }
+    let votes: Map<u64, u64> = Map.new()
+    let telling: u64 = 0
+    let best: (u64, u64) = (0, 0)
+    for k in 0..needle.len() {
+        if !is_telling(needle[k]) { continue }
+        telling += 1
+        if places.get_view(needle[k]) is .Some(at) {
+            for i in at {
+                let shift = i + needle.len() - k
+                let n = (votes.lookup(shift) ?? 0) + 1
+                votes.insert(shift, n)
+                if n > best.1 { best = (shift, n) }
+            }
+        }
+    }
+    if best.1 == 0 || best.1 * 2 < telling { .None } else { .Some(best.0) }
+}
+
+/// Helps the next attempt: the edit may be in place already, or these lines were probably meant.
+/// Only lines between the first and the last that matched are shown, so padding the searched text
+/// cannot reveal more of the file.
+priv fn miss_hint(d: [u8], needle: [u8], replacement: [u8]) -> str {
+    if char_count(std.bytes.trim_ascii(replacement)) >= 20 {
+        let folded = fold_plain(d)
+        if !exact_places(folded.view_of(), fold_plain(replacement).view_of()).is_empty() {
+            return "\n\nnewString is already in the file, so this edit may already be applied."
+        }
+    }
+    let ranges = line_ranges(d)
+    let lines: Vec<str> = [loose_line(d, r) for r in ranges]
+    let wanted: Vec<str> = [loose_line(needle, r) for r in line_ranges(needle)]
+    let .Some(shift) = likely_shift(lines, wanted) else { return "" }
+    let matched: Vec<u64> = []
+    for k in 0..wanted.len() {
+        if shift + k < wanted.len() { continue }
+        let i = shift + k - wanted.len()
+        if !wanted[k].is_empty() && i < lines.len() && lines[i] == wanted[k] { matched.push(i) }
+    }
+    let first = matched[0]
+    let end = std.num.min(matched[matched.len() - 1] + 1, first + HINT_LINES)
+    let out = "\n\nThe closest lines in the file:"
+    for i in first..end {
+        let end_at = ranges[i].1 - if d[ranges[i].1 - 1] == '\n' { 1 } else { 0 }
+        let text = std.text.from_utf8_lossy(d[ranges[i].0..end_at])
+        let cut = text.floor_char_boundary(std.num.min(text.len(), HINT_LINE_BYTES))
+        out.push("\n${i + 1}: ${text[..cut]}${if cut < text.len() { "…" } else { "" }}")
+    }
+    out
+}
+
+// --- the edit ---
+
+/// Whether two texts differ in nothing but carriage returns: the edit is about line endings.
+priv fn is_endings_only(a: str, b: str) -> bool { a.replace("\r", "") == b.replace("\r", "") }
+
+/// Works out an edit without touching the disk. `hint` allows a miss to quote the file.
+pub fn plan_edit(p: ToolPath, old: Original, args: std.json.Value, hint: bool) -> EditPlan fails { ToolFault } {
+    let old_text = need_text(args, "edit", "oldString")?
+    let new_text = need_text(args, "edit", "newString")?
+    let every = arg_flag(args, "replaceAll")
+    if old_text == new_text { fail ToolFault { text: "No changes to apply: oldString and newString are identical." } }
+    if old_text.is_empty() { fail ToolFault { text: "oldString must not be empty. Use write to create or overwrite a file." } }
+    let source = after_bom(old.bytes.view_of())
+    if !std.bytes.is_valid_utf8(source) {
+        fail ToolFault { text: "Unable to edit ${p.asked}: file is not valid UTF-8. It was left unchanged because rewriting it as text would replace every byte that is not UTF-8 with U+FFFD; change it with a tool that preserves its bytes, or convert it to UTF-8 first" }
+    }
+    let endings_only = is_endings_only(old_text, new_text)
+    let needle = if endings_only { std.bytes.of_str(old_text) } else { std.bytes.of_str(old_text.replace("\r\n", "\n")) }
+    let replacement = if endings_only { std.bytes.of_str(new_text) } else { std.bytes.of_str(new_text.replace("\r\n", "\n")) }
+    let view = if endings_only { std.bytes.Bytes.new() } else { to_lf(source) }
+    let found = if endings_only { exact_places(source, needle) } else { source_places(source, text_places(view.view_of(), needle)) }
+    if found.is_empty() {
+        let more = if hint { miss_hint(to_lf(source).view_of(), to_lf(needle).view_of(), to_lf(replacement).view_of()) } else { "" }
+        fail ToolFault { text: "Could not find oldString in ${p.asked}. It must match exactly, including whitespace and indentation.$more" }
+    }
+    if found.len() > 1 && !every {
+        fail ToolFault { text: "Found ${found.len()} matches for oldString, but expected exactly one. Add more surrounding context to make oldString unique, or set replaceAll to true to replace every occurrence." }
+    }
+    let file_crlf = mostly_crlf(source, false)
+    let out = std.bytes.Bytes.with_capacity(old.bytes.len() + replacement.len())
+    if has_bom(old.bytes.view_of()) { out.push_bytes(old.bytes.view_of()[..3]) }
+    let at: u64 = 0
+    for f in found {
+        out.push_bytes(source[at..f.0])
+        let matched = source[f.0..f.1]
+        if endings_only { out.push_bytes(replacement) } else { out.push_bytes(with_endings(matched, replacement, mostly_crlf(matched, file_crlf)).view_of()) }
+        at = f.1
+    }
+    out.push_bytes(source[at..])
+    if std.bytes.eq(out.view_of(), old.bytes.view_of()) {
+        let why = if endings_only { "${p.asked} already has those line endings." } else { "the edit leaves ${p.asked} unchanged. Line endings follow the file; to change them, write \\r explicitly in oldString or newString." }
+        fail ToolFault { text: "No changes to apply: $why" }
+    }
+    let change = file_change(p.shown, source, after_bom(out.view_of()), "modified")
+    EditPlan { bytes: out, change, replacements: found.len() }
+}
+
+pub fn run_edit(args: std.json.Value, place: Place, given: Option<Gate>) -> Outcome needs { std.sys.Fs } fails { ToolFault } {
+    let p = enter_path(need_text(args, "edit", "path")?, .Edit, place, given)?
+    if need_text(args, "edit", "oldString")?.is_empty() { fail ToolFault { text: "oldString must not be empty. Use write to create or overwrite a file." } }
+    try {
+        let before = read_original(p, place)?
+        let .Some(old) = before else { fail ToolFault { text: "File not found: ${p.asked}" } }
+        // A miss quotes the file, so it must not when reading that file would have asked first.
+        let hint = path_gate(p, .Read, place).action != "read" && !(given is .Some(g) && g.unread)
+        let plan = plan_edit(p, old, args, hint)?
+        let metadata = files_json(plan.change)
+        check_shown(given, p, metadata)?
+        replace_file(p, place, before, plan.bytes.view_of())?
+        let n = plan.replacements
+        Outcome { text: "Edited ${p.shown} ($n replacement${if n == 1 { "" } else { "s" }})", metadata }
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_fault("edit", p.asked, kind),
+        ToolFault { text, metadata } => fail ToolFault { text, metadata },
+    }
+}

@@ -1,0 +1,16 @@
+namespace jarvis
+
+test "a screen that comes back gets what it missed, or everything anew" {
+    let e = Events.new(100)
+    for i in 0..5u64 { e.tell(1000, "x", "\"i\":$i") }
+    assert e.seq == 105
+    assert e.after(103) == .Some("id: 104\ndata: {\"seq\":104,\"at\":1.000,\"type\":\"x\",\"i\":3}\n\nid: 105\ndata: {\"seq\":105,\"at\":1.000,\"type\":\"x\",\"i\":4}\n\n")
+    assert e.after(105) == .Some("")
+    assert e.after(106) == .None
+    assert e.after(50) == .None
+    e.tell_now(1000, "level", "")
+    assert e.after(105) == .Some("")
+    let long = std.text.repeat("y", 1000)
+    for i in 0..1000u64 { e.tell(1, "x", q(long)) }
+    assert e.kept_bytes <= KEPT_BYTES && e.after(200) == .None && e.after(e.seq - 10).is_some()
+}

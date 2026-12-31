@@ -1,0 +1,61 @@
+namespace engine
+
+// Checks an ID token: who signed in, said and signed by the one they signed in to.
+
+/// Who an ID token is about.
+@derive(Eq, Show)
+pub struct Identity {
+    /// The same for good, for one account at one server.
+    pub sub: str
+    /// To show, and to choose the account when signing in again. It proves nothing.
+    pub email: str = ""
+}
+
+/// How far two clocks may be apart.
+priv const CLOCK_SLACK_S: u64 = 60
+
+/// Reads an ID token whose signature, sender, receiver, end and `nonce` are all right. `keys` is the
+/// JWKS document of the sender, and `now` in seconds since 1970.
+pub fn read_id_token(token: str, keys: std.json.Value, issuer: str, client: str, nonce: str, now: u64) -> Identity fails { SignInFault } {
+    let wrong = SignInFault { text: "The answer to the sign-in does not say for certain who you are. Try again." }
+    let parts = token.split(".")
+    if parts.len() != 3 || token.len() > 65_536 { fail wrong }
+    let head = token_part(parts[0]) ?? fail wrong
+    let said = token_part(parts[1]) ?? fail wrong
+    let sig = std.enc.base64_decode_vec(std.bytes.of_str(parts[2]), .UrlNoPad) catch { _ => fail wrong }
+    // No other kind of signature is taken, whatever the token asks for.
+    if ocb.text_at(head, "alg") != "RS256" || head.get_view("crit").is_some() { fail wrong }
+    let (n, e) = signing_key(keys, ocb.text_at(head, "kid")) ?? fail wrong
+    let h = std.crypto.Sha256.new()
+    h.update("${parts[0]}.${parts[1]}")
+    let digest = h.finish()
+    if (try tls.rsa_pkcs1_verify(n, e, .Sha256, digest, sig)).is_err() { fail wrong }
+    let sub = ocb.text_at(said, "sub")
+    let for_us = ocb.text_at(said, "aud") == client || ocb.texts_at(said, "aud") == [client.clone()]
+    if ocb.text_at(said, "iss") != issuer || !for_us || client.is_empty() || sub.trim().is_empty() { fail wrong }
+    if nonce.is_empty() || !std.crypto.ct_eq(ocb.text_at(said, "nonce"), nonce) { fail wrong }
+    if ocb.num_at(said, "exp") + CLOCK_SLACK_S <= now { fail SignInFault { text: "The answer to the sign-in is too old. Is the clock of this computer right?" } }
+    Identity { sub, email: ocb.text_at(said, "email") }
+}
+
+priv fn token_part(part: str) -> Option<std.json.Value> {
+    let bytes = (try std.enc.base64_decode_vec(std.bytes.of_str(part), .UrlNoPad)).ok()?
+    let v = (try std.json.Value.parse_bytes(bytes)).ok()?
+    if v.is_object() { .Some(v) } else { .None }
+}
+
+/// The modulus and exponent of the one key with this ID that is there for signing.
+priv fn signing_key(keys: std.json.Value, kid: str) -> Option<(Vec<u8>, Vec<u8>)> {
+    let list = keys.get_view("keys")?
+    if kid.is_empty() || !list.is_array() { return .None }
+    let found: Option<(Vec<u8>, Vec<u8>)> = .None
+    for i in 0..list.len() {
+        let .Some(k) = list.at_view(i) else { continue }
+        if ocb.text_at(k, "kid") != kid || ocb.text_at(k, "kty") != "RSA" || !(ocb.text_at(k, "alg") is "" | "RS256") || !(ocb.text_at(k, "use") is "" | "sig") { continue }
+        if found.is_some() { return .None }
+        let n = (try std.enc.base64_decode_vec(std.bytes.of_str(ocb.text_at(k, "n")), .UrlNoPad)).ok()?
+        let e = (try std.enc.base64_decode_vec(std.bytes.of_str(ocb.text_at(k, "e")), .UrlNoPad)).ok()?
+        found = .Some((n, e))
+    }
+    found
+}

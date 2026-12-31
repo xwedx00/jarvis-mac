@@ -1,0 +1,122 @@
+namespace jarvis
+
+// Cuts an answer into sentences for the voice while it is still being written. Code and tables are left out, and of a
+// path only the name of the file is said.
+
+@derive(Copy, Eq)
+priv enum LineKind { Unknown, Said, Silent }
+
+const LONGEST: u64 = 600
+
+pub struct Speech {
+    rest: str = ""
+    kind: LineKind = .Unknown
+    fenced: bool = false
+}
+
+pub fn Speech.feed(mut s: Speech, delta: str) -> Vec<str> {
+    s.rest.push(delta)
+    s.cut(false)
+}
+
+pub fn Speech.finish(mut s: Speech) -> Vec<str> { s.cut(true) }
+
+priv fn Speech.cut(mut s: Speech, whole: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    while !s.rest.is_empty() {
+        let nl = (try s.rest.find("\n")).ok()
+        if s.kind == .Unknown {
+            let start = s.rest[..nl ?? s.rest.len()].clone().trim_start()
+            if start.len() < 3 && nl.is_none() && !whole { break }
+            if start.starts_with("```") || start.starts_with("~~~") { s.fenced = !s.fenced; s.kind = .Silent }
+            else { s.kind = if s.fenced || start.starts_with("|") { .Silent } else { .Said } }
+        }
+        let end = nl ?? s.rest.len()
+        if s.kind == .Said {
+            let at = sentence_end(s.rest, end)
+            if at is .Some(i) {
+                out.push(spoken(s.rest[..i]))
+                s.rest = s.rest[i..].clone()
+                continue
+            }
+        }
+        if s.kind == .Said && end > LONGEST {
+            // Nobody writes such sentences, but a voice has to breathe.
+            let at = s.rest[..s.rest.floor_char_boundary(LONGEST)].rfind(" ") ?? s.rest.floor_char_boundary(LONGEST)
+            out.push(spoken(s.rest[..at]))
+            s.rest = s.rest[at..].clone()
+            continue
+        }
+        if s.kind == .Silent && nl.is_none() { s.rest = ""; break }
+        if nl.is_none() && !whole { break }
+        if s.kind == .Said { out.push(spoken(s.rest[..end])) }
+        s.rest = if nl.is_some() { s.rest[end + 1..].clone() } else { "" }
+        s.kind = .Unknown
+    }
+    out.retain { t => !t.is_empty() }
+    out
+}
+
+/// Where the first sentence of a line ends, when another one follows it on that line.
+priv fn sentence_end(s: str, end: u64) -> Option<u64> {
+    let code = false
+    let i: u64 = 0
+    while i + 1 < end {
+        let c = s.byte(i)
+        if c == '`' { code = !code }
+        let stop = c == '.' || c == '!' || c == '?'
+        if stop && !code && s.byte(i + 1) == ' ' && !(c == '.' && is_short(s[..i])) { return .Some(i + 1) }
+        i += 1
+    }
+    .None
+}
+
+/// Whether a point after this belongs to a short form or to the number of a list.
+priv fn is_short(before: str) -> bool {
+    let w = std.text.lower(before[(if (try before.rfind(" ")).ok() is .Some(i) { i + 1 } else { 0 })..].clone())
+    if w.len() == before.trim().len() && is_number(w) { return true }
+    w.len() == 1 || w is "e.g" | "i.e" | "dr" | "mr" | "mrs" | "ms" | "vs" | "z.b" | "d.h" | "bzw" | "ca" | "nr" | "u.a" | "approx"
+}
+
+/// A piece of Markdown as it is said.
+pub fn spoken(piece: str) -> str {
+    let s = piece.trim()
+    while s.starts_with("#") || s.starts_with(">") || s.starts_with("- ") || s.starts_with("* ") || s.starts_with("+ ") { s = s[1..].trim() }
+    let out: Vec<str> = []
+    for raw in only_link_texts(s).split(" ") {
+        let w = raw.replace("**", "").replace("`", "").trim_matches("*").trim_matches("_")
+        if w.is_empty() { continue }
+        out.push(if w.contains("://") { "the link${closing(w)}" } else if is_path(w) { leaf_said(w) } else { w })
+    }
+    let said = std.text.join(out, " ")
+    for i in 0..said.len() { let c = said.byte(i); if std.text.is_ascii_alnum(c) || c >= 128 { return said } }
+    ""
+}
+
+/// `[text](target)` as `text`.
+priv fn only_link_texts(s: str) -> str {
+    let out = ""
+    let rest = s.clone()
+    while true {
+        let mid = rest.find("](") ?? break
+        let open = rest[..mid].rfind("[") ?? break
+        let close = rest.find_from(")", mid) ?? break
+        out.push(rest[..open])
+        out.push(rest[open + 1..mid])
+        rest = rest[close + 1..].clone()
+    }
+    out.push(rest)
+    out
+}
+
+priv fn closing(w: str) -> str { if w.ends_with(".") { "." } else if w.ends_with(",") { "," } else { "" } }
+
+priv fn is_path(w: str) -> bool { w.contains("/") && w.len() > 2 && (w.count("/") > 1 || w.contains(".") || w.starts_with("/") || w.starts_with("~")) }
+
+priv fn leaf_said(w: str) -> str {
+    let bare = w.trim_matches("()\"',:;")
+    let end = closing(w)
+    if bare.ends_with(".") { bare = bare[..bare.len() - 1].clone() }
+    while bare.len() > 1 && bare.ends_with("/") { bare = bare[..bare.len() - 1].clone() }
+    "${leaf(bare)}$end"
+}

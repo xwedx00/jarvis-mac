@@ -1,0 +1,97 @@
+namespace engine
+
+// Files by a pattern, as `instructions` in the settings names them.
+
+/// A pattern with every choice in braces written out.
+priv fn choices(pattern: str) -> Vec<str> {
+    let open = pattern.find("{") ?? return [pattern.clone()]
+    let close = pattern.find_from("}", open) ?? return [pattern.clone()]
+    if !pattern[open..close].contains(",") { return [pattern.clone()] }
+    let out: Vec<str> = []
+    let (before, inner, after) = (pattern[..open].clone(), pattern[open + 1..close].clone(), pattern[close + 1..].clone())
+    for part in inner.split(",") { out.append_move(choices("$before$part$after")) }
+    out
+}
+
+/// Whether a piece of a pattern stands for more than one name.
+priv fn is_many(part: str) -> bool { part.contains("*") || part.contains("?") || part.contains("[") }
+
+priv fn letters_of(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() { let n: u32 = c; out.push(n) }
+    out
+}
+
+/// Whether a name fits a piece of a pattern: `*` is any letters, `?` one, and `[a-z]` or `[!a-z]` one of some.
+pub fn fits_part(part: str, name: str) -> bool {
+    let (p, n) = (letters_of(part), letters_of(name))
+    let (i, k): (u64, u64) = (0, 0)
+    // Where to go on when what came after the last `*` did not fit.
+    let back: Option<(u64, u64)> = .None
+    while k < n.len() {
+        if i < p.len() && p[i] == '*' { back = .Some((i + 1, k)); i += 1; continue }
+        let next: Option<u64> = if i < p.len() { letter_fits(p, i, n[k]) } else { .None }
+        if next is .Some(to) { i = to; k += 1; continue }
+        let .Some((at, from)) = back else { return false }
+        back = .Some((at, from + 1))
+        i = at
+        k = from + 1
+    }
+    while i < p.len() && p[i] == '*' { i += 1 }
+    i == p.len()
+}
+
+/// Where a pattern goes on after `c`, when its place `i` takes that.
+priv fn letter_fits(p: Vec<u32>, i: u64, c: u32) -> Option<u64> {
+    if p[i] == '?' { return .Some(i + 1) }
+    if p[i] == '[' {
+        let close = i + 1
+        let no = close < p.len() && (p[close] == '!' || p[close] == '^')
+        if no { close += 1 }
+        let from = close
+        while close < p.len() && (p[close] != ']' || close == from) { close += 1 }
+        if close < p.len() {
+            let (at, yes) = (from, false)
+            while at < close {
+                if at + 2 < close && p[at + 1] == '-' { if c >= p[at] && c <= p[at + 2] { yes = true }; at += 3; continue }
+                if p[at] == c { yes = true }
+                at += 1
+            }
+            return if yes != no { .Some(close + 1) } else { .None }
+        }
+    }
+    if p[i] == c { .Some(i + 1) } else { .None }
+}
+
+/// The most files and folders that are looked at for one pattern.
+priv const MOST_LOOKED_AT: u64 = 200_000
+
+/// The files that fit a pattern which starts at the folder `dir`, or at the root when it is a whole path.
+pub fn files_like(dir: str, pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let left = MOST_LOOKED_AT
+    for one in choices(pattern) {
+        let parts = [p.clone() for p in one.split("/") if !p.is_empty() && p != "."]
+        // A folder is no file, whatever is in it.
+        if parts.is_empty() || one.ends_with("/") { continue }
+        go_on(if one.starts_with("/") { "/" } else { dir }, parts, 0, mut out, mut left)
+    }
+    out
+}
+
+priv fn go_on(dir: str, parts: Vec<str>, at: u64, mut out: Vec<str>, mut left: u64) needs { std.sys.Fs } {
+    if left == 0 { return }
+    left -= 1
+    let last = at + 1 == parts.len()
+    let base = if dir == "/" { "" } else { dir.clone() }
+    if parts[at] == "**" {
+        // No folder at all, and then each one, but none behind a link.
+        if last { for e in std.sys.Fs.list(dir) ?? [] { take_file("$base/${e.name}", mut out) } } else { go_on(dir, parts, at + 1, mut out, mut left) }
+        for e in std.sys.Fs.list(dir) ?? [] { if e.kind is .Dir { go_on("$base/${e.name}", parts, at, mut out, mut left) } }
+        return
+    }
+    let names: Vec<str> = if !is_many(parts[at]) { [parts[at].clone()] } else { [e.name.clone() for e in std.sys.Fs.list(dir) ?? [] if fits_part(parts[at], e.name)] }
+    for n in names { if last { take_file("$base/$n", mut out) } else { go_on("$base/$n", parts, at + 1, mut out, mut left) } }
+}
+
+priv fn take_file(path: str, mut out: Vec<str>) needs { std.sys.Fs } { if stat_through(path) is .Some(st) && st.kind is .File && !out.contains(path) { out.push(path.clone()) } }

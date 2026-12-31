@@ -1,0 +1,343 @@
+namespace engine
+
+// The glob and grep tools. Both walk the tree themselves, skipping what `.gitignore` names, and
+// never follow a symlink, so a search stays in the folder it was allowed to search.
+
+const DEFAULT_RESULTS: u64 = 100
+const MAX_RESULTS: u64 = 2_000
+const MAX_SEARCH_BYTES: u64 = 51_200
+const SEARCH_LIMIT_NS: u64 = 30_000_000_000
+/// Files searched between two looks at the limits.
+const GREP_BATCH: u64 = 512
+/// Files a worker takes at a time.
+const GREP_PART: u64 = 16
+/// More workers only wait for each other: opening files takes turns in the kernel. On 100,000 small
+/// files four took about 1.1 s, one 1.6 s and all fourteen cores 3.4 s.
+const GREP_WORKERS: u64 = 4
+const GREP_CHUNK: u64 = 262_144
+/// A line longer than this is data, not text: the rest of its file is skipped.
+const MAX_LINE: u64 = 8_388_608
+const PREVIEW_BYTES: u64 = 2_000
+const MAX_COUNTED: u64 = 100
+
+/// When a search has to end early.
+@derive(Copy)
+priv struct SearchClock { ends: u64 }
+
+priv fn start_clock() -> SearchClock needs { std.sys.Clock } { SearchClock { ends: std.sys.Clock.now() + SEARCH_LIMIT_NS } }
+
+priv fn SearchClock.check(c: SearchClock, stop: std.sync.Atomic<bool>) needs { std.sys.Clock } fails { ToolFault } {
+    if stop.load(.Relaxed) { fail ToolFault { text: "Search interrupted by the user." } }
+    if std.sys.Clock.now() > c.ends { fail ToolFault { text: "Search timed out after 30 seconds. Consider using a more specific path or pattern." } }
+}
+
+/// Glob rules follow `.gitignore`: a leading `./` would never match there, and `/` means the same.
+priv fn parse_glob(text: str) -> walk.Glob {
+    let negated = text.starts_with("!")
+    let body = if negated { text[1..].clone() } else { text.clone() }
+    if !body.starts_with("./") { return walk.Glob.parse(text) }
+    while body.starts_with("./") { body = body[2..].trim_start() }
+    walk.Glob.parse("${if negated { "!" } else { "" }}/$body")
+}
+
+priv fn open_walk(root: str, hidden: bool, sorted: bool) -> walk.Walk {
+    let o = walk.Options.new([std.path.OsPath.from_str(root)])
+    o.hidden = hidden
+    o.sorted = sorted
+    walk.Walk.new(o)
+}
+
+priv fn result_limit(args: std.json.Value) -> u64 {
+    let n = arg_int(args, "limit") ?? 0
+    if n > 0 { std.num.min(n.to_u64(), MAX_RESULTS) } else { DEFAULT_RESULTS }
+}
+
+priv fn cut_note(shown: u64) -> str {
+    "(Results are truncated: showing first $shown results. Consider using a more specific path or pattern.)"
+}
+
+/// The folder or file a search starts at, and whether it is a folder.
+priv fn search_root(args: std.json.Value, place: Place, given: Option<Gate>) -> (ToolPath, bool) needs { std.sys.Fs } fails { ToolFault } {
+    let p = enter_path(arg_text(args, "path") ?? ".", .Read, place, given)?
+    let st = std.sys.Fs.stat(p.real) catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => fail ToolFault { text: "Search path does not exist: ${p.asked}" },
+        std.sys.IoError { kind, .. } => fail io_fault("search", p.asked, kind),
+    }
+    (p, st.kind is .Dir)
+}
+
+// --- glob ---
+
+/// Keeps the newest paths seen, a few more than are wanted, so memory does not grow with the tree.
+priv struct Newest { keep: u64, total: u64 = 0, found: Vec<(i64, str)> = [] }
+
+priv fn Newest.trim(mut n: Newest) {
+    n.found.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+    n.found.truncate(n.keep)
+}
+
+priv fn Newest.add(mut n: Newest, modified: i64, move path: str) {
+    n.total += 1
+    n.found.push((modified, path))
+    if n.found.len() >= 2 * n.keep + 256 { n.trim() }
+}
+
+/// Whether a `[` in a pattern has no end.
+priv fn has_open_class(pattern: str) -> bool {
+    let b: [u8] = pattern
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' { i += 2; continue }
+        if b[i] != '[' { i += 1; continue }
+        i += 1
+        if i < b.len() && b[i] is '!' | '^' { i += 1 }
+        // The first one in it is a letter like others.
+        if i < b.len() && b[i] == ']' { i += 1 }
+        while i < b.len() && b[i] != ']' { i += if b[i] == '\\' { 2 } else { 1 } }
+        if i >= b.len() { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn run_glob(args: std.json.Value, place: Place, given: Option<Gate>, stop: std.sync.Atomic<bool>) -> Outcome needs { std.sys.Fs, std.sys.Clock } fails { ToolFault } {
+    let pattern = need_text(args, "glob", "pattern")?
+    if has_open_class(pattern) { fail ToolFault { text: "Invalid glob in pattern '$pattern': unclosed character class; missing ']'" } }
+    let (p, is_folder) = search_root(args, place, given)?
+    if !is_folder { fail ToolFault { text: "Search path is not a directory: ${p.asked}" } }
+    let clock = start_clock()
+    let globs: Vec<walk.Glob> = if pattern.is_empty() { [] } else { [parse_glob(pattern)] }
+    let w = open_walk(p.real, arg_flag(args, "hidden"), false)
+    let newest = Newest { keep: result_limit(args) }
+    let seen: u64 = 0
+    while next_entry(mut w) is .Some(e) {
+        seen += 1
+        if seen % 256 == 0 { clock.check(stop)? }
+        if !(e.kind is .File) || !walk.allowed(globs, e.rel, .File) { continue }
+        let st = std.sys.Fs.stat(e.path) ?? continue
+        newest.add(st.modified.ns, e.path.clone())
+    }
+    clock.check(stop)?
+    newest.trim()
+    let out = ""
+    let shown: u64 = 0
+    for f in newest.found {
+        if out.len() + f.1.len() + 200 > MAX_SEARCH_BYTES { break }
+        if shown > 0 { out.push("\n") }
+        out.push(f.1)
+        shown += 1
+    }
+    let cut = shown < newest.total
+    if newest.total == 0 { out = "No files found" }
+    if cut { out.push("\n\n${cut_note(shown)}") }
+    Outcome { text: out, metadata: "{\"count\":$shown,\"truncated\":$cut}" }
+}
+
+// --- grep ---
+
+/// One matching line.
+priv struct Hit { path: str, line: u64, text: str, note: str }
+
+/// What every worker needs to search a file.
+priv struct Needle { matcher: regex.Matcher, most: u64 }
+
+/// What a regular expression reads as more than the character itself.
+const REGEX_SYNTAX: str = "\\.+*?()|[]{}^$"
+
+/// Escapes a text so that a regular expression matches it literally.
+priv fn literal_pattern(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if std.text.find_byte_from(REGEX_SYNTAX, 0, { s => s == c }).is_some() { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    out.into_str_lossy()
+}
+
+/// Whether a pattern asks for a line break. Searching goes line by line, so it would never match.
+priv fn wants_line_break(pattern: str) -> bool {
+    let i: u64 = 0
+    while i < pattern.len() {
+        if pattern.byte(i) == '\n' { return true }
+        if pattern.byte(i) == '\\' && i + 1 < pattern.len() {
+            if pattern.byte(i + 1) == 'n' { return true }
+            i += 1
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn compile_needle(args: std.json.Value) -> regex.Matcher fails { ToolFault } {
+    let pattern = need_text(args, "grep", "pattern")?
+    if pattern.is_empty() { fail ToolFault { text: "Pattern must not be empty" } }
+    let literal = arg_flag(args, "literal")
+    let cased = if args.get_view("caseSensitive").is_some() { arg_flag(args, "caseSensitive") } else { true }
+    let flags = if cased { "(?m)" } else { "(?mi)" }
+    let source = if literal { literal_pattern(pattern) } else { pattern }
+    regex.Matcher.compile("$flags$source", regex.CompileOptions { unicode: true, budget: .Runtime }) catch {
+        regex.Refused { why, .. } => fail ToolFault { text: "Invalid regex pattern: $why" },
+    }
+}
+
+/// A line for the reply. Of a long one only the part around its first match is shown.
+priv fn preview_line(n: Needle, d: [u8], first: regex.Span) -> (str, str) {
+    if d.len() <= PREVIEW_BYTES { return (std.text.from_utf8_lossy(d), "") }
+    let from = std.num.min(first.lo - std.num.min(first.lo, PREVIEW_BYTES / 2), d.len() - PREVIEW_BYTES)
+    let to = std.bytes.utf8_rewind_incomplete(d, from + PREVIEW_BYTES)
+    while from > 0 && d[from] >= 0x80 && d[from] < 0xC0 { from -= 1 }
+    let count: u64 = 0
+    let at = first.lo
+    while count < MAX_COUNTED && at <= d.len() {
+        let .Some(s) = n.matcher.find_bytes_at(d, at) else { break }
+        count += 1
+        at = std.num.max(s.hi, s.lo + 1)
+    }
+    let many = if count < 2 { "" } else if count < MAX_COUNTED { " ($count matches, showing the first)" } else { " ($count+ matches, showing the first)" }
+    let text = "${if from > 0 { "..." } else { "" }}${std.text.from_utf8_lossy(d[from..to])}${if to < d.len() { "..." } else { "" }}"
+    (text, many)
+}
+
+/// Searches whole lines, the first of which is number `first_line`. Stops once `hits` holds as many
+/// as are wanted.
+priv fn search_lines(n: Needle, path: str, d: [u8], first_line: u64, mut scratch: regex.Scratch, mut hits: Vec<Hit>) {
+    let at: u64 = 0
+    // Lines are only counted up to a match.
+    let line = first_line
+    let counted: u64 = 0
+    while at < d.len() && hits.len() < n.most {
+        // Jumps over lines that cannot match; what it finds still has to be checked.
+        let near = n.matcher.next_candidate(d, at, d.len())
+        if near >= d.len() { break }
+        let from = if std.bytes.rfind_byte(d[at..near], '\n') is .Some(b) { at + b + 1 } else { at }
+        let end = std.bytes.find_byte(d, near, d.len(), '\n')
+        let text = d[from..end]
+        if n.matcher.find_bytes_at_scratch(text, 0, mut scratch) is .Some(first) {
+            line += std.bytes.count_byte(d[counted..from], '\n')
+            counted = from
+            let (shown, note) = preview_line(n, text, first)
+            // With its line end, as OpenCode gives it.
+            hits.push(Hit { path: path.clone(), line, text: if end < d.len() && text.len() <= PREVIEW_BYTES { "$shown\n" } else { shown }, note })
+        }
+        at = end + 1
+    }
+}
+
+/// Searches a file a piece at a time, so a large one never has to fit in memory. A file with a NUL
+/// byte is not text and yields nothing, unless it was named.
+priv fn search_file(n: Needle, path: str, stop: std.sync.Atomic<bool>, named: bool = false) -> Vec<Hit> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hits: Vec<Hit> = []
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { return hits }
+    let scratch = n.matcher.scratch()
+    let held = std.bytes.Bytes.new()
+    let line: u64 = 1
+    while hits.len() < n.most && !stop.load(.Relaxed) {
+        let old = held.len()
+        let got = std.sys.Fs.read_some_max(fd, mut held, GREP_CHUNK)?
+        let d = held.view_of()
+        if !named && std.bytes.find_byte(d, old, d.len(), 0) < d.len() { return [] }
+        let whole = if got == 0 { d.len() } else if std.bytes.rfind_byte(d, '\n') is .Some(b) { b + 1 } else { 0 }
+        search_lines(n, path, d[..whole], line, mut scratch, mut hits)
+        if got == 0 || d.len() - whole > MAX_LINE { break }
+        line += std.bytes.count_byte(d[..whole], '\n')
+        held.consume(whole)
+    }
+    hits
+}
+
+/// Searches the next few of a batch of files. One that cannot be read is passed over, as when it is
+/// gone by now.
+priv fn search_part(n: Needle, paths: [str], stop: std.sync.Atomic<bool>) -> Vec<Hit> needs { std.sys.Fs } {
+    let hits: Vec<Hit> = []
+    for path in paths { hits.append_move(search_file(n, path, stop) ?? []) }
+    hits
+}
+
+/// Searches a batch of files on a few cores. Results keep the order of the files.
+priv fn search_batch(n: Needle, paths: Vec<str>, stop: std.sync.Atomic<bool>, mut hits: Vec<Hit>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let parts = (paths.len() + GREP_PART - 1) / GREP_PART
+    let found = std.tasks.for_n_bounded(parts, GREP_WORKERS, { k =>
+        search_part(n, paths.view_of()[k * GREP_PART..std.num.min((k + 1) * GREP_PART, paths.len())], stop)
+    })
+    for f in move found { hits.append_move(move f) }
+}
+
+priv fn grep_text(hits: Vec<Hit>, limit: u64) -> (str, u64) {
+    let found = std.num.min(hits.len(), limit)
+    if found == 0 { return ("No matches found", 0) }
+    let out = ""
+    let current = ""
+    let shown: u64 = 0
+    for h in hits {
+        if shown == limit || out.len() + h.path.len() + h.text.len() + 300 > MAX_SEARCH_BYTES { break }
+        if h.path != current {
+            out.push(if current.is_empty() { "\n${h.path}:" } else { "\n\n${h.path}:" })
+            current = h.path.clone()
+        }
+        out.push("\n  Line ${h.line}${h.note}: ${h.text}")
+        shown += 1
+    }
+    if shown < hits.len() { out.push("\n\n${cut_note(shown)}") }
+    ("Found $found matches$out", shown)
+}
+
+pub fn run_grep(args: std.json.Value, place: Place, given: Option<Gate>, stop: std.sync.Atomic<bool>) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { ToolFault } {
+    let limit = result_limit(args)
+    let pattern = arg_text(args, "pattern") ?? ""
+    // Files are searched line by line, so this never matches.
+    if if arg_flag(args, "literal") { pattern.contains("\n") } else { wants_line_break(pattern) } { return Outcome { text: "No matches found", metadata: "{\"matches\":0,\"truncated\":false}" } }
+    // One more than asked for tells whether there are more.
+    let n = Needle { matcher: compile_needle(args)?, most: limit + 1 }
+    let (p, is_folder) = search_root(args, place, given)?
+    let hits: Vec<Hit> = []
+    let secrets: u64 = 0
+    if is_folder {
+        secrets = grep_folder(n, p, place, arg_text(args, "include"), if given is .Some(g) { g.hides.clone() } else { [] }, stop, mut hits)?
+    } else {
+        hits = search_file(n, p.real, stop, true) catch { std.sys.IoError { kind, .. } => fail io_fault("search", p.asked, kind) }
+        start_clock().check(stop)?
+    }
+    let (text, shown) = grep_text(hits, limit)
+    if secrets > 0 { text.push("\n\n(Did not search $secrets .env file${if secrets == 1 { "" } else { "s" }}. To search one, give its path.)") }
+    Outcome { text, metadata: "{\"matches\":$shown,\"truncated\":${shown < hits.len()}}" }
+}
+
+/// Searches a folder and returns how many files with secrets it passed over: nobody was asked
+/// about those. The engine's own data below it is passed over for the same reason.
+priv fn grep_folder(n: Needle, p: ToolPath, place: Place, include: Option<str>, hides: Vec<Rule>, stop: std.sync.Atomic<bool>, mut hits: Vec<Hit>) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { ToolFault } {
+    let clock = start_clock()
+    let globs: Vec<walk.Glob> = if include is .Some(g) && !g.is_empty() { [parse_glob(g)] } else { [] }
+    let data = std.sys.Fs.resolve(place.data) ?? place.data.clone()
+    let (data_name, data_id) = (folded_name(leaf_of(data)), file_id_at(data))
+    // The engine's own data, once the walk gets there. The same folder can turn up under several paths.
+    let own = ""
+    let secrets: u64 = 0
+    let batch: Vec<str> = []
+    let w = open_walk(p.real, true, true)
+    let seen: u64 = 0
+    while next_entry(mut w) is .Some(e) {
+        seen += 1
+        if seen % 256 == 0 { clock.check(stop)? }
+        if e.kind is .Dir && data_id.is_some() && folded_name(e.name) == data_name && file_id_at(e.path) == data_id { own = "${e.path}/" }
+        if !own.is_empty() && e.path.starts_with(own) { continue }
+        if !(e.kind is .File) || !walk.allowed(globs, e.rel, .File) { continue }
+        // What must not be read is not looked into, and not spoken of.
+        if !hides.is_empty() && word_on(hides, Want { action: "read", on: [[e.path.clone(), if path_within(place.root, e.path) { rest_after(e.path, place.root.len()) } else { e.path.clone() }]] }) == .Some(.Deny) { continue }
+        if is_env_file(e.name) {
+            secrets += 1
+            continue
+        }
+        batch.push(e.path.clone())
+        if batch.len() < GREP_BATCH { continue }
+        search_batch(n, batch, stop, mut hits)
+        batch.clear()
+        clock.check(stop)?
+        if hits.len() >= n.most { return secrets }
+    }
+    search_batch(n, batch, stop, mut hits)
+    clock.check(stop)?
+    secrets
+}

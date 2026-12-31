@@ -1,0 +1,352 @@
+namespace jarvis
+
+// All that the owner can turn, in one place: `~/.jarvis/settings.json`. The keys are paths; both `{"guard.target_mb": 600}`
+// and `{"guard": {"target_mb": 600}}` are understood. Only what differs from the usual value is stored, so a better usual
+// value of a later version takes effect. What this version doesn't know is kept as it stands there.
+//
+// The list of settings is `settings.schema.json` beside the program (the screen's page and the documents use the same
+// file). The table below holds those that the core itself reads, so that it also runs without that file.
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Bool, Int, Real, Text, Choice }
+
+pub struct Rule {
+    pub key: str
+    pub kind: Kind
+    /// The usual value, as JSON.
+    pub usual: str
+    pub least: f64 = 0.0
+    pub most: f64 = 1_000_000_000.0
+    pub choices: Vec<str> = []
+    pub about: str = ""
+}
+
+/// key | kind | usual value | least | most, or the choices | what it is
+const TABLE: str = r#"mode | choice | "ask" | ask auto | Whether commands and changes ask first.
+voice | bool | true | | Answers are spoken.
+workspace | text | "" | | The folder that agents work in.
+max_agents | int | 6 | 1 32 | How many helpers may exist at once.
+resume | bool | true | | Unfinished work goes on after a restart.
+model.effort | choice | "none" | none low medium high | How long Qwen thinks before it answers.
+model.big | text | "" | | The large model, by its name in `jarvis models list`. Empty takes the first one.
+model.small | text | "" | | The small model. Empty takes the first one.
+conversation.new_after_tokens | int | 12000 | 2000 200000 | A new conversation begins after so many tokens.
+conversation.new_after_hours | int | 6 | 1 168 | A new conversation begins after so many quiet hours.
+scheduler.turns_in_a_row | int | 6 | 1 100 | Turns of one agent before the longest waiting one gets one.
+scheduler.most_turns | int | 80 | 1 1000 | Turns after which an agent has to stop.
+commands.seconds | int | 120 | 1 86400 | How long a command may run unless it asks for more.
+commands.most_seconds | int | 1800 | 1 86400 | The most that a command may ask for.
+engine.cache_mib | int | 3264 | 260 65536 | Memory for the experts of Qwen 4 when the Mac is free. More is faster.
+engine.context | int | 32768 | 2048 1048576 | How many tokens Qwen 4 can keep in view.
+engine.batch | int | 512 | 32 4096 | Tokens that are read at once.
+engine.io_threads | int | 12 | 1 64 | Threads that read experts from the SSD.
+engine.kv_pool_mib | int | 256 | 64 4096 | Memory for the conversation; the rest of it lies on the SSD.
+engine.sessions | int | 6 | 0 64 | Conversations that are kept on the SSD.
+engine.ready_s | int | 180 | 10 3600 | How long a model may take to load.
+small.enabled | bool | true | | The small model may take over.
+small.loops | int | 2 | 1 4 | How often Dory runs its shared layers for each token. More is better and slower.
+small.loops_low | int | 1 | 1 4 | The same on battery, when hot, or when builds use every core.
+small.last_loop | bool | true | | Keep only the last loop's K/V cache. Saves memory, costs almost no quality.
+small.context | int | 12288 | 2048 262144 | How many tokens the small model can keep in view.
+small.batch | int | 256 | 32 4096 | Tokens that the small model reads at once.
+small.temperature | real | 1.0 | 0 2 | Chance in the small model's answers. NVIDIA recommends 1.0.
+small.top_p | real | 0.95 | 0.05 1 | Only the likeliest words up to this sum. NVIDIA recommends 0.95.
+small.reasoning | bool | true | | The small model thinks before it answers.
+small.fold_cache_mb | int | 256 | 0 4096 | Memory in which the small model keeps earlier talks. 0 is off.
+guard.on | bool | true | | Watch over the memory of the Mac. Without it the Mac can freeze.
+guard.target_mb | int | 600 | 300 4096 | Memory that is kept available for the rest of the Mac.
+guard.critical_mb | int | 300 | 250 2048 | Below this something is paused at once.
+guard.smallest_cache_mib | int | 260 | 260 65536 | Qwen's memory for experts is never made smaller than this.
+guard.while_building | choice | "slower" | slower small stop | What happens to Qwen while something large is built.
+guard.build_priority | bool | true | | Builds give way to the model when every core is busy.
+guard.workers | int | 2 | 1 16 | Workers of a build while a model is at work.
+guard.server_idle_s | int | 300 | 10 86400 | Dev servers that nobody used for so long are paused when memory is short.
+guard.freeze_helpers | bool | true | | Helpers may be frozen when memory is short.
+guard.pause_tools | bool | true | | The largest running tool may be paused when memory is short.
+guard.disk_mb | int | 3000 | 500 100000 | Below this much free disk nothing large is started."#
+
+/// Takes the rules out of the table.
+priv fn built_in() -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    for line in TABLE.split("\n") {
+        let p = [x.trim() for x in line.split(" | ")]
+        if p.len() < 4 { continue }
+        let words = [w.clone() for w in p[3].split(" ") if !w.is_empty() && w != "|"]
+        let r = Rule { key: p[0].clone(), kind: kind_named(p[1]) ?? .Text, usual: p[2].clone(), about: line[(line.rfind(" | ") ?? 0) + 3..].trim() }
+        if r.kind == .Choice { r.choices = words } else if words.len() == 2 { r.least = real_of(words[0]); r.most = real_of(words[1]) }
+        out.push(r)
+    }
+    out
+}
+
+priv fn kind_named(s: str) -> Option<Kind> {
+    .Some(match s {
+        "bool" | "boolean" | "switch" => .Bool,
+        "int" | "integer" => .Int,
+        "real" | "number" | "float" => .Real,
+        "text" | "string" | "path" => .Text,
+        "choice" | "enum" => .Choice,
+        _ => { return .None },
+    })
+}
+
+priv fn real_of(s: str) -> f64 { std.num.parse_f64(s) ?? 0.0 }
+
+/// The rules of the schema file, with those of the table that it doesn't have.
+pub fn rules_of(schema: str) -> Vec<Rule> {
+    let out = read_schema(schema) ?? []
+    for r in built_in() { if !out.any({ x => x.key == r.key }) { out.push(r.clone()) } }
+    out
+}
+
+/// `{"settings": [{"key", "type", "default", "min", "max", "choices", "help"}, ...]}`
+priv fn read_schema(raw: str) -> Vec<Rule> fails { std.json.Bad } {
+    let out: Vec<Rule> = []
+    if raw.trim().is_empty() { return out }
+    let top = std.json.Cursor.new(raw)
+    let list = if top.kind()? is .Object { top.field("settings")? } else { top }
+    while list.next_elem()? is .Some(c) {
+        let key = c.str_or("key", "")?
+        let usual = if c.opt_field("default")? is .Some(d) { std.text.from_utf8_lossy(d.raw()?) } else { "null" }
+        let kind = kind_named(c.str_or("type", "")?) ?? .Text
+        let r = Rule { key: key.clone(), kind, usual, about: c.str_or("help", "")? }
+        r.least = c.f64_or("min", -1_000_000_000.0)?
+        r.most = c.f64_or("max", 1_000_000_000_000.0)?
+        if c.opt_field("choices")? is .Some(found) {
+            let each = found
+            while each.next_elem()? is .Some(x) { r.choices.push(if x.kind()? is .Str { x.as_str()? } else { x.str_or("value", "")? }) }
+            if !r.choices.is_empty() { r.kind = .Choice }
+        }
+        if !key.is_empty() { out.push(r) }
+    }
+    out
+}
+
+/// What is wrong with a value, or "".
+pub fn Rule.fault(r: Rule, raw: str) -> str {
+    let c = std.json.Cursor.new(raw)
+    match r.kind {
+        .Bool => if raw is "true" | "false" { "" } else { "${r.key} is true or false" },
+        .Int => {
+            let n = c.as_i64() ?? return "${r.key} has to be a whole number"
+            if n.to_f64() < r.least || n.to_f64() > r.most { "${r.key} has to be from ${r.least.to_i64()} to ${r.most.to_i64()}" } else { "" }
+        },
+        .Real => {
+            let x = c.as_f64() ?? return "${r.key} has to be a number"
+            if !(x >= r.least && x <= r.most) { "${r.key} has to be from ${r.least} to ${r.most}" } else { "" }
+        },
+        .Text => { let _ = c.as_str() ?? return "${r.key} has to be a text"; "" },
+        .Choice => {
+            let s = c.as_str() ?? return "${r.key} has to be one of ${std.text.join(r.choices, ", ")}"
+            if r.choices.contains(s) { "" } else { "${r.key} has to be one of ${std.text.join(r.choices, ", ")}" }
+        },
+    }
+}
+
+pub struct Settings {
+    pub rules: Vec<Rule> = built_in()
+    values: Map<str, str> = Map.new()
+    /// What stands in the file and isn't understood, as it stands there.
+    extra: Map<str, str> = Map.new()
+    /// The file as it was read last, to see when somebody else has changed it.
+    seen: str = ""
+}
+
+pub fn Settings.rule(s: Settings, key: str) -> Option<Rule> { s.rules.find({ r => r.key == key }) }
+
+priv fn Settings.raw(s: Settings, key: str) -> str {
+    if s.values.get_view(key) is .Some(v) { return v.to_owned() }
+    if s.rules.find_index({ r => r.key == key }) is .Some(i) { s.rules[i].usual.clone() } else { "null" }
+}
+
+pub fn Settings.number(s: Settings, key: str) -> u64 { std.json.Cursor.new(s.raw(key)).as_u64() ?? 0 }
+pub fn Settings.real(s: Settings, key: str) -> f64 { std.json.Cursor.new(s.raw(key)).as_f64() ?? 0.0 }
+pub fn Settings.flag(s: Settings, key: str) -> bool { s.raw(key) == "true" }
+pub fn Settings.text(s: Settings, key: str) -> str { std.json.Cursor.new(s.raw(key)).as_str() ?? "" }
+
+/// Takes over what an object holds. The answer says what is wrong with it, and then nothing was changed.
+pub fn Settings.merge(mut s: Settings, raw: str) -> Result<(), str> {
+    if !is_object(raw) { return .Err("this isn't a JSON object") }
+    let (good, strange, wrong) = s.sort_out(raw)
+    if !wrong.is_empty() { return .Err(wrong[0].clone()) }
+    if !strange.is_empty() { return .Err("there is no setting ${strange[0].0}") }
+    for f in good { s.put(f.0, f.1) }
+    .Ok(())
+}
+
+/// A value that is the usual one isn't kept, so that it follows later versions.
+priv fn Settings.put(mut s: Settings, key: str, raw: str) {
+    let _ = s.extra.remove(key)
+    let usual = if s.rules.find_index({ r => r.key == key }) is .Some(i) { s.rules[i].usual == raw } else { false }
+    if usual { let _ = s.values.remove(key) } else { s.values.insert(key.clone(), raw.clone()) }
+}
+
+/// Splits an object into what is right, what isn't known, and what is wrong.
+priv fn Settings.sort_out(s: Settings, raw: str) -> (Vec<(str, str)>, Vec<(str, str)>, Vec<str>) {
+    let good: Vec<(str, str)> = []
+    let strange: Vec<(str, str)> = []
+    let wrong: Vec<str> = []
+    s.collect(std.json.Cursor.new(raw), "", mut good, mut strange, mut wrong) ?? ()
+    (good, strange, wrong)
+}
+
+priv fn Settings.collect(s: Settings, c: std.json.Cursor, prefix: str, mut good: Vec<(str, str)>, mut strange: Vec<(str, str)>, mut wrong: Vec<str>) fails { std.json.Bad } {
+    let at = c
+    while at.next_field()? is .Some(f) {
+        let key = "$prefix${f.key_str()?}"
+        let raw = std.text.from_utf8_lossy(f.value.raw()?)
+        if s.rules.find_index({ r => r.key == key }) is .Some(i) {
+            let fault = s.rules[i].fault(raw)
+            if fault.is_empty() { good.push((key, raw)) } else { strange.push((key, raw)); wrong.push(fault) }
+        } else if f.value.kind()? is .Object && s.rules.any({ r => r.key.starts_with("$key.") }) {
+            s.collect(f.value, "$key.", mut good, mut strange, mut wrong)?
+        } else { strange.push((key, raw)) }
+    }
+}
+
+/// All settings as one flat object, with the usual values.
+pub fn Settings.json(s: Settings) -> str { "{${std.text.join(["${q(r.key)}:${s.raw(r.key)}" for r in s.rules], ",")}}" }
+
+/// What belongs into the file.
+priv fn Settings.stored(s: Settings) -> str {
+    let lines: Vec<str> = []
+    for r in s.rules { if s.values.get_view(r.key) is .Some(v) { lines.push("  ${q(r.key)}: $v") } }
+    for k in s.extra.keys_view() { lines.push("  ${q(k)}: ${s.extra.lookup(k) ?? "null"}") }
+    if lines.is_empty() { "{}\n" } else { "{\n${std.text.join(lines, ",\n")}\n}\n" }
+}
+
+pub fn settings_file(dir: str) -> str { "$dir/settings.json" }
+
+/// The schema that lies beside the program, or "".
+priv fn schema_text() -> str needs { World } {
+    let given = std.sys.Env.var("JARVIS_SCHEMA") ?? ""
+    if !given.is_empty() { return read_or_empty(given) }
+    let beside = std.path.parent(std.sys.Process.self_path() ?? "") ?? ""
+    read_or_empty("$beside/settings.schema.json")
+}
+
+/// The settings of a folder. A wrong value counts as not set and stays in the file; `wrong` says which.
+pub fn load_settings(dir: str, mut wrong: Vec<str>) -> Settings needs { World } {
+    let s = Settings { rules: rules_of(schema_text()) }
+    s.take_file(read_or_empty(settings_file(dir)), mut wrong)
+    s
+}
+
+pub fn Settings.take_file(mut s: Settings, raw: str, mut wrong: Vec<str>) {
+    s.seen = raw.clone()
+    if raw.trim().is_empty() { s.values = Map.new(); s.extra = Map.new(); return }
+    if !is_object(raw) { wrong.push("settings.json isn't valid JSON, so the last good settings stay"); return }
+    s.values = Map.new()
+    s.extra = Map.new()
+    let (good, strange, bad) = s.sort_out(raw)
+    for f in strange { s.extra.insert(f.0.clone(), f.1.clone()) }
+    for f in good { s.put(f.0, f.1) }
+    for w in bad { wrong.push(w.clone()) }
+}
+
+/// Reads the file again when somebody else has changed it, for example `jarvis settings set`. True when it did.
+pub fn Settings.refresh(mut s: Settings, dir: str, mut wrong: Vec<str>) -> bool needs { World } {
+    let raw = read_or_empty(settings_file(dir))
+    if raw == s.seen { return false }
+    s.take_file(raw, mut wrong)
+    true
+}
+
+/// Changes settings for good. `patch` is an object as in `merge`; a `null` puts a setting back to its usual value. The
+/// file is read again first and locked meanwhile, so that two programs don't undo each other's changes.
+pub fn Settings.change(mut s: Settings, dir: str, patch: str) -> Result<(), str> needs { World } {
+    if !is_object(patch) { return .Err("this isn't a JSON object") }
+    let lock = std.sys.Fs.lock_path_within(settings_file(dir), std.time.seconds(5)) catch { std.sys.IoError { kind, .. } => return .Err("the settings are locked: ${kind.message()}") }
+    defer std.sys.Fs.Lock.release(move lock)
+    let old = read_or_empty(settings_file(dir))
+    if !old.trim().is_empty() && !is_object(old) { return .Err("settings.json isn't valid JSON; repair or delete it first") }
+    let fresh = Settings { rules: s.rules.clone() }
+    let ignored: Vec<str> = []
+    fresh.take_file(old, mut ignored)
+    let kept: Vec<str> = []
+    let back: Vec<str> = []
+    try { split_nulls(std.json.Cursor.new(patch), "", mut kept, mut back)? } catch { std.json.Bad { .. } => return .Err("this isn't valid JSON") }
+    for k in back {
+        if fresh.rule(k).is_none() && fresh.extra.get_view(k).is_none() { return .Err("there is no setting $k") }
+        let _ = fresh.values.remove(k)
+        let _ = fresh.extra.remove(k)
+    }
+    if fresh.merge("{${std.text.join(kept, ",")}}") is .Err(e) { return .Err(e) }
+    let text = fresh.stored()
+    write_private(settings_file(dir), std.bytes.of_str(text)) catch { std.sys.IoError { kind, .. } => return .Err("the settings can't be stored: ${kind.message()}") }
+    fresh.seen = text
+    s = fresh
+    .Ok(())
+}
+
+priv fn split_nulls(c: std.json.Cursor, prefix: str, mut kept: Vec<str>, mut back: Vec<str>) fails { std.json.Bad } {
+    let at = c
+    while at.next_field()? is .Some(f) {
+        let key = "$prefix${f.key_str()?}"
+        if f.value.kind()? is .Null { back.push(key) }
+        else if f.value.kind()? is .Object { split_nulls(f.value, "$key.", mut kept, mut back)? }
+        else { kept.push("${q(key)}:${std.text.from_utf8_lossy(f.value.raw()?)}") }
+    }
+}
+
+// --- jarvis settings ---
+
+const SETTINGS_HELP: str = "jarvis settings [list [WORD] | get KEY | set KEY VALUE | reset KEY | reset --all] [--json]
+
+  list    every setting with its value; WORD shows only those whose name holds it
+  set     takes effect at once, also while Jarvis runs, unless its description says otherwise
+  reset   back to the usual value"
+
+pub fn out_line(text: str) needs { World } { std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) ?? () }
+
+pub fn settings_command(dir: str, args: Vec<str>) -> u8 needs { World } {
+    let json = args.contains("--json")
+    let a = [x.clone() for x in args if x != "--json"]
+    let wrong: Vec<str> = []
+    let s = load_settings(dir, mut wrong)
+    for w in wrong { std.sys.Stdio.eprintln("jarvis: $w (settings.json)") }
+    let verb = if a.is_empty() { "list" } else { a[0].clone() }
+    let known = a.len() < 2 || verb is "list" || a[1] == "--all" || s.rule(a[1]).is_some()
+    if !known && (verb is "get" | "set" || (verb == "reset" && s.extra.get_view(a[1]).is_none())) { std.sys.Stdio.eprintln("jarvis: there is no setting ${a[1]}${near(s, a[1])}"); return 1 }
+    if verb == "list" && a.len() <= 2 {
+        let word = if a.len() == 2 { a[1].clone() } else { "" }
+        if json && word.is_empty() { out_line(s.json()); return 0 }
+        for r in s.rules {
+            if !r.key.contains(word) { continue }
+            if json { out_line("{${q(r.key)}:${s.raw(r.key)}}"); continue }
+            let now = s.raw(r.key)
+            out_line("${r.key} = $now${if now == r.usual { "" } else { "   (usually ${r.usual})" }}${if r.about.is_empty() { "" } else { "\n    ${r.about}" }}")
+        }
+        return 0
+    }
+    if verb == "get" && a.len() == 2 {
+        let r = s.raw(a[1])
+        out_line(if json { r } else { std.json.Cursor.new(r).as_str() ?? r.clone() })
+        return 0
+    }
+    let patch = if verb == "set" && a.len() == 3 { "{${q(a[1])}:${raw_value(s, a[1], a[2])}}" }
+        else if verb == "reset" && a.len() == 2 && a[1] == "--all" { "{${std.text.join(["${q(r.key)}:null" for r in s.rules], ",")}}" }
+        else if verb == "reset" && a.len() == 2 { "{${q(a[1])}:null}" }
+        else { std.sys.Stdio.eprintln(SETTINGS_HELP); return if verb is "help" | "--help" { 0 } else { 2 } }
+    if s.change(dir, patch) is .Err(e) { std.sys.Stdio.eprintln("jarvis: $e"); return 1 }
+    if a[1] != "--all" { out_line("${a[1]} = ${s.raw(a[1])}") }
+    0
+}
+
+/// What somebody typed as JSON: `high` and `"high"` both mean the text.
+priv fn raw_value(s: Settings, key: str, typed: str) -> str {
+    let .Some(r) = s.rule(key) else { return q(typed) }
+    if r.kind is .Text | .Choice { return if (try std.json.Cursor.new(typed).as_str()).is_ok() && typed.ends_with("\"") { typed.clone() } else { q(typed) } }
+    if typed is "on" | "yes" { return "true" }
+    if typed is "off" | "no" { return "false" }
+    // Anything that isn't one JSON value would break the object it is put into.
+    let c = std.json.Cursor.new(typed)
+    let whole = try { c.skip_value()?; c.offset() == typed.len() } catch { std.json.Bad { .. } => false }
+    if whole { typed.clone() } else { q(typed) }
+}
+
+priv fn near(s: Settings, key: str) -> str {
+    let last = key[(key.rfind(".") ?? return "") + 1..].clone()
+    let hits = [r.key.clone() for r in s.rules if r.key.contains(last)]
+    if hits.is_empty() || last.is_empty() { "" } else { "; did you mean ${std.text.join(hits, ", ")}?" }
+}

@@ -1,0 +1,327 @@
+namespace engine
+
+// Made by bench/providers.py from OpenCode's catalogue. Do not change it by hand.
+//
+// Each is one long text and no list, because a list of texts would take memory of its own from the start.
+
+/// In each line ID, name, and the environment variables that may hold the key.
+const CATALOGUE: str = """
+    302ai|302.AI|302AI_API_KEY
+    fiftyx|50X|FIFTYX_API_KEY
+    abacus|Abacus|ABACUS_API_KEY
+    abliteratedllm|AbliteratedLLM|ABLITERATEDLLM_API_KEY
+    abliteration-ai|abliteration.ai|ABLIT_KEY
+    above|above.dev|ABOVE_API_KEY
+    adaption|Adaption|ADAPTION_API_KEY
+    adzuki|Adzuki AI|ADZUKI_API_KEY
+    agentrouter|AgentRouter|AGENTROUTER_API_KEY
+    agnes|Agnes AI|AGNES_API_KEY
+    aipg|AI Power Grid|AIPG_API_KEY
+    aistupidlevel|AI Stupid Level|AISTUPIDLEVEL_API_KEY
+    aiand|ai&|AIAND_API_KEY
+    ai-router|AI-ROUTER|AI_ROUTER_API_KEY
+    aimlapi|AI/ML API|AIMLAPI_API_KEY
+    aigrow|AIGROW|AIGROW_API_KEY
+    ainetcafe|ainetcafe|AINETCAFE_API_KEY
+    aixy|Aixy|AIXY_API_KEY
+    aki-io|AKI.IO|AKI_IO_API_KEY
+    alibaba|Alibaba|DASHSCOPE_API_KEY
+    alibaba-cn|Alibaba (China)|DASHSCOPE_API_KEY
+    alibaba-coding-plan|Alibaba Coding Plan|ALIBABA_CODING_PLAN_API_KEY
+    alibaba-coding-plan-cn|Alibaba Coding Plan (China)|ALIBABA_CODING_PLAN_API_KEY
+    alibaba-token-plan|Alibaba Token Plan|ALIBABA_TOKEN_PLAN_API_KEY
+    alibaba-token-plan-cn|Alibaba Token Plan (China)|ALIBABA_TOKEN_PLAN_API_KEY
+    ambient|Ambient|AMBIENT_API_KEY
+    amd|AMD Token Factory (China)|AMD_API_KEY
+    amd-tokenlab|AMD Token Lab (Global)|AMD_TOKENLAB_API_KEY
+    anonrouter|AnonRouter|ANONROUTER_API_KEY
+    anyapi|AnyAPI|ANYAPI_API_KEY
+    apiko|APIKO|APIKO_API_KEY
+    arcee|Arcee|ARCEE_API_KEY
+    liquid|Architect Inference|LIQUID_API_KEY
+    augure|Augure|AUGURE_API_KEY
+    auriko|Auriko|AURIKO_API_KEY
+    autarcho|Autarcho|AUTARCHO_API_KEY
+    bailing|Bailing|BAILING_API_TOKEN
+    baseten|Baseten|BASETEN_API_KEY
+    bee|Bee by HEOSSI|BEE_API_KEY
+    berget|Berget.AI|BERGET_API_KEY
+    blueclaw|Blue Claw|BLUECLAW_API_KEY
+    bothub|Bothub|BOTHUB_API_KEY
+    boundless|Boundless|BOUNDLESS_API_KEY
+    bumo|Bumo Router|BUMO_API_KEY
+    byteplus|BytePlus ModelArk|BYTEPLUS_API_KEY
+    cedarllm|CedarLLM|CEDARLLM_API_KEY
+    cerebras|Cerebras|CEREBRAS_API_KEY
+    hyper|Charm Hyper|HYPER_API_KEY
+    cheapaimodel|cheapaimodel|CHEAPAIMODEL_API_KEY
+    cheapest-token|CheapestToken|CHEAPEST_TOKEN_API_KEY
+    cheapllm|cheapllm.shop|CHEAPLLM_API_KEY
+    chutes|Chutes|CHUTES_API_KEY
+    claudinio|Claudinio|CLAUDINIO_API_KEY
+    cline-pass|ClinePass|CLINE_API_KEY
+    cloudcode|CloudCode.ONE|CLOUDCODE_API_KEY
+    cloudferro-sherlock|CloudFerro Sherlock|CLOUDFERRO_SHERLOCK_API_KEY
+    cohere|Cohere|COHERE_API_KEY
+    commandcode|CommandCode|CMD_API_KEY
+    concentrate|Concentrate|CONCENTRATE_API_KEY
+    confidential-ai|Confidential AI|CONFIDENTIAL_API_KEY
+    coralbricks|CoralBricks|CORAL_API_KEY
+    wandb|CoreWeave|WANDB_API_KEY
+    cortecs|Cortecs|CORTECS_API_KEY
+    crossmodel|CrossModel|CROSSMODEL_API_KEY
+    crusoe|Crusoe|CRUSOE_API_KEY
+    drun|D.Run (China)|DRUN_API_KEY
+    daoxe|DaoXE|DAOXE_API_KEY
+    deepinfra|Deep Infra|DEEPINFRA_API_KEY
+    llmgateway|DevPass (LLM Gateway)|LLMGATEWAY_API_KEY
+    digitalocean|DigitalOcean|DIGITALOCEAN_ACCESS_TOKEN
+    dinference|DInference|DINFERENCE_API_KEY
+    dothoosh|DotHoosh|DOTHOOSH_API_KEY
+    doubleword|Doubleword|DOUBLEWORD_API_KEY
+    ebcloud|EBCloud|EBCLOUD_API_KEY
+    echo|Echo|ECHO_API_KEY
+    edenai|Eden AI|EDENAI_API_KEY
+    empiriolabs|EmpirioLabs AI|EMPIRIOLABS_API_KEY
+    engy|engy|ENGY_API_KEY
+    entrim|Entrim|ENTRIM_API_KEY
+    evroc|evroc|EVROC_API_KEY
+    ezkielyna|Ezkielyna|EZKIELYNA_API_KEY
+    fastrouter|FastRouter|FASTROUTER_API_KEY
+    fireworks-ai|Fireworks AI|FIREWORKS_API_KEY
+    fortytwo|Fortytwo|FORTYTWO_API_KEY
+    freemodel|FreeModel|FREEMODEL_API_KEY
+    frequency|Frequency|FREQUENCY_API_KEY
+    friendli|Friendli|FRIENDLI_TOKEN
+    frogbot|FrogBot|FROGBOT_API_KEY
+    gisoo|Gisoo|GISOO_API_KEY
+    gmicloud|GMI Cloud|GMICLOUD_API_KEY
+    gnani|Gnani AI|GNANI_API_KEY
+    graphn|GraphN|GRAPHN_API_KEY
+    greenpt|GreenPT|GREENPT_API_KEY
+    helicone|Helicone|HELICONE_API_KEY
+    hetzner|Hetzner|HETZNER_API_KEY
+    hopper|Hopper|HOPPER_API_KEY
+    hostinger-router|Hostinger Router|HOSTINGER_ROUTER_API_KEY
+    hpc-ai|HPC-AI|HPC_AI_API_KEY
+    huawei-maas|Huawei Cloud MAAS|MAAS_API_KEY
+    hubris|Hubris|HUBRIS_API_KEY
+    huggingface|Hugging Face|HF_TOKEN
+    humain|HUMAIN|HUMAIN_API_KEY
+    impossibl|Impossibl|IMPOSSIBL_API_KEY
+    inception|Inception|INCEPTION_API_KEY
+    inceptron|Inceptron|INCEPTRON_API_KEY
+    inco|Inco|INCO_API_KEY
+    infer|Infer by Flow7|INFER_API_KEY
+    inferall|InferAll|INFERALL_API_KEY
+    inference|Inference|INFERENCE_API_KEY
+    inferenceapis|Inference APIs|INFERENCEAPIS_API_KEY
+    inference-coop|Inference Cooperative|INFERENCE_COOP_API_KEY
+    inferris|Inferris|INFERRIS_API_KEY
+    infersia|Infersia|INFERSIA_API_KEY
+    inferx|InferX|INFERX_API_KEY
+    io-net|IO.NET|IOINTELLIGENCE_API_KEY
+    isoquant|Isoquant|ISOQUANT_API_KEY
+    iteracompute|IteraCompute|ITERACOMPUTE_API_KEY
+    jalapeno|Jalapeno Cloud|JALAPENO_API_KEY
+    jiekou|Jiekou.AI|JIEKOU_API_KEY
+    joingonka|JoinGonka|JOINGONKA_API_KEY
+    jzstoken|JZSTOKEN|JZSTOKEN_API_KEY
+    keln|Keln|KELN_API_KEY
+    kenari|Kenari|KENARI_API_KEY
+    kilo|Kilo Gateway|KILO_API_KEY
+    kimchi|Kimchi Inference|KIMCHI_API_KEY
+    kimi-code-plan-global|Kimi For Coding (kimi.ai)|KIMI_API_KEY
+    kimi-code-plan-cn|Kimi For Coding (kimi.com)|KIMI_API_KEY
+    kitani|Kitani|KITANI_API_KEY
+    klavo|Klavo AI|KLAVO_API_KEY
+    klokintegration|klokintegration.se|KLOKINTEGRATION_API_KEY
+    korouter|KoRouter|KOROUTER_API_KEY
+    kosmik|Kosmik Compute|KOSMIK_API_KEY
+    kuae-cloud-coding-plan|KUAE Cloud Coding Plan|KUAE_API_KEY
+    kunavo|Kunavo|KUNAVO_API_KEY
+    lithosai|LithosAI|LITHOSAI_API_KEY
+    llmgateway-providers|LLM Gateway|LLMGATEWAY_API_KEY
+    llmtr|LLMTR|LLMTR_API_KEY
+    logits|Logits|LOGITS_API_KEY
+    longcat|LongCat|LONGCAT_API_KEY
+    lowrouter|LowRouter|LOWROUTER_API_KEY
+    lucidquery|LucidQuery|LUCIDQUERY_API_KEY
+    lyceum|Lyceum|LYCEUM_API_KEY
+    mallard|Mallard AI|MALLARD_API_KEY
+    meganova|Meganova|MEGANOVA_API_KEY
+    melious|Melious|MELIOUS_API_KEY
+    meragpt|meraGPT|MERAGPT_API_KEY
+    meta|Meta|META_MODEL_API_KEY
+    minimax-cn|MiniMax (minimax.cn)|MINIMAX_API_KEY
+    minimax|MiniMax (minimax.io)|MINIMAX_API_KEY
+    minimax-cn-coding-plan|MiniMax Token Plan (minimax.cn)|MINIMAX_API_KEY
+    minimax-coding-plan|MiniMax Token Plan (minimax.io)|MINIMAX_API_KEY
+    mixlayer|Mixlayer|MIXLAYER_API_KEY
+    moark|Moark|MOARK_API_KEY
+    modal|Modal|MODAL_PROXY_TOKEN
+    model-oracle-ai|Model Oracle AI|MODEL_ORACLE_API_KEY
+    modelis|Modelis|MODELIS_API_KEY
+    modelscope|ModelScope|MODELSCOPE_API_KEY
+    modular|Modular|MODULAR_API_KEY
+    moneo|Moneo|MONEO_API_KEY
+    moonshotai-cn|Moonshot AI (China)|MOONSHOT_API_KEY
+    morph|Morph|MORPH_API_KEY
+    munito|Munito AI|MUNITO_API_KEY
+    munito-eu|Munito AI (EU)|MUNITO_API_KEY
+    nan|NaN|NAN_API_KEY
+    nano-gpt|NanoGPT|NANO_GPT_API_KEY
+    nearai|NEAR AI Cloud|NEARAI_API_KEY
+    nebius|Nebius Token Factory|NEBIUS_API_KEY
+    neosmith|NeoSmith|NEOSMITH_API_KEY
+    neuralwatt|Neuralwatt|NEURALWATT_API_KEY
+    nodecode|Nodecode|NODECODE_API_KEY
+    nokeep|nokeep|NOKEEP_API_KEY
+    nova|Nova|NOVA_API_KEY
+    novita-ai|Novita AI|NOVITA_API_KEY
+    nvidia|Nvidia|NVIDIA_API_KEY
+    oathbreaker|Oathbreaker AI|OATHBREAKER_API_KEY
+    obscurify|Obscurify.ai|OBSCURIFY_API_KEY
+    oci|OCI Generative AI|OCI_GENAI_API_KEY
+    ofox|Ofox|OFOX_API_KEY
+    ollama-cloud|Ollama Cloud|OLLAMA_API_KEY
+    opencode-go|OpenCode Go|OPENCODE_API_KEY
+    openreason|OpenReason|OPENREASON_API_KEY
+    opper|Opper|OPPER_API_KEY
+    orcarouter|OrcaRouter|ORCAROUTER_API_KEY
+    outerlabs|Outer Labs|OUTERLABS_API_KEY
+    ovhcloud|OVHcloud AI Endpoints|OVHCLOUD_API_KEY
+    paraloncloud|ParalonCloud|PARALONCLOUD_API_KEY
+    unbiased|Pareto by Unbiased|UNBIASED_API_KEY
+    pareto|Pareto Inference|PARETO_API_KEY
+    pendra|Pendra|PENDRA_API_KEY
+    perplexity-agent|Perplexity Agent|PERPLEXITY_API_KEY
+    phala|Phala|PHALA_AI_API_KEY
+    phase|Phase Router|PHASE_API_KEY
+    pioneer|Pioneer|PIONEER_API_KEY
+    poe|Poe|POE_API_KEY
+    poolside|Poolside|POOLSIDE_API_KEY
+    powerspring|Powerspring|POWERSPRING_API_KEY
+    primalabs|PrimaLabs|PRIMALABS_API_KEY
+    prime|Prime Inference|PRIME_API_KEY
+    proxystacks|ProxyStacks Relay|RELAY_API_KEY
+    qihang-ai|QiHang|QIHANG_API_KEY
+    qiniu-ai|Qiniu|QINIU_API_KEY
+    rayline|Rayline|RAYLINE_API_KEY
+    reflection|Reflection|REFLECTION_API_KEY
+    refuseless|Refuseless|REFUSELESS_API_KEY
+    regolo-ai|Regolo AI|REGOLO_API_KEY
+    requesty|Requesty|REQUESTY_API_KEY
+    respan|Respan|RESPAN_API_KEY
+    routing-run|routing.run|ROUTING_RUN_API_KEY
+    ruapi|RuAPI|RUAPI_API_KEY
+    runcrate|Runcrate|RUNCRATE_API_KEY
+    runinfra|RunInfra|RUNINFRA_GATEWAY_KEY
+    sagg|SAGG|SAGG_API_KEY
+    sakana|Sakana AI|SAKANA_API_KEY
+    salad-cloud|SaladCloud AI Gateway|SALAD_CLOUD_API_KEY
+    sambanova|SambaNova|SAMBANOVA_API_KEY
+    sandbase|SandBase|SANDBASE_API_KEY
+    sarvam|Sarvam AI|SARVAM_API_KEY
+    saygm|SayGM|SAYGM_API_KEY
+    scaleway|Scaleway|SCALEWAY_API_KEY
+    scnet-token-plan|SCNet Token Plan|SCNET_API_KEY
+    scx-ai|SCX.ai|SCX_API_KEY
+    sensenova|SenseNova (China)|SENSENOVA_API_KEY
+    siliconflow|SiliconFlow|SILICONFLOW_API_KEY
+    siliconflow-cn|SiliconFlow (China)|SILICONFLOW_CN_API_KEY
+    sokkan|SOKKAN Router|SOKKAN_API_KEY
+    sparrowcodes|SparrowCodes|SPARROWCODES_API_KEY
+    stackit|STACKIT|STACKIT_API_KEY
+    standardcompute|Standard Compute|STANDARDCOMPUTE_API_KEY
+    steadyrouter|SteadyRouter|STEADYROUTER_API_KEY
+    stepfun|StepFun (China)|STEPFUN_API_KEY
+    stepfun-ai|StepFun (Global)|STEPFUN_API_KEY
+    stepfun-step-plan|StepFun Step Plan (China)|STEPFUN_API_KEY
+    stepfun-ai-step-plan|StepFun Step Plan (Global)|STEPFUN_API_KEY
+    stepping-stone|stepping stone AG|STONEY_API_KEY
+    subconscious|Subconscious|SUBCONSCIOUS_API_KEY
+    submodel|submodel|SUBMODEL_INSTAGEN_ACCESS_KEY
+    subq|SubQ|SUBQ_API_KEY
+    superbot-gg|superbot|SUPERBOT_API_KEY
+    synthetic|Synthetic|SYNTHETIC_API_KEY
+    synthorai|Synthorai|SYNTHORAI_API_KEY
+    teamorouter|TeamoRouter|TEAMOROUTER_API_KEY
+    teapot-router|Teapot Router|TEAPOT_ROUTER_API_KEY
+    tencent-coding-plan|Tencent Coding Plan (China)|TENCENT_CODING_PLAN_API_KEY
+    tencent-token-plan|Tencent Token Plan|TENCENT_TOKEN_PLAN_API_KEY
+    tencent-token-plan-intl|Tencent Token Plan (International)|TENCENT_TOKEN_PLAN_API_KEY
+    tencent-tokenhub|Tencent TokenHub|TENCENT_TOKENHUB_API_KEY
+    tensorx|TensorX|TENSORX_API_KEY
+    tenstorrent|Tenstorrent|TENSTORRENT_API_KEY
+    the-grid-ai|The Grid AI|THEGRID_API_KEY
+    therouter|TheRouter|THEROUTER_API_KEY
+    thinkingmachines|Thinking Machines|TINKER_API_KEY
+    tinfoil|Tinfoil|TINFOIL_API_KEY
+    toapis|ToAPIs|TOAPIS_API_KEY
+    togetherai|Together AI|TOGETHER_API_KEY
+    tokenharbor|Token Harbor|TOKENHARBOR_API_KEY
+    tokengo|TokenGo|TOKENGO_API_KEY
+    tokenify|Tokenify|TOKENIFY_API_KEY
+    tokenlab|TokenLab|TOKENLAB_API_KEY
+    tokenrouter|TokenRouter|TOKENROUTER_API_KEY
+    tokenwatt|TokenWatt|TOKENWATT_API_KEY
+    trustedrouter|TrustedRouter|TRUSTEDROUTER_API_KEY
+    trustedtokens|TrustedTokens|TRUSTEDTOKENS_API_KEY
+    umans-ai|Umans AI|UMANS_AI_API_KEY
+    umans-ai-coding-plan|Umans AI Coding Plan|UMANS_AI_CODING_PLAN_API_KEY
+    uncensuredai|UncensuredAI|UNCENSURED_API_KEY
+    unorouter|UnoRouter|UNOROUTER_API_KEY
+    unrestricted|Unrestricted|UNRESTRICTED_API_KEY
+    uplinkswitch|UplinkSwitch|UPLINKSWITCH_API_KEY
+    upstage|Upstage|UPSTAGE_API_KEY
+    vancine|Vancine|VANCINE_API_KEY
+    venice|Venice AI|VENICE_API_KEY
+    vercel|Vercel AI Gateway|AI_GATEWAY_API_KEY
+    verda|Verda|VERDA_INFERENCE_API_KEY
+    vispark|Vispark|VISPARK_LAB_API_KEY
+    vivgrid|Vivgrid|VIVGRID_API_KEY
+    volcengine|Volcengine Ark|ARK_API_KEY
+    volcengine-coding-plan|Volcengine Ark Coding Plan|ARK_CODING_PLAN_API_KEY
+    vultr|Vultr|VULTR_API_KEY
+    wafer.ai|Wafer|WAFER_API_KEY
+    wallaby|Wallaby|WALLABY_API_KEY
+    wally|Wally|WALLY_API_KEY
+    watt|Watt Cloud|WATT_API_KEY
+    xiaomi|Xiaomi|XIAOMI_API_KEY
+    xiaomi-token-plan-cn|Xiaomi Token Plan (China)|XIAOMI_API_KEY
+    xiaomi-token-plan-ams|Xiaomi Token Plan (Europe)|XIAOMI_API_KEY
+    xiaomi-token-plan-sgp|Xiaomi Token Plan (Singapore)|XIAOMI_API_KEY
+    xpersona|Xpersona|XPERSONA_API_KEY
+    xxapi|xxapi|XXAPI_API_KEY
+    zeldoc|Zeldoc|ZELDOC_API_KEY
+    zenifra|Zenifra|ZENIFRA_AI_API_KEY ZENIFRA_AI_KEY
+    zenmux|ZenMux|ZENMUX_API_KEY
+    zerogpu|ZeroGPU|ZEROGPU_API_KEY
+    zhipuai|Zhipu AI|ZHIPU_API_KEY
+    zhipuai-coding-plan|Zhipu AI Coding Plan|ZHIPU_API_KEY
+    zro|Zro|ZRO_API_KEY
+    """
+
+/// Those that cannot be used here. In each line ID, name, and why not.
+const NOT_HERE: str = """
+    aihubmix|AIHubMix|this program does not speak its API
+    amazon-bedrock|Amazon Bedrock|it needs more than a key: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, AWS_BEARER_TOKEN_BEDROCK
+    atomic-chat|Atomic Chat|it runs on this computer: add it to the settings with its address
+    azure|Azure|it needs more than a key: AZURE_RESOURCE_NAME, AZURE_API_KEY
+    cloudflare-ai-gateway|Cloudflare AI Gateway|it needs more than a key: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_GATEWAY_ID
+    cloudflare-workers-ai|Cloudflare Workers AI|it needs more than a key: CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_KEY
+    databricks|Databricks|it needs more than a key: DATABRICKS_HOST, DATABRICKS_TOKEN
+    github-copilot|GitHub Copilot|it needs a sign-in that belongs to OpenCode's own app
+    gitlab|GitLab Duo|it needs a sign-in of its own
+    infomaniak|Infomaniak|it needs more than a key: INFOMANIAK_API_KEY, INFOMANIAK_PRODUCT_ID
+    lynkr|Lynkr|it runs on this computer: add it to the settings with its address
+    merge-gateway|Merge Gateway|this program does not speak its API
+    neon|Neon|it needs more than a key: NEON_AI_GATEWAY_BASE_URL, NEON_AI_GATEWAY_TOKEN
+    privatemode-ai|Privatemode|it runs on this computer: add it to the settings with its address
+    qvac|QVAC|this program does not speak its API
+    sap-ai-core|SAP AI Core|this program does not speak its API
+    snowflake-cortex|Snowflake Cortex|it needs more than a key: SNOWFLAKE_ACCOUNT, SNOWFLAKE_CORTEX_PAT
+    google-vertex|Vertex|it needs more than a key: GOOGLE_VERTEX_PROJECT, GOOGLE_VERTEX_LOCATION, GOOGLE_APPLICATION_CREDENTIALS
+    watsonx|watsonx.ai|it needs more than a key: WATSONX_AI_APIKEY, WATSONX_AI_PROJECT_ID
+    """

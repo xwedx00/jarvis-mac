@@ -1,0 +1,318 @@
+namespace engine
+
+// The parts that every sign-in in the browser needs, for providers and for MCP servers: secrets made
+// for one try, a listener for the browser's way back, and the calls that turn a code into tokens.
+//
+// The listener is open to this computer only, and then to every program and web page on it. So it
+// takes nothing but the one request that names the secret of this try, and tells others nothing.
+
+/// Why a sign-in or a renewal did not work, in words for the person. Never holds a token or a code.
+@derive(Eq, Show)
+pub struct SignInFault {
+    pub text: str
+    /// The person has to sign in anew: what was kept is no good any more.
+    pub ended: bool = false
+    /// The server's own word for it, such as `invalid_grant`.
+    pub code: str = ""
+}
+
+// --- Secrets for one try ---
+
+/// A text nobody can guess that fits in an address, from `bytes` random bytes.
+pub fn random_text(bytes: u64 = 32) -> str needs { std.sys.Random } fails { SignInFault } {
+    let raw = std.sys.Random.bytes(bytes) catch { _ => fail SignInFault { text: "The system gives no random numbers" } }
+    std.enc.base64_str(raw, .UrlNoPad)
+}
+
+/// The secret that shows the server that whoever brings the code also started the sign-in.
+pub struct Pkce {
+    pub verifier: str
+    /// What goes into the address: its SHA-256, for `code_challenge_method=S256`.
+    pub challenge: str
+}
+
+pub fn Pkce.new() -> Pkce needs { std.sys.Random } fails { SignInFault } { Pkce.of(random_text()?) }
+
+pub fn Pkce.of(verifier: str) -> Pkce {
+    let h = std.crypto.Sha256.new()
+    h.update(verifier)
+    Pkce { verifier: verifier.clone(), challenge: std.enc.base64_str(h.finish(), .UrlNoPad) }
+}
+
+/// An address with these fields after it.
+pub fn with_query(url: str, fields: Vec<(str, str)>) -> str { "$url${if url.contains("?") { "&" } else { "?" }}${form_text(fields)}" }
+
+// --- The way back from the browser ---
+
+pub struct SignIn {
+    /// Who the person signs in to, for the page they see at the end.
+    pub who: str
+    /// The path and port of the address the browser comes back to. Port 0 is any that is free.
+    pub path: str = "/callback"
+    pub port: u16 = 0
+    /// Whether that address says `localhost` instead of `127.0.0.1`, which some servers insist on.
+    pub by_name: bool = false
+    /// Whether another port will do when that one is taken.
+    pub may_move: bool = false
+    pub minutes: u64 = 10
+}
+
+/// What the browser, or an address the person pasted, brought back.
+pub struct Returned {
+    pub code: str
+    pub fields: Vec<(str, str)>
+    /// The address it was sent to, which the server wants to hear again.
+    pub redirect: str
+    /// The address it came to. Some servers put `localhost` there for `127.0.0.1`, and then want that.
+    pub came_to: str
+}
+
+pub fn Returned.get(r: Returned, name: str) -> str { field_named(r.fields, name) }
+
+priv fn field_named(fields: Vec<(str, str)>, name: str) -> str {
+    for f in fields { if f.0 == name { return f.1.clone() } }
+    ""
+}
+
+/// The longest request that is read, and how long one may take to arrive.
+priv const REQUEST_MAX: u64 = 16_384
+priv const REQUEST_NS: u64 = 2_000_000_000
+/// How often the listener looks whether it should stop, or an address was pasted.
+priv const LISTEN_STEP_NS: u64 = 100_000_000
+
+/// Waits for the person to come back from the browser. `opened` gets the address to come back to and
+/// the secret `state` for this try, once the listener is there. `pasted` gives an address the person
+/// copied by hand, or nothing. `finish` turns the code into tokens; the browser shows how that went.
+/// Both that can fail say so in what they return: `{ x => try work(x) }`.
+pub fn sign_in(
+    ask: SignIn, stop: std.sync.Atomic<bool>, opened: (str, str) -> Result<(), SignInFault>, pasted: () -> str, finish: (Returned) -> Result<(), SignInFault>,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { SignInFault } {
+    let state = random_text()?
+    let listener = listen_here(ask)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { _ => fail SignInFault { text: "The port to come back to is not known" } }
+    std.sys.Net.set_nonblocking(listener, true) catch { _ => fail SignInFault { text: "The port to come back to cannot be watched" } }
+    let redirect = "http://${if ask.by_name { "localhost" } else { "127.0.0.1" }}:$port${ask.path}"
+    if opened(redirect, state) is .Err(e) { fail e.clone() }
+    let until = std.sys.Clock.now() + ask.minutes * 60_000_000_000
+    while !raised(stop) {
+        if std.sys.Clock.now() > until { fail SignInFault { text: "The sign-in took longer than ${ask.minutes} minutes" } }
+        let by_hand = pasted()
+        if !by_hand.is_empty() {
+            if finish(read_pasted(by_hand, state, redirect)?) is .Err(e) { fail e.clone() }
+            return
+        }
+        let came: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(c) = came else { std.sys.Clock.sleep(std.time.nanos(LISTEN_STEP_NS)); continue }
+        defer std.sys.Net.close_quiet(move c)
+        let request = read_request(c, stop)
+        match weigh_request(request, port, ask.path, state) {
+            .Stranger { status } => send_page(c, status, "Not found", ""),
+            .Refused { why } => {
+                send_page(c, 400, "${ask.who}: not connected", why)
+                fail SignInFault { text: why }
+            },
+            .Back { fields, host } => {
+                if finish(Returned { code: field_named(fields, "code"), fields: fields.clone(), redirect: redirect.clone(), came_to: "http://$host${ask.path}" }) is .Err(e) {
+                    send_page(c, 400, "${ask.who}: not connected", e.text)
+                    fail e.clone()
+                }
+                send_page(c, 200, "${ask.who} is connected to ocb", "You can close this window.")
+                return
+            },
+        }
+    }
+    fail SignInFault { text: "The sign-in was cancelled" }
+}
+
+priv fn listen_here(ask: SignIn) -> std.os.Fd needs { std.sys.Net } fails { SignInFault } {
+    // Whoever has the port already would get the code, so it is never shared.
+    let options = std.sys.ListenOptions { reuse_addr: false, backlog: 16 }
+    let first: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.listen(std.sys.SocketAddr.localhost(ask.port), options)
+    match move first {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            if ask.port == 0 || !ask.may_move { fail SignInFault { text: "Port ${ask.port} on this computer is taken, and the browser has to come back to it. Close what uses it and try again." } }
+            std.sys.Net.listen(std.sys.SocketAddr.localhost(0), options) catch { _ => fail SignInFault { text: "There is no free port on this computer to come back to" } }
+        },
+    }
+}
+
+/// Reads a request up to the end of its headers, or what there is of it when it takes too long.
+priv fn read_request(c: std.os.Fd, stop: std.sync.Atomic<bool>) -> str needs { std.sys.Net, std.sys.Clock } {
+    let got = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + REQUEST_NS
+    while got.len() < REQUEST_MAX && std.sys.Clock.now() < until && !raised(stop) {
+        let n: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(c, mut got, REQUEST_MAX - got.len())
+        match n {
+            .Ok(0) => break,
+            .Ok(_) => if std.bytes.find(got.view_of(), 0, got.len(), b"\r\n\r\n") < got.len() { return got.into_str_lossy() },
+            .Err(e) => { if !(e.kind is .WouldBlock) { break }; std.sys.Clock.sleep(std.time.millis(5)) },
+        }
+    }
+    ""
+}
+
+/// What a request to the listener is.
+@derive(Eq, Show)
+priv enum Weighed {
+    /// Not the browser coming back. The sign-in goes on.
+    Stranger { status: u16 }
+    /// The server says no.
+    Refused { why: str }
+    Back { fields: Vec<(str, str)>, host: str }
+}
+
+priv fn weigh_request(request: str, port: u16, path: str, state: str) -> Weighed {
+    let lines = request.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() != 3 || words[0] != "GET" { return .Stranger { status: 404 } }
+    // A page that has the name of its server lead to this computer still sends that name.
+    let hosts = [std.text.ascii_lower_str(l[5..].trim().clone()) for l in lines if std.text.ascii_lower_str(l).starts_with("host:")]
+    if hosts != ["127.0.0.1:$port"] && hosts != ["localhost:$port"] { return .Stranger { status: 404 } }
+    let end = words[1].find("?") ?? return .Stranger { status: 404 }
+    if words[1][..end] != path { return .Stranger { status: 404 } }
+    let fields = fields_in(words[1][end + 1..].clone())
+    if !std.crypto.ct_eq(field_named(fields, "state"), state) { return .Stranger { status: 400 } }
+    let why = refusal_in(fields)
+    if why.is_empty() { .Back { fields, host: hosts[0].clone() } } else { .Refused { why } }
+}
+
+/// The fields after the `?` of an address. Of a field that comes twice the first counts, and an
+/// answer with two codes or states is none.
+priv fn fields_in(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for pair in query.split("&") {
+        let eq = pair.find("=") ?? pair.len()
+        let name = decoded(pair[..eq])
+        if out.any({ f => f.0 == name }) && name is "code" | "state" { return [] }
+        out.push((name, if eq < pair.len() { decoded(pair[eq + 1..]) } else { "" }))
+    }
+    out
+}
+
+/// Why the server sent the person back without a code, or nothing. What it says comes from outside.
+priv fn refusal_in(fields: Vec<(str, str)>) -> str {
+    let code = field_named(fields, "error")
+    if code == "access_denied" { return "The sign-in was declined" }
+    if !code.is_empty() {
+        let more = field_named(fields, "error_description")
+        return ocb.fit(ocb.tidy("The sign-in failed: ${if more.is_empty() { code } else { more }}"), 200)
+    }
+    if field_named(fields, "code").is_empty() { "The sign-in came back without a code" } else { "" }
+}
+
+/// Reads an address the person copied from the browser, for when that runs on another computer.
+priv fn read_pasted(text: str, state: str, redirect: str) -> Returned fails { SignInFault } {
+    let url = text.trim()
+    let end = url.find("?") ?? fail SignInFault { text: "Paste the whole address from the browser" }
+    let fields = fields_in(url[end + 1..url.find("#") ?? url.len()].clone())
+    if !std.crypto.ct_eq(field_named(fields, "state"), state) { fail SignInFault { text: "This address belongs to another sign-in" } }
+    let why = refusal_in(fields)
+    if !why.is_empty() { fail SignInFault { text: why } }
+    let came_to = url[..end].clone()
+    // It is only passed on when it is an address of this computer.
+    Returned { code: field_named(fields, "code"), fields, redirect: redirect.clone(), came_to: if came_to.starts_with("http://localhost:") { came_to } else { redirect.clone() } }
+}
+
+priv fn html_text(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;") }
+
+/// Answers the browser. The page loads nothing and may do nothing.
+priv fn send_page(c: std.os.Fd, status: u16, title: str, text: str) needs { std.sys.Net, std.sys.Clock } {
+    let page = "<!doctype html><meta charset=utf-8><title>${html_text(title)}</title><style>body{font:16px system-ui;margin:20vh auto;max-width:32em;padding:0 1em;background:#0a0607;color:#efe2e3}h1{font-size:1.3em}</style><h1>${html_text(title)}</h1><p>${html_text(text)}"
+    let head = "HTTP/1.1 $status ${if status == 200 { "OK" } else { "No" }}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${page.len()}\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'\r\n\r\n"
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(head)
+    tx.push_str(page)
+    let until = std.sys.Clock.now() + REQUEST_NS
+    let at: u64 = 0
+    // The browser may have gone. Then nobody misses the page.
+    while at < tx.len() && std.sys.Clock.now() < until {
+        let n: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(c, tx, at)
+        match n {
+            .Ok(sent) => { at += sent },
+            .Err(e) => { if !(e.kind is .WouldBlock) { return }; std.sys.Clock.sleep(std.time.millis(5)) },
+        }
+    }
+    std.sys.Net.shutdown_write(c) ?? ()
+}
+
+/// A program that gets the address on its standard input instead of the browser, for tests of the whole
+/// program. While the stand-in for the providers is used, no browser is ever opened.
+const TEST_BROWSER: str = "OCB_TEST_BROWSER"
+
+/// Opens an address in the person's browser. False when that did not work: they can still copy it. The
+/// address goes in on standard input, because every program can read what others are started with, and
+/// it may name an account.
+pub fn open_in_browser(url: str, env: std.sys.EnvMap) -> bool needs { std.sys.Process } {
+    let safe = url.starts_with("https://") || (url.starts_with("http://") && http_is_local(url))
+    if !safe || !http_plain(url) || url.contains(" ") { return false }
+    let own = env.get(TEST_BROWSER) ?? ""
+    // Nor is one opened by a test of a part of it, which has no environment.
+    if own.is_empty() && (!(env.get(STAND_IN_URL) ?? "").is_empty() || (env.get("HOME") ?? "").is_empty()) { return false }
+    let done: Option<bool> = (try tell_browser(url, own)).ok()
+    done ?? false
+}
+
+/// Opens a link that the person clicked: any page of the web, or an address for mail.
+pub fn open_link(url: str, env: std.sys.EnvMap) -> bool needs { std.sys.Process } {
+    if !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:")) || !http_plain(url) || url.contains(" ") { return false }
+    let own = env.get(TEST_BROWSER) ?? ""
+    if own.is_empty() && (!(env.get(STAND_IN_URL) ?? "").is_empty() || (env.get("HOME") ?? "").is_empty()) { return false }
+    let done: Option<bool> = (try tell_browser(url, own)).ok()
+    done ?? false
+}
+
+priv fn tell_browser(url: str, own: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let mac = std.os.target() is .MacOs
+    let cmd = std.sys.command(if !own.is_empty() { own } else if mac { "/usr/bin/osascript" } else { "xdg-open" })
+    if own.is_empty() { cmd.args = if mac { ["-"] } else { [url.clone()] } }
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd.timeout_ns = 10_000_000_000
+    let child = std.sys.spawn_stdin(cmd)?
+    let sent: Option<()> = try child.write_all(if own.is_empty() && mac { "open location \"$url\"\n" } else { url })
+    let end = std.sys.PipeChild.close(move child)?
+    sent.is_some() && end.status == .Code { code: 0 }
+}
+
+// --- Tokens ---
+
+/// What a token server gives.
+pub struct Grant {
+    pub access: str
+    pub refresh: str = ""
+    /// When the access token ends, in milliseconds since 1970.
+    pub until: u64 = 0
+    pub scope: str = ""
+    pub id_token: str = ""
+}
+
+/// Asks a token server with these fields. Tokens and codes go out and come in, so nothing of a reply
+/// is shown but the server's own word for what is wrong. It is waited for even when all is to stop: the server
+/// may have taken the old token or code, and the new one would be lost.
+pub fn ask_for_tokens(who: str, url: str, fields: Vec<(str, str)>, headers: Vec<str>, stop: std.sync.Atomic<bool>) -> Grant needs { Io } fails { SignInFault } {
+    let with: Vec<str> = ["Accept: application/json"]
+    with.append_cloned(headers)
+    let asked = now_ms()
+    let (status, body) = http_settle(HttpAsk { url: url.clone(), headers: with, form: fields.clone(), who: who.clone(), idle_ns: 30_000_000_000 }, 1_048_576, stop)
+    read_grant(who, status, body, asked)?
+}
+
+priv fn read_grant(who: str, status: u16, body: std.bytes.Bytes, asked: u64) -> Grant fails { SignInFault } {
+    if status == 0 { fail SignInFault { text: "$who did not answer. Is there a connection?" } }
+    let v = std.json.Value.parse_bytes(body.view_of()) ?? std.json.Value.Null
+    if status < 200 || status > 299 || v.get_view("error").is_some() {
+        let code = ocb.text_at(v, "error")
+        // Some servers put it one level down.
+        if code.is_empty() && v.get_view("error") is .Some(e) { code = ocb.text_at(e, "code") }
+        let ended = code is "invalid_grant" | "invalid_refresh_token" | "token_expired" | "refresh_token_expired" | "refresh_token_invalidated" | "refresh_token_reused" | "invalid_client" | "unauthorized_client"
+        let word = if code.is_empty() || code.len() > 60 || !is_variable(code) { "status $status" } else { code }
+        fail SignInFault { text: "$who refused the sign-in ($word)", ended, code: if is_variable(code) { code } else { "" } }
+    }
+    let access = ocb.text_at(v, "access_token")
+    // It becomes a header.
+    if access.is_empty() || !http_plain(access) || access.contains(" ") { fail SignInFault { text: "$who sent no token" } }
+    let lasts = ocb.num_at(v, "expires_in")
+    Grant { access, refresh: ocb.text_at(v, "refresh_token"), until: if lasts == 0 { 0 } else { asked + std.num.min(lasts, 31_536_000) * 1_000 }, scope: ocb.text_at(v, "scope"), id_token: ocb.text_at(v, "id_token") }
+}

@@ -1,0 +1,950 @@
+namespace engine
+
+// Web pages as Markdown or as text, the way OpenCode turns them. It reads pages with htmlparser2, which knows what a
+// browser would close by itself, but no more than that; `read_html` does the same. `Marking` is OpenCode's own
+// way from there to Markdown, step by step, so that a model sees the same page here.
+
+/// The most Markdown that is made of a page, and the most before the ends of what is still open.
+const MARKDOWN_MAX: u64 = 5_242_880
+priv const MARKDOWN_SOFT: u64 = 5_177_344
+/// Elements deeper than this are only read for their text.
+priv const DEEPEST: u64 = 10_000
+
+// --- Reading HTML ---
+
+priv enum HtmlBit {
+    Open { name: str, attrs: Vec<(str, str)> }
+    Text { text: str }
+    Close { name: str }
+}
+
+priv fn is_html_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 0x0C }
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+priv fn ends_name(c: u8) -> bool { c == '/' || c == '>' || is_html_space(c) }
+
+priv fn is_void(name: str) -> bool {
+    name is "area" | "base" | "basefont" | "br" | "col" | "command" | "embed" | "frame" | "hr" | "img" | "input" | "isindex" | "keygen" | "link" | "meta" | "param" | "source" | "track" | "wbr"
+}
+
+/// Whether an element that begins ends the one that is open.
+priv fn closes(begins: str, open: str) -> bool {
+    match begins {
+        "tr" => open is "tr" | "th" | "td",
+        "th" => open is "th",
+        "td" => open is "thead" | "th" | "td",
+        "body" => open is "head" | "link" | "script",
+        "li" => open is "li",
+        "option" => open is "option",
+        "optgroup" => open is "optgroup" | "option",
+        "dd" | "dt" => open is "dd" | "dt",
+        "rt" | "rp" => open is "rt" | "rp",
+        "tbody" | "tfoot" => open is "thead" | "tbody",
+        "select" | "input" | "output" | "button" | "datalist" | "textarea" => open is "input" | "option" | "optgroup" | "select" | "button" | "datalist" | "textarea",
+        "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "address" | "article" | "aside" | "blockquote" | "details" | "div" | "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "header" | "hr" | "main" | "nav" | "ol" | "pre" | "section" | "table" | "ul" => open is "p",
+        _ => false,
+    }
+}
+
+priv fn is_foreign(name: str) -> bool { name is "math" | "svg" }
+priv fn is_back_in_html(name: str) -> bool { name is "mi" | "mo" | "mn" | "ms" | "mtext" | "annotation-xml" | "foreignobject" | "desc" | "title" }
+
+/// What is open while a page is read.
+priv struct HtmlOpen { stack: Vec<str> = [], foreign: Vec<bool> = [] }
+
+/// Reads a page and hands out its elements and texts in order.
+priv fn read_html(d: [u8], on: (HtmlBit) -> ()) {
+    let o = HtmlOpen {}
+    let n = d.len()
+    let at: u64 = 0
+    while at < n {
+        let lt = std.bytes.find_byte(d, at, n, '<')
+        read_text(d[at..lt], on)
+        if lt + 1 >= n { if lt < n { on(.Text { text: "<" }) }; break }
+        at = lt + 1
+        let c = d[at]
+        if c == '!' {
+            at = if std.bytes.starts_with(d[at + 1..], b"--") { after(d, at + 3, b"-->") } else if std.bytes.starts_with(d[at + 1..], b"[CDATA[") { after(d, at + 8, b"]]>") } else { after(d, at, b">") }
+        } else if c == '?' { at = after(d, at, b">") }
+        else if c == '/' {
+            at += 1
+            while at < n && is_html_space(d[at]) { at += 1 }
+            if at >= n { break }
+            if d[at] == '>' { at += 1; continue }
+            if !is_letter(d[at]) { at = after(d, at, b">"); continue }
+            let end = at
+            while end < n && d[end] != '>' && !is_html_space(d[end]) { end += 1 }
+            if end >= n { break }
+            html_close(mut o, name_of(d[at..end]), on)
+            at = after(d, end, b">")
+        } else if is_letter(c) {
+            let next = html_tag(mut o, d, at, on)
+            if next == 0 { break }
+            at = next
+        } else {
+            // A sign on its own. What follows is a text of its own again.
+            let end = std.bytes.find_byte(d, at, n, '<')
+            read_text(d[lt..end], on)
+            at = end
+        }
+    }
+    while !o.stack.is_empty() { on(.Close { name: o.stack.pop() ?? "" }) }
+}
+
+priv fn after(d: [u8], from: u64, mark: [u8]) -> u64 { let i = std.bytes.find(d, std.num.min(from, d.len()), d.len(), mark); if i >= d.len() { d.len() } else { i + mark.len() } }
+
+priv fn name_of(d: [u8]) -> str { std.text.ascii_lower_str(std.text.from_utf8_lossy(d)) }
+
+/// Reads an element from its name on. Returns where it ends, or 0 when the page ends before that.
+priv fn html_tag(mut o: HtmlOpen, d: [u8], from: u64, on: (HtmlBit) -> ()) -> u64 {
+    let n = d.len()
+    let at = from
+    while at < n && !ends_name(d[at]) { at += 1 }
+    let name = name_of(d[from..at])
+    let attrs: Vec<(str, str)> = []
+    let closed = false
+    while true {
+        while at < n && is_html_space(d[at]) { at += 1 }
+        if at >= n { return 0 }
+        if d[at] == '>' { at += 1; break }
+        if d[at] == '/' {
+            at += 1
+            while at < n && is_html_space(d[at]) { at += 1 }
+            if at < n && d[at] == '>' { at += 1; closed = true; break }
+            continue
+        }
+        let begin = at
+        at += 1
+        while at < n && d[at] != '=' && !ends_name(d[at]) { at += 1 }
+        let key = name_of(d[begin..at])
+        while at < n && is_html_space(d[at]) { at += 1 }
+        let value = ""
+        if at < n && d[at] == '=' {
+            at += 1
+            while at < n && is_html_space(d[at]) { at += 1 }
+            if at >= n { return 0 }
+            let quote = d[at]
+            let start = at
+            if quote == '"' || quote == '\'' { start += 1; at = std.bytes.find_byte(d, start, n, quote) } else { while at < n && d[at] != '>' && !is_html_space(d[at]) { at += 1 } }
+            if at >= n { return 0 }
+            value = attribute_text(d[start..at])
+            if start > begin && (quote == '"' || quote == '\'') { at += 1 }
+        }
+        if !attrs.any({ a => a.0 == key }) { attrs.push((key, value)) }
+    }
+    html_open(mut o, name, attrs, on)
+    if closed && o.foreign.len() > 0 && o.foreign[o.foreign.len() - 1] {
+        if o.stack.len() > 0 && o.stack[o.stack.len() - 1] == name { on(.Close { name: o.stack.pop() ?? "" }) }
+        return at
+    }
+    if closed || !(name is "script" | "style" | "title") { return at }
+    // Nothing in these is an element. Only in a title signs have names.
+    let end = at
+    while true {
+        end = std.bytes.find(d, end, n, b"</")
+        if end >= n { break }
+        let past = end + 2 + name.len()
+        if past < n && name_of(d[end + 2..past]) == name && (d[past] == '>' || is_html_space(d[past])) { break }
+        end += 2
+    }
+    if name == "title" { read_text(d[at..end], on) } else if end > at { on(.Text { text: std.text.from_utf8_lossy(d[at..end]) }) }
+    if end >= n { return n }
+    html_close(mut o, name, on)
+    after(d, end + 2 + name.len(), b">")
+}
+
+priv fn html_open(mut o: HtmlOpen, name: str, attrs: Vec<(str, str)>, on: (HtmlBit) -> ()) {
+    while o.stack.len() > 0 && closes(name, o.stack[o.stack.len() - 1]) { on(.Close { name: o.stack.pop() ?? "" }) }
+    let void = is_void(name)
+    if !void {
+        o.stack.push(name.clone())
+        if is_foreign(name) { o.foreign.push(true) } else if is_back_in_html(name) { o.foreign.push(false) }
+    }
+    on(.Open { name: name.clone(), attrs: attrs.clone() })
+    if void { on(.Close { name: name.clone() }) }
+}
+
+priv fn html_close(mut o: HtmlOpen, name: str, on: (HtmlBit) -> ()) {
+    if is_foreign(name) || is_back_in_html(name) { let _ = o.foreign.pop() ?? false }
+    if is_void(name) {
+        if name == "br" { on(.Open { name: "br", attrs: [] }); on(.Close { name: "br" }) }
+        return
+    }
+    if !o.stack.any({ x => x == name }) {
+        // A browser makes an empty paragraph of an end without a start.
+        if name == "p" { html_open(mut o, "p", [], on); on(.Close { name: o.stack.pop() ?? "" }) }
+        return
+    }
+    while !o.stack.is_empty() { let x = o.stack.pop() ?? return; on(.Close { name: x.clone() }); if x == name { return } }
+}
+
+/// Hands out a text, each sign with a name by itself.
+priv fn read_text(d: [u8], on: (HtmlBit) -> ()) {
+    let from: u64 = 0
+    let at: u64 = 0
+    while true {
+        at = std.bytes.find_byte(d, at, d.len(), '&')
+        if at >= d.len() { break }
+        let .Some((sign, len)) = entity_at(d[at..], false) else { at += 1; continue }
+        if at > from { on(.Text { text: std.text.from_utf8_lossy(d[from..at]) }) }
+        on(.Text { text: sign })
+        at += len
+        from = at
+    }
+    if d.len() > from { on(.Text { text: std.text.from_utf8_lossy(d[from..]) }) }
+}
+
+priv fn attribute_text(d: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    let at: u64 = 0
+    while true {
+        at = std.bytes.find_byte(d, at, d.len(), '&')
+        if at >= d.len() { break }
+        let .Some((sign, len)) = entity_at(d[at..], true) else { at += 1; continue }
+        out.push_bytes(d[from..at])
+        out.push_str(sign)
+        at += len
+        from = at
+    }
+    out.push_bytes(d[from..])
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// What stands for a sign at the start of `d`, which is an `&`, and how long that is.
+priv fn entity_at(d: [u8], in_attribute: bool) -> Option<(str, u64)> {
+    let n = d.len()
+    if n > 2 && d[1] == '#' {
+        let hex = d[2] == 'x' || d[2] == 'X'
+        let at: u64 = if hex { 3 } else { 2 }
+        let begin = at
+        let value: u64 = 0
+        while at < n {
+            let c = hex_digit(d[at])
+            if c >= (if hex { 16 } else { 10 }) { break }
+            value = std.num.min(value * (if hex { 16 } else { 10 }) + c.to_u64(), 0x110000)
+            at += 1
+        }
+        if at == begin { return .None }
+        if at < n && d[at] == ';' { at += 1 }
+        return .Some((sign_of(value), at))
+    }
+    let end: u64 = 1
+    while end < n && end < 40 && (is_letter(d[end]) || (d[end] >= '0' && d[end] <= '9')) { end += 1 }
+    if end == 1 { return .None }
+    let name = std.text.from_utf8_lossy(d[1..end])
+    if end < n && d[end] == ';' { if named_sign(name) is .Some(s) { return .Some((s.clone(), end + 1)) } }
+    if in_attribute {
+        if (end < n && (d[end] == '=')) || !OLD_ENTITIES.contains(" $name ") { return .None }
+        return .Some((named_sign(name) ?? return .None, end))
+    }
+    // The longest name that an old page would write without its end.
+    let len = std.num.min(name.len(), 6)
+    while len >= 2 {
+        let short = name[..len].clone()
+        if OLD_ENTITIES.contains(" $short ") { return .Some((named_sign(short) ?? return .None, len + 1)) }
+        len -= 1
+    }
+    .None
+}
+
+priv fn named_sign(name: str) -> Option<str> {
+    match name { "amp" => return .Some("&"), "lt" => return .Some("<"), "gt" => return .Some(">"), "quot" => return .Some("\""), "nbsp" => return .Some("\u{a0}"), _ => {} }
+    let mark = " $name="
+    let from = (ENTITIES.find(mark) ?? return .None) + mark.len()
+    .Some(ENTITIES[from..ENTITIES.find_from(" ", from) ?? ENTITIES.len()].clone())
+}
+
+/// The signs that numbers between 128 and 159 stand for on old pages.
+priv const OLD_SIGNS: [u32; 32] = [0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0x8D, 0x17D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178]
+
+priv fn sign_of(value: u64) -> str {
+    if value == 0 || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF) { return "\u{fffd}" }
+    if value >= 0x80 && value < 0xA0 { return std.text.from_scalar(OLD_SIGNS[value - 0x80]) }
+    std.text.from_scalar(value.to_u32())
+}
+
+/// Leaves out blanks at both ends, those that do not break a line too.
+priv fn trim_wide(s: str) -> str {
+    let from: u64 = 0
+    let end = s.len()
+    while true {
+        let was = (from, end)
+        while from < end && (is_html_space(s.byte(from)) || s.byte(from) == 0x0B) { from += 1 }
+        while end > from && (is_html_space(s.byte(end - 1)) || s.byte(end - 1) == 0x0B) { end -= 1 }
+        for x in ["\u{a0}", "\u{feff}", "\u{2028}", "\u{2029}", "\u{3000}"] {
+            if s[from..end].starts_with(x) { from += x.len() }
+            if s[from..end].ends_with(x) { end -= x.len() }
+        }
+        if was == (from, end) { break }
+    }
+    s[from..end].clone()
+}
+
+/// The text of a page, without what is no text.
+pub fn html_to_text(html: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let skip: u64 = 0
+    read_html(std.bytes.of_str(html)) { bit =>
+        match bit {
+            .Open { name, .. } => if skip > 0 || name is "script" | "style" | "noscript" | "iframe" | "object" | "embed" { skip += 1 },
+            .Text { text } => if skip == 0 { out.push_str(text) },
+            .Close { .. } => if skip > 0 { skip -= 1 },
+        }
+    }
+    trim_wide(std.text.from_utf8_lossy(out.view_of()))
+}
+
+// --- Markdown ---
+
+priv struct PageCode { inline: bool, text: str = "", language: str = "" }
+priv struct PageLink { href: str, title: str }
+/// The start of something bold, slanted or struck out: where it stands, and among which pieces.
+@derive(Copy)
+priv struct PageMark { from: u64, end: u64, piece: u64, block: u64, before: Option<u64>, led: bool = false }
+@derive(Copy)
+priv struct PageList { ordered: bool, next: i64, before: Option<u64> }
+@derive(Copy)
+priv struct PagePoint { indent: u64, before: Option<u64> }
+@derive(Copy)
+priv struct PageFold { open: bool, summary: bool = false, before: Option<u64> }
+priv struct PageGrid { from: u64, piece: u64, rows: Vec<Vec<str>> = [], row: Option<Vec<str>> = .None, plain: bool = false, caption: str = "", before: Option<u64> }
+
+/// An element that is open. Numbers are places in the lists of `Marking`.
+priv struct PageElement {
+    name: str
+    unseen: bool
+    fold: Option<u64> = .None
+    code: Option<u64> = .None
+    link: Option<u64> = .None
+    /// The code inside a link that stands in code, and the code around it.
+    link_code: Option<u64> = .None
+    around: Option<u64> = .None
+    /// A link that waits while a block inside it is written.
+    waits: Option<u64> = .None
+    mark: Option<u64> = .None
+    list: Option<u64> = .None
+    point: Option<u64> = .None
+    grid: Option<u64> = .None
+    /// Where a cell or a caption starts, and among which pieces.
+    cell: Option<(u64, u64)> = .None
+    caption: Option<(u64, u64)> = .None
+}
+
+priv struct Marking {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// What stays as it is, and marks that came to nothing. Each is a range of `out`.
+    fixed: Vec<(u64, u64)> = []
+    gone: Vec<(u64, u64)> = []
+    /// How many pieces were written, how much counts as written, and the last byte.
+    pieces: u64 = 0
+    size: u64 = 0
+    last: u8 = 0
+    stack: Vec<PageElement> = []
+    space: bool = false
+    indent: str = ""
+    quotes: u64 = 0
+    quote_due: bool = false
+    blocks: u64 = 0
+    depth: u64 = 0
+    too_deep: bool = false
+    unseen_from: u64 = 0
+    unseen_in: u64 = 0
+    codes: Vec<PageCode> = []
+    links: Vec<PageLink> = []
+    marks: Vec<PageMark> = []
+    lists: Vec<PageList> = []
+    points: Vec<PagePoint> = []
+    folds: Vec<PageFold> = []
+    grids: Vec<PageGrid> = []
+    code: Option<u64> = .None
+    link: Option<u64> = .None
+    link_shown: bool = false
+    mark: Option<u64> = .None
+    list: Option<u64> = .None
+    point: Option<u64> = .None
+    fold: Option<u64> = .None
+    grid: Option<u64> = .None
+    in_cell: bool = false
+    tables: u64 = 0
+}
+
+priv fn is_skipped(name: str) -> bool { name is "script" | "style" | "noscript" | "iframe" | "object" | "embed" | "meta" | "link" | "template" }
+priv fn is_block(name: str) -> bool { name is "address" | "article" | "aside" | "details" | "dialog" | "div" | "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "header" | "main" | "nav" | "p" | "section" | "summary" }
+priv fn is_heading(name: str) -> bool { name.len() == 2 && name.byte(0) == 'h' && name.byte(1) >= '1' && name.byte(1) <= '6' }
+priv fn mark_for(name: str) -> str { match name { "strong" | "b" => "**", "em" | "i" => "*", "s" | "strike" | "del" => "~~", _ => "" } }
+
+priv fn attr(attrs: Vec<(str, str)>, name: str) -> Option<str> { for a in attrs { if a.0 == name { return .Some(a.1.clone()) } }; .None }
+
+/// At most `max` bytes of a text, in whole characters.
+priv fn at_most(s: str, max: u64) -> str { if s.len() <= max { s.clone() } else { s[..s.floor_char_boundary(max)].clone() } }
+
+/// A number as JavaScript finds one at the start of a text.
+priv fn leading_number(s: str) -> Option<i64> {
+    let t = s.trim()
+    let minus = t.starts_with("-")
+    let from: u64 = if minus || t.starts_with("+") { 1 } else { 0 }
+    let end = from
+    while end < t.len() && end < from + 15 && t.byte(end) >= '0' && t.byte(end) <= '9' { end += 1 }
+    if end == from { return .None }
+    let n = std.num.parse_i64(t[from..end]) ?? return .None
+    .Some(if minus { 0 - n } else { n })
+}
+
+/// Blanks in a row become one, and none stay at the ends.
+priv fn one_line_of(s: str) -> str { std.text.join([w.clone() for w in s.replace("\t", " ").replace("\r", " ").replace("\n", " ").split(" ") if !w.is_empty()], " ") }
+
+priv fn link_end(l: PageLink) -> str {
+    let href = std.bytes.Bytes.new()
+    let blank = false
+    for c in std.bytes.of_str(l.href) {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { if !blank { href.push_str("%20") }; blank = true; continue }
+        blank = false
+        if c == '\\' || c == '(' || c == ')' { href.push_byte('\\') }
+        href.push_byte(c)
+    }
+    let title = if l.title.is_empty() { "" } else { " \"${trim_wide(one_line_of(l.title)).replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+    "](${std.text.from_utf8_lossy(href.view_of())}$title)"
+}
+
+/// Writes a piece as it is, cut where there is no more room.
+priv fn Marking.put(mut m: Marking, s: str, soft: bool = false) {
+    let most = if soft { MARKDOWN_SOFT } else { MARKDOWN_MAX }
+    if s.is_empty() || m.size >= most { return }
+    let t: view str = s[..s.floor_char_boundary(std.num.min(s.len(), most - m.size))]
+    m.out.push_str(t)
+    m.pieces += 1
+    m.size += t.len()
+    if t.len() > 0 { m.last = t.byte(t.len() - 1) }
+}
+
+priv fn Marking.put_fixed(mut m: Marking, s: str) {
+    let from = m.out.len()
+    m.put(s)
+    if m.out.len() > from { m.fixed.push((from, m.out.len())) }
+}
+
+/// Takes away all that was written from a place on, and gives it.
+priv fn Marking.take_from(mut m: Marking, at: (u64, u64)) -> str {
+    let gone = [g for g in m.gone if g.0 >= at.0]
+    gone.sort_by { a, b => a.0.cmp(b.0) }
+    let text = std.text.from_utf8_lossy(without(m.out.view_of(), at.0, m.out.len(), gone).view_of())
+    m.out.truncate(at.0)
+    m.gone.retain { g => g.0 < at.0 }
+    m.fixed.retain { g => g.0 < at.0 }
+    m.pieces = at.1
+    m.size -= std.num.min(m.size, text.len())
+    text
+}
+
+/// A part of `d` without some ranges, which come in order.
+priv fn without(d: [u8], from: u64, to: u64, gone: Vec<(u64, u64)>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let at = from
+    for g in gone { if g.0 < at || g.0 >= to { continue }; out.push_bytes(d[at..g.0]); at = g.1 }
+    if to > at { out.push_bytes(d[at..to]) }
+    out
+}
+
+priv fn Marking.quoted(m: Marking) -> str { std.text.repeat("> ", std.num.min(m.quotes, 8)) }
+
+priv fn Marking.start_quote(mut m: Marking) {
+    if !m.quote_due || m.quotes == 0 || m.in_cell { return }
+    m.put(m.quoted())
+    m.quote_due = false
+}
+
+/// Writes a blank that was read before. One right behind a mark goes before it.
+priv fn Marking.end_space(mut m: Marking) {
+    if !m.space { return }
+    m.space = false
+    if m.mark is .Some(i) && m.pieces == m.marks[i].piece + 1 && m.last != ' ' && m.last != '\n' {
+        let sign = std.text.from_utf8_lossy(m.out.view_of()[m.marks[i].from..])
+        m.out.truncate(m.marks[i].from)
+        m.out.push_str(" $sign")
+        m.marks[i].end += 1
+        m.marks[i].led = true
+        m.size += 1
+        return
+    }
+    if m.last != 0 && m.last != '\n' && m.last != ' ' { m.put(" ") }
+}
+
+priv fn Marking.write(mut m: Marking, s: str, spaced: bool = false, soft: bool = false) {
+    if spaced { m.end_space() }
+    m.start_quote()
+    if !m.indent.is_empty() { let i = std.mem.take(mut m.indent); m.put(i) }
+    if m.link.is_some() && !m.link_shown { m.put("["); m.link_shown = true }
+    m.put(s, soft)
+}
+
+priv fn Marking.end_link(mut m: Marking, i: u64) { m.put(link_end(m.links[i])) }
+
+/// Ends a block: what comes next stands below an empty line.
+priv fn Marking.new_block(mut m: Marking) {
+    if m.link is .Some(i) && m.link_shown { m.end_link(i); m.link_shown = false }
+    m.space = false
+    m.put("\n\n")
+    m.blocks += 1
+    m.quote_due = m.quotes > 0
+    m.indent = if m.point is .Some(i) { std.text.repeat(" ", m.points[i].indent) } else { "" }
+}
+
+/// Lets a link wait until a block inside it is over.
+priv fn Marking.pause_link(mut m: Marking, mut e: PageElement) {
+    if m.link.is_none() { return }
+    e.waits = m.link
+    m.new_block()
+    m.link = .None
+    m.link_shown = false
+}
+
+priv fn Marking.words(mut m: Marking, text: str) {
+    if m.code is .Some(i) { m.codes[i].text.push(text); return }
+    let d = std.bytes.of_str(text)
+    let at: u64 = 0
+    while at < d.len() {
+        if is_html_space(d[at]) { m.space = true; at += 1; continue }
+        let end = at
+        while end < d.len() && !is_html_space(d[end]) { end += 1 }
+        m.write(escaped(d[at..end]), true, true)
+        at = end
+    }
+}
+
+/// A word that means nothing in Markdown.
+priv fn escaped(d: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    if d[0] == '#' || d[0] == '+' || d[0] == '-' { out.push_byte('\\') }
+    let digits: u64 = 0
+    while digits < d.len() && d[digits] >= '0' && d[digits] <= '9' { digits += 1 }
+    for i in 0..d.len() {
+        let c = d[i]
+        if c == '\\' || c == '`' || c == '*' || c == '_' || c == '[' || c == ']' || c == '<' || c == '>' || c == '|' || c == '~' || (c == '.' && i == digits && digits > 0) { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Writes code, in as many signs around it as it needs.
+priv fn Marking.write_code(mut m: Marking, c: PageCode) {
+    if c.inline && c.text.is_empty() { return }
+    let (ticks, waves, t, w): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for b in std.bytes.of_str(c.text) {
+        t = if b == '`' { t + 1 } else { 0 }
+        w = if b == '~' { w + 1 } else { 0 }
+        ticks = std.num.max(ticks, t)
+        waves = std.num.max(waves, w)
+    }
+    if c.inline {
+        let sign = std.text.repeat("`", ticks + 1)
+        m.end_space()
+        m.start_quote()
+        let room = minus_or_zero(MARKDOWN_SOFT, m.size + sign.len() * 2)
+        let text = at_most(c.text, room)
+        while !text.is_empty() {
+            let edge = text.starts_with(" ") || text.starts_with("`") || text.ends_with(" ") || text.ends_with("`")
+            let pad = if edge && !text.replace(" ", "").is_empty() { " " } else { "" }
+            if text.len() + pad.len() * 2 <= room { m.put_fixed("$sign$pad$text$pad$sign"); return }
+            text = at_most(text, text.len() - 1)
+        }
+        return
+    }
+    if m.in_cell { m.words(c.text); return }
+    let (sign, longest) = if ticks <= waves { ("`", ticks) } else { ("~", waves) }
+    let fence = std.text.repeat(sign, std.num.max(3, longest + 1))
+    m.new_block()
+    let lead = if m.quotes > 0 { m.quoted() } else { "" }
+    let text = c.text.clone()
+    while true {
+        let whole = "$fence${c.language}\n$text${if text.ends_with("\n") { "" } else { "\n" }}$fence"
+        if !lead.is_empty() { whole = "$lead${whole.replace("\n", "\n$lead")}" }
+        if m.size + whole.len() <= MARKDOWN_SOFT { m.put_fixed(whole); m.new_block(); return }
+        if text.is_empty() { return }
+        text = at_most(text, minus_or_zero(text.len(), whole.len() - minus_or_zero(MARKDOWN_SOFT, m.size)))
+    }
+}
+
+/// Finds the element whose link is the open one, the innermost first.
+priv fn Marking.holder(m: Marking, link: u64) -> Option<u64> {
+    let i = m.stack.len()
+    while i > 0 { i -= 1; if m.stack[i].link == .Some(link) { return .Some(i) } }
+    .None
+}
+
+priv fn Marking.opened(mut m: Marking, name: str, attrs: Vec<(str, str)>) {
+    m.depth += 1
+    if m.depth > DEEPEST {
+        if !m.too_deep && m.stack.len() > 0 && m.stack[m.stack.len() - 1].unseen {
+            let seen = m.stack.len()
+            while seen > 0 && m.stack[seen - 1].unseen { seen -= 1 }
+            m.unseen_from = seen + 1
+        }
+        m.code = .None
+        m.too_deep = true
+    }
+    if m.too_deep { if is_skipped(name) { m.unseen_in += 1 } else { m.space = true }; return }
+    let e = PageElement { name: name.clone(), unseen: is_skipped(name) || (m.stack.len() > 0 && m.stack[m.stack.len() - 1].unseen) }
+    let hidden = attr(attrs, "hidden").is_some() || ocb.lower(attr(attrs, "aria-hidden") ?? "") == "true" || name == "head"
+    let folded = if m.fold is .Some(i) { !m.folds[i].open && !m.folds[i].summary && name != "summary" } else { false }
+    if hidden || folded { e.unseen = true }
+    if !e.unseen { m.begin(mut e, name, attrs) }
+    m.stack.push(e)
+}
+
+/// What an element that is seen writes where it starts.
+priv fn Marking.begin(mut m: Marking, mut e: PageElement, name: str, attrs: Vec<(str, str)>) {
+    if m.code is .Some(i) && !m.codes[i].inline {
+        if name == "br" { m.codes[i].text.push("\n") }
+        if name == "code" && attr(attrs, "class") is .Some(c) && !c.is_empty() { m.codes[i].language = language_in(c) }
+        return
+    }
+    if name == "details" {
+        m.folds.push(PageFold { open: attr(attrs, "open").is_some(), before: m.fold })
+        e.fold = .Some(m.folds.len() - 1)
+        m.fold = e.fold
+        m.new_block()
+        return
+    }
+    if name == "summary" { if m.fold is .Some(i) { m.folds[i].summary = true }; m.new_block(); return }
+    if name == "pre" {
+        m.pause_link(mut e)
+        m.codes.push(PageCode { inline: false })
+        e.code = .Some(m.codes.len() - 1)
+        m.code = e.code
+        return
+    }
+    if name == "code" {
+        if m.code.is_some() { return }
+        m.codes.push(PageCode { inline: true })
+        e.code = .Some(m.codes.len() - 1)
+        m.code = e.code
+        return
+    }
+    if is_heading(name) { m.new_block(); m.write("${std.text.repeat("#", (name.byte(1) - '0').to_u64())} "); return }
+    if is_block(name) {
+        m.pause_link(mut e)
+        if name == "p" && m.last == ' ' { return }
+        m.new_block()
+        return
+    }
+    if name == "br" { m.space = false; m.write("  \n"); m.quote_due = m.quotes > 0; return }
+    if name == "hr" { m.new_block(); m.write("---"); m.new_block(); return }
+    let sign = mark_for(name)
+    if !sign.is_empty() {
+        m.write(sign, true)
+        let end = m.out.len()
+        m.marks.push(PageMark { from: end - std.num.min(sign.len(), end), end, piece: m.pieces - std.num.min(m.pieces, 1), block: m.blocks, before: m.mark })
+        e.mark = .Some(m.marks.len() - 1)
+        m.mark = e.mark
+        return
+    }
+    if name == "a" { m.begin_link(mut e, attrs); return }
+    if name == "img" {
+        let alt = (attr(attrs, "alt") ?? "").replace("\\", "\\\\").replace("]", "\\]")
+        let end = link_end(PageLink { href: attr(attrs, "src") ?? "", title: attr(attrs, "title") ?? "" })
+        m.write("![${at_most(alt, minus_or_zero(MARKDOWN_SOFT, m.size + 2 + end.len()))}$end", true)
+        return
+    }
+    if name == "blockquote" { m.pause_link(mut e); m.new_block(); m.quotes += 1; m.quote_due = true; return }
+    if name is "ul" | "ol" {
+        m.pause_link(mut e)
+        m.lists.push(PageList { ordered: name == "ol", next: leading_number(attr(attrs, "start") ?? "1") ?? 1, before: m.list })
+        e.list = .Some(m.lists.len() - 1)
+        m.list = e.list
+        m.new_block()
+        return
+    }
+    if name == "li" {
+        m.new_block()
+        let sign = "-"
+        if m.list is .Some(i) && m.lists[i].ordered {
+            if leading_number(attr(attrs, "value") ?? "") is .Some(n) { m.lists[i].next = n }
+            sign = "${m.lists[i].next}."
+            m.lists[i].next += 1
+        }
+        let deep = if m.point is .Some(i) { std.num.min(m.points[i].indent, 24) } else { 0 }
+        let lead = "${std.text.repeat(" ", deep)}$sign "
+        m.points.push(PagePoint { indent: lead.len(), before: m.point })
+        e.point = .Some(m.points.len() - 1)
+        m.point = e.point
+        m.indent = ""
+        m.write(lead)
+        return
+    }
+    if name == "table" {
+        m.pause_link(mut e)
+        m.tables += 1
+        if m.tables > 1 { m.space = true; return }
+        m.new_block()
+        m.grids.push(PageGrid { from: m.out.len(), piece: m.pieces, before: m.grid })
+        e.grid = .Some(m.grids.len() - 1)
+        m.grid = e.grid
+        return
+    }
+    if name is "tr" | "td" | "th" && m.tables != 1 { m.space = true; return }
+    if name == "tr" { if m.grid is .Some(i) { m.grids[i].row = .Some([]) }; return }
+    if name is "td" | "th" {
+        if !(attr(attrs, "colspan") ?? "").is_empty() || !(attr(attrs, "rowspan") ?? "").is_empty() { if m.grid is .Some(i) { m.grids[i].plain = true } }
+        e.cell = .Some((m.out.len(), m.pieces))
+        m.in_cell = true
+        return
+    }
+    if name == "caption" { e.caption = .Some((m.out.len(), m.pieces)); return }
+    if name == "dt" { m.new_block(); m.write("**"); return }
+    if name == "dd" { m.write("\n: ") }
+}
+
+priv fn language_in(class: str) -> str {
+    for mark in ["language-", "lang-"] {
+        let from = (class.find(mark) ?? continue) + mark.len()
+        let end = from
+        while end < class.len() && !is_html_space(class.byte(end)) { end += 1 }
+        if end > from { return class[from..end].clone() }
+    }
+    ""
+}
+
+priv fn Marking.begin_link(mut m: Marking, mut e: PageElement, attrs: Vec<(str, str)>) {
+    let inline = if m.code is .Some(i) { m.codes[i].inline } else { false }
+    if m.link is .Some(b) && inline && m.holder(b) is .Some(h) && m.stack[h].link_code == m.code {
+        // A link inside a link, both in code: the first one ends here.
+        let c = std.mem.replace(mut m.codes[m.code ?? 0], PageCode { inline: true })
+        m.code = .None
+        m.write_code(c)
+        m.codes[m.stack[h].link_code ?? 0].text = c.text.clone()
+        if m.link_shown { m.end_link(b) }
+        m.code = m.stack[h].around
+        m.stack[h].link = .None
+        m.stack[h].link_code = .None
+        m.link = .None
+        m.link_shown = false
+    }
+    m.links.push(PageLink { href: attr(attrs, "href") ?? "", title: attr(attrs, "title") ?? "" })
+    let mine = m.links.len() - 1
+    if m.code is .Some(i) && m.codes[i].inline {
+        // The code is cut in two around the link, which has its own part of it.
+        e.around = .Some(i)
+        m.code = .None
+        let c = std.mem.replace(mut m.codes[i], PageCode { inline: true })
+        m.write_code(c)
+        e.link = .Some(mine)
+        m.link = e.link
+        m.link_shown = true
+        m.write("[", true)
+        m.codes.push(PageCode { inline: true })
+        e.link_code = .Some(m.codes.len() - 1)
+        m.code = e.link_code
+        return
+    }
+    if m.link is .Some(b) {
+        if m.link_shown { m.end_link(b) }
+        if m.holder(b) is .Some(h) { m.stack[h].link = .None }
+        m.link = .None
+        m.link_shown = false
+    }
+    e.link = .Some(mine)
+    m.link = e.link
+    m.link_shown = true
+    m.write("[", true)
+}
+
+priv fn Marking.text(mut m: Marking, text: str) {
+    if m.too_deep { if m.unseen_from == 0 && m.unseen_in == 0 { m.words(text) }; return }
+    if m.stack.len() > 0 && m.stack[m.stack.len() - 1].unseen { return }
+    m.words(text)
+}
+
+priv fn Marking.closed(mut m: Marking, name: str) {
+    m.depth -= std.num.min(m.depth, 1)
+    if m.too_deep {
+        if m.unseen_in > 0 && is_skipped(name) { m.unseen_in -= 1 }
+        if m.unseen_from > 0 && m.depth < m.unseen_from { m.unseen_from = 0 }
+        return
+    }
+    let e = m.stack.pop() ?? return
+    if !e.unseen { m.finish(e) }
+}
+
+/// What an element that was seen writes where it ends.
+priv fn Marking.finish(mut m: Marking, e: PageElement) {
+    let name = e.name.clone()
+    if e.link_code is .Some(own) {
+        let around = e.around ?? own
+        if m.link != e.link || !m.link_shown {
+            let text = m.codes[own].text.clone()
+            m.codes[around].text.push(text)
+            m.code = .Some(around)
+            if m.link == e.link { m.link = .None }
+            m.link_shown = false
+            return
+        }
+        m.code = .None
+        let c = std.mem.replace(mut m.codes[own], PageCode { inline: true })
+        m.write_code(c)
+        if e.link is .Some(i) && m.link_shown { m.end_link(i) }
+        m.link = .None
+        m.link_shown = false
+        m.code = .Some(around)
+        return
+    }
+    if m.code is .Some(i) && !m.codes[i].inline && e.code.is_none() { return }
+    if e.code is .Some(own) {
+        m.code = .None
+        let c = std.mem.replace(mut m.codes[own], PageCode { inline: true })
+        m.write_code(c)
+        if e.waits.is_some() { m.link = e.waits }
+        return
+    }
+    if name == "summary" { if m.fold is .Some(i) { m.folds[i].summary = false }; m.new_block(); return }
+    if name == "details" { m.fold = if e.fold is .Some(i) { m.folds[i].before } else { .None }; m.new_block(); return }
+    if name == "dt" { m.write("**"); return }
+    if name == "dd" { m.new_block(); return }
+    let sign = mark_for(name)
+    if !sign.is_empty() {
+        let spaced = m.space
+        m.space = false
+        let .Some(i) = e.mark else { m.write(sign); m.space = spaced; return }
+        let own = std.mem.replace(mut m.marks[i], PageMark { from: 0, end: 0, piece: 0, block: 0, before: .None })
+        m.mark = own.before
+        // Nothing came of it, or a block began inside: then it would mean nothing.
+        if own.block != m.blocks || m.pieces == own.piece + 1 { m.gone.push((own.from, own.end)) } else { m.write(sign) }
+        m.space = spaced || own.led
+        return
+    }
+    if name == "a" {
+        if e.link is .Some(i) && (m.link == e.link || m.link.is_none()) {
+            if m.link_shown || (m.last != 0 && m.last != '\n') { m.end_link(i) }
+            m.link_shown = false
+            m.link = .None
+        }
+        return
+    }
+    if is_heading(name) || is_block(name) { m.new_block(); if e.waits.is_some() { m.link = e.waits }; return }
+    if name == "blockquote" { m.quotes -= std.num.min(m.quotes, 1); m.new_block(); if e.waits.is_some() { m.link = e.waits }; return }
+    if name == "li" { m.point = if e.point is .Some(i) { m.points[i].before } else { .None }; m.new_block(); return }
+    if name is "ul" | "ol" { m.list = if e.list is .Some(i) { m.lists[i].before } else { .None }; m.new_block(); if e.waits.is_some() { m.link = e.waits }; return }
+    if name is "th" | "td" && m.tables == 1 {
+        m.in_cell = false
+        if e.cell is .Some(at) {
+            let text = barred(trim_wide(one_blank(m.take_from(at))))
+            if m.grid is .Some(i) && m.grids[i].row is .Some(row) { let cells = row.clone(); cells.push(text); m.grids[i].row = .Some(cells) }
+        }
+        return
+    }
+    if name == "tr" {
+        if m.tables != 1 { return }
+        if m.grid is .Some(i) { if std.mem.replace(mut m.grids[i].row, .None) is .Some(row) { m.grids[i].rows.push(row.clone()) } }
+        m.space = true
+        return
+    }
+    if name == "caption" && e.caption is .Some(at) && m.grid is .Some(i) { m.grids[i].caption = trim_wide(one_blank(m.take_from(at))); return }
+    if name == "table" {
+        m.tables -= std.num.min(m.tables, 1)
+        if m.tables > 0 { m.space = true; return }
+        if e.grid is .Some(i) { m.write_table(i) }
+        m.new_block()
+        if e.waits.is_some() { m.link = e.waits }
+    }
+}
+
+/// Blanks in a row become one.
+priv fn one_blank(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let blank = false
+    for c in std.bytes.of_str(s) {
+        let now = c == ' ' || c == '\t' || c == '\n' || c == '\r'
+        if now { if !blank { out.push_byte(' ') } } else { out.push_byte(c) }
+        blank = now
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Escapes the signs that would end a cell and are not escaped yet.
+priv fn barred(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let before: u8 = 0
+    for c in std.bytes.of_str(s) {
+        if c == '|' && before != '\\' { out.push_byte('\\') }
+        out.push_byte(c)
+        before = c
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn Marking.write_table(mut m: Marking, i: u64) {
+    let g = std.mem.replace(mut m.grids[i], PageGrid { from: 0, piece: 0, before: .None })
+    m.grid = g.before
+    let loose = trim_wide(one_blank(m.take_from((g.from, g.piece))))
+    if !loose.is_empty() { m.put(loose); m.new_block() }
+    if !g.caption.is_empty() { m.put(g.caption); m.new_block() }
+    let wide = if g.rows.is_empty() { 0 } else { g.rows[0].len() }
+    if !g.plain && wide > 0 && !g.rows.any({ r => r.len() != wide }) {
+        let lead = "${if m.quotes > 0 { m.quoted() } else { "" }}${m.indent}"
+        m.indent = ""
+        m.put("$lead| ${std.text.join(g.rows[0], " | ")} |\n$lead|${std.text.repeat(" --- |", wide)}")
+        for k in 1..g.rows.len() { m.put("\n$lead| ${std.text.join(g.rows[k], " | ")} |") }
+        return
+    }
+    for k in 0..g.rows.len() { if k > 0 { m.new_block() }; m.put(std.text.join(g.rows[k], " | ")) }
+}
+
+/// How many bytes at the start of a line are signs of quotes.
+priv fn quote_lead(d: [u8]) -> u64 { let n: u64 = 0; while n + 1 < d.len() && d[n] == '>' && d[n + 1] == ' ' { n += 2 }; n }
+
+/// Puts a part of the Markdown in order that is not fixed: no blanks at the ends of lines but the two that break one,
+/// no more than one empty line, and signs of quotes on that.
+priv fn tidy_markdown(d: [u8], mut out: std.bytes.Bytes) {
+    let t = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let breaks: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let line_end = end
+        if end < d.len() { while line_end > at && (d[line_end - 1] == ' ' || d[line_end - 1] == '\t') { line_end -= 1 } }
+        let kept = end - line_end >= 2 && d[line_end] == ' ' && d[line_end + 1] == ' '
+        if line_end > at || kept { breaks = 0 }
+        t.push_bytes(d[at..line_end])
+        if kept { t.push_str("  ") }
+        if end < d.len() { breaks += 1; if breaks <= 2 { t.push_byte('\n') } }
+        at = end + 1
+    }
+    let s = t.view_of()
+    let (from, before): (u64, u64) = (0, 0)
+    let first = true
+    while true {
+        let end = std.bytes.find_byte(s, from, s.len(), '\n')
+        let own = quote_lead(s[from..end])
+        if end == from && !first && end < s.len() {
+            let next = std.bytes.find_byte(s, end + 1, s.len(), '\n')
+            let behind = quote_lead(s[end + 1..next])
+            if before > 0 && behind > 0 && before != behind { let both = std.num.min(before, behind); out.push_str(std.text.repeat("> ", both / 2)[..both - 1]) }
+        } else { out.push_bytes(s[from..end]) }
+        if end >= s.len() { break }
+        out.push_byte('\n')
+        before = own
+        first = false
+        from = end + 1
+    }
+}
+
+/// A page as Markdown.
+pub fn html_to_markdown(html: str) -> str {
+    let m = Marking {}
+    read_html(std.bytes.of_str(html)) { bit =>
+        match bit {
+            .Open { name, attrs } => m.opened(name, attrs),
+            .Text { text } => m.text(text),
+            .Close { name } => m.closed(name),
+        }
+    }
+    m.gone.sort_by { a, b => a.0.cmp(b.0) }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    for f in m.fixed {
+        if f.0 > at { tidy_markdown(without(m.out.view_of(), at, f.0, m.gone).view_of(), mut out) }
+        out.push_bytes(m.out.view_of()[f.0..f.1])
+        at = f.1
+    }
+    if m.out.len() > at { tidy_markdown(without(m.out.view_of(), at, m.out.len(), m.gone).view_of(), mut out) }
+    at_most(trim_wide(std.text.from_utf8_lossy(out.view_of())), MARKDOWN_MAX)
+}

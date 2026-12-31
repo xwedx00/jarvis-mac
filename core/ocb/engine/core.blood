@@ -1,0 +1,556 @@
+namespace engine
+
+// The agent. One task answers calls, in order and without waiting for models or tools. Each
+// running session, title and model list has a task of its own. They share a `Hub`.
+
+pub struct Setup {
+    pub place: Place
+    pub env: std.sys.EnvMap
+    pub auth_file: str
+    /// Allow everything that would be asked for.
+    pub auto: bool
+    /// When set, only this provider's models are loaded: a single run needs no others.
+    pub only: str = ""
+    /// Ours: see `helm.blood`.
+    pub helm: Option<view Helm> = .None
+}
+
+pub struct Call { pub number: u64, pub method: str, pub path: str, pub body: str }
+
+pub enum Out { Reply { number: u64, status: u16, body: str }, Event { json: str } }
+
+/// The waits between retries of a model. Tests shorten them.
+@derive(Copy)
+pub struct Pace {
+    pub first_ms: u64 = 2_000
+    pub most_ms: u64 = 10_000
+}
+
+/// Sessions that can work at once, together with the programs beside the engine.
+priv const MAX_RUNS: u64 = 64
+
+/// What a running session waits on: `stop` ends it, `bell` says an answer may have come.
+pub struct Slot {
+    pub stop: std.sync.Atomic<bool>
+    /// Ours: ends only the reply that is coming in, which is asked for again later.
+    pub halt: std.sync.Atomic<bool>
+    pub bell: std.sync.Semaphore
+}
+
+pub fn Slot.stopped(s: Slot) -> bool { s.stop.load(.Acquire) }
+pub fn Slot.set(s: Slot, stop: bool) { s.stop.store(stop, .Release); s.halt.store(stop, .Release) }
+/// Wakes every waiter. A bell rung once too often only makes someone look again.
+pub fn Slot.ring(s: Slot) { s.bell.release(8) }
+pub fn Slot.wait(s: Slot, ms: u64) { let _ = s.bell.acquire_timeout(1, std.time.millis(ms.to_i64())) }
+
+pub fn raised(flag: std.sync.Atomic<bool>) -> bool { flag.load(.Acquire) }
+priv fn raise(flag: std.sync.Atomic<bool>) { flag.store(true, .Release) }
+
+/// Something for a session's next step.
+pub enum Item {
+    /// What a person typed, or a report for the model.
+    Prompt { said: Saved, later: bool = false }
+    Compact { id: str }
+}
+
+/// Whether an item waits until all the work is done, and not only for the next step.
+pub fn Item.waits(i: Item) -> bool { if i is .Prompt { later, .. } { later } else { false } }
+
+pub fn Item.is_prompt(i: Item, id: str) -> bool { if i is .Prompt { said, .. } { said.id == id } else { false } }
+
+/// A session that is working.
+pub struct Live {
+    pub sid: str
+    pub slot: u64
+    pub since: u64
+    pub queue: Vec<Item> = []
+    /// What was queued when the person interrupted: saved, but not acted on.
+    pub parked: Vec<Item> = []
+    /// What was paid for beside the conversation since the run has read it, such as a title: the message that says so,
+    /// and how much.
+    pub aside: Vec<(str, u64)> = []
+    /// Deleted while working. The run removes it once it has stopped writing.
+    pub gone: bool = false
+}
+
+pub struct State {
+    pub providers: Vec<Provider> = []
+    pub models: Vec<ModelInfo> = []
+    /// Providers whose models are being loaded.
+    pub loading: Vec<str> = []
+    /// Providers that gave no models, and whether that is because they refused the key.
+    pub troubles: Vec<(str, bool)> = []
+    /// Sessions used since the start. Changes go through `Hub.edit_info`, so none is lost.
+    pub infos: Vec<SessionInfo> = []
+    pub lives: Vec<Live> = []
+    /// Prompts that are being saved and are not queued yet. A run that finds one on disk must not take
+    /// it for one that a crash left behind.
+    pub arriving: Vec<str> = []
+    /// Prompts that the hooks of plugins have not seen yet. The run that delivers one asks them.
+    pub unseen: Vec<str> = []
+    /// Prompts with files that are being read, and other calls that such prompts wait for, each with a task of its
+    /// own: a number and the session.
+    pub reading: Vec<(u64, str)> = []
+    /// Sessions a title is being written for.
+    pub naming: Vec<str> = []
+    pub asks: Vec<Ask> = []
+    pub forms: Vec<Form> = []
+    pub settings: Settings = Settings {}
+    /// The settings of other folders that sessions work in, the last used at the end: see `Hub.settings_for`.
+    pub elsewhere: Vec<Elsewhere> = []
+    /// The tools of MCP servers and plugins, and the one for subagents. `Hub.set_tools` changes them.
+    pub tools: Vec<ExtraTool> = []
+    /// The programs that run beside the engine.
+    pub partners: Vec<Partner> = []
+    /// Sign-ins under way, and how the last ones ended.
+    pub attempts: Vec<Attempt> = []
+    /// What MCP servers, plugins and sign-ins keep while this runs, each in a file of its own.
+    pub servers: McpState = McpState {}
+    pub host: HostState = HostState {}
+    pub logins: LoginState = LoginState {}
+    /// The names of the project's files, once somebody looked for one.
+    pub files: FileIndex = FileIndex {}
+    pub agents: AgentState = AgentState {}
+    /// Commands that run, and the last ones that did: see `jobs.blood`.
+    pub commands: CommandState = CommandState {}
+    /// Summaries that were written before they are needed: see `core_compact.blood`.
+    pub ahead: Vec<Ahead> = []
+    /// Which services search the web: see `search_web.blood`.
+    pub search: SearchState = SearchState {}
+    /// Whether what was kept for sessions that are gone has been looked for since the start.
+    pub swept: bool = false
+    /// Formatters that the settings want and that are not there. Each is told of once.
+    pub no_formatters: Vec<str> = []
+}
+
+/// How far the list of a provider's models is.
+pub fn State.models_of(s: State, p: Provider) -> str {
+    if s.loading.contains(p.id) { return "loading" }
+    for t in s.troubles { if t.0 == p.id { return if t.1 { "refused" } else { "missing" } } }
+    "ready"
+}
+
+pub enum Job {
+    Run { sid: str, slot: u64 }
+    Title { sid: str, text: str }
+    Models { provider: str }
+    /// Runs an MCP server until it ends or is stopped.
+    Mcp { name: str }
+    /// Runs the program that hosts the plugins.
+    Plugins
+    /// Waits for the person to finish a sign-in in the browser.
+    Login { id: str }
+    /// Lists the files of a folder, for finding one by its name.
+    Files { root: str, edition: u64 }
+    /// Runs a command until it ends or is stopped.
+    Command { id: str }
+    /// Writes a summary of a session ahead of its need, of what came before the message `until`.
+    Ahead { sid: str, until: str }
+    /// Answers a call that can take seconds. `turn` is its place among those of the session `sid`, when that
+    /// matters.
+    Answer { call: Call, sid: str, turn: u64 }
+}
+
+pub struct Hub {
+    pub setup: view Setup
+    pub pace: Pace
+    pub state: view std.sync.Mutex<State>
+    pub jobs: view std.sync.Channel<Job>
+    pub slots: [Slot]
+    pub calls: view std.sync.Channel<Call>
+    pub out: view std.sync.Channel<Out>
+    /// Numbers logged events. It starts at the time in milliseconds, so it keeps rising after a restart.
+    pub seq: view std.sync.Atomic<u64>
+    /// Stops titles and model lists when the engine closes.
+    pub quit: view std.sync.Atomic<bool>
+    /// Never rung. Waiting for it is a sleep that is allowed while the state is locked.
+    pub pause: view std.sync.Semaphore
+    /// Rung whenever something was put into `out`, for a reader that waits for other things too.
+    pub bell: Option<view std.sys.Waker> = .None
+}
+
+pub fn run_engine(setup: Setup, calls: std.sync.Channel<Call>, out: std.sync.Channel<Out>, bell: Option<view std.sys.Waker> = .None) needs { Io } {
+    // Made first, and for this user only. What cannot be made is told when something is saved.
+    make_log_dirs(setup.place.data) ?? ()
+    provide { Parts.Live } { serve(setup, if setup.helm.is_some() { Pace { first_ms: 300, most_ms: 2_000 } } else { Pace {} }, calls, out, bell) }
+}
+
+/// Runs until `calls` closes, then stops everything it started and waits for it.
+priv fn serve(setup: Setup, pace: Pace, calls: std.sync.Channel<Call>, out: std.sync.Channel<Out>, bell: Option<view std.sys.Waker> = .None) needs { Io, Parts } {
+    let slots: Vec<Slot> = []
+    for _ in 0..MAX_RUNS { slots.push(Slot { stop: std.sync.Atomic.new(false), halt: std.sync.Atomic.new(false), bell: std.sync.Semaphore.new(0) }) }
+    let settings = settings_now(setup.place, setup.env)
+    let state = std.sync.Mutex.new(State {
+        providers: with_keys(with_custom(Parts.providers(setup.env, setup.auth_file), settings, setup.env), setup.auth_file), settings,
+    })
+    defer { let _ = std.sync.Mutex.into_inner(move state) }
+    let jobs = std.sync.Channel.new<Job>(0)
+    defer std.sync.Channel.release(move jobs)
+    let seq = std.sync.Atomic.new(now_ms())
+    let quit = std.sync.Atomic.new(false)
+    let pause = std.sync.Semaphore.new(0)
+    let h = Hub { setup, pace, state, jobs, slots, calls, out, seq, quit, pause, bell }
+    h.put(.Event { json: "{\"id\":${ocb.quote(Parts.new_id("evt"))},\"type\":\"server.connected\",\"data\":{\"stream\":${ocb.quote(Parts.new_id("str"))}}}" })
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let todo: Vec<Job> = []
+        h.begin(mut todo)
+        for j in move todo {
+            let _ = jobs.send(move j)
+            tasks.push_linear(fork { h.work_on_next() })
+        }
+        while (try calls.recv()) is .Ok(c) {
+            // The job is in its channel already.
+            if c.method.is_empty() { tasks.push_linear(fork { h.work_on_next() }); continue }
+            let started: Vec<Job> = []
+            if h.goes_apart(c) is .Some(sid) { started.push(.Answer { sid: sid.clone(), turn: c.number, call: move c }) } else {
+                let (status, body) = h.answer(c, mut started)
+                h.put(.Reply { number: c.number, status, body })
+            }
+            // A job travels in the channel, because a fork can only borrow what is outside it.
+            for j in move started {
+                let _ = jobs.send(move j)
+                tasks.push_linear(fork { h.work_on_next() })
+            }
+        }
+        raise(h.quit)
+        h.end_commands()
+        for slot in h.state.with({ mut s => [w.slot for w in s.partners] }) { h.slots[slot].set(true); h.slots[slot].ring() }
+        h.state.with { mut s => for l in mut s.lives { h.halt(mut l) } }
+        tasks.drain_with({ move t => std.tasks.Task.join_ok(move t) })
+    }
+}
+
+fn Hub.work_on_next(h: Hub) needs { Io, Parts } {
+    let job = h.jobs.recv() ?? return
+    match job {
+        .Run { sid, slot } => h.run_session(sid, slot),
+        .Title { sid, text } => h.name_session(sid, text),
+        .Models { provider } => h.load_models(provider),
+        .Mcp { name } => h.run_mcp_server(name),
+        .Plugins => h.run_plugin_host(),
+        .Login { id } => h.run_login(id),
+        .Files { root, edition } => h.index_files(root, edition),
+        .Command { id } => h.run_command(id),
+        .Ahead { sid, until } => h.run_ahead(sid, until),
+        .Answer { call, sid, turn } => h.answer_later(call, sid, turn),
+    }
+}
+
+/// Whether a call is answered by a task of its own, while everything else goes on: one that may take long, and
+/// a prompt that has to wait for files to be read, its own or those of one sent before it. The session that it
+/// has to keep its turn in, or nothing.
+fn Hub.goes_apart(h: Hub, c: Call) -> Option<str> needs { Io, Parts } {
+    if c.path == ocb.LOOK { return .Some("") }
+    let parts = Route.parse(c.path).parts
+    // One of OpenCode's is copied first, and whoever asks for it next waits for that.
+    if parts.len() > 1 && parts[0] == "session" && h.may_be_foreign(parts[1]) {
+        h.state.with { mut s => s.reading.push((c.number, parts[1].clone())) }
+        return .Some(parts[1].clone())
+    }
+    if is_slow(ocb.lower(c.method), parts) {
+        if !comes_first(parts) { return .Some("") }
+        h.state.with { mut s => s.reading.push((c.number, parts[1].clone())) }
+        return .Some(parts[1].clone())
+    }
+    if parts.len() != 3 || !(parts[2] is "prompt" | "command") { return .None }
+    let own = c.body.contains("\"files\":[{") || (parts[2] == "command" && h.runs_first(parts[1], c.body))
+    h.state.with { mut s =>
+        if !own && !s.reading.any({ r => r.1 == parts[1] }) { return .None }
+        s.reading.push((c.number, parts[1].clone()))
+        .Some(parts[1].clone())
+    }
+}
+
+@cold
+fn Hub.answer_later(h: Hub, c: Call, sid: str, turn: u64) needs { Io, Parts } {
+    // In the order in which they were sent.
+    while !sid.is_empty() && h.state.with({ mut s => s.reading.find_index({ r => r.1 == sid }) != s.reading.find_index({ r => r.0 == turn }) }) && !raised(h.quit) { let _ = h.pause.acquire_timeout(1, std.time.millis(10)) }
+    let started: Vec<Job> = []
+    let (status, body) = h.answer(c, mut started)
+    h.state.with { mut s => s.reading.retain { r => r.0 != turn } }
+    h.put(.Reply { number: c.number, status, body })
+    for j in started { let _ = h.later(j.clone()) }
+}
+
+/// Starts a job from a task: only the engine's own loop can. False when the engine is closing.
+pub fn Hub.later(h: Hub, move job: Job) -> bool { h.jobs.send(move job).is_ok() && h.calls.send(Call { number: 0, method: "", path: "", body: "" }).is_ok() }
+
+/// Stops a session's model and tools. What was queued is saved without being acted on, but for prompts that wait
+/// until all is done: those go on waiting.
+fn Hub.halt(h: Hub, mut l: Live) {
+    let waits: Vec<Item> = []
+    for item in std.mem.take(mut l.queue) { if item.waits() { waits.push(item.clone()) } else { l.parked.push(item.clone()) } }
+    l.queue = waits
+    h.slots[l.slot].set(true)
+    h.slots[l.slot].ring()
+}
+
+/// Stops one session. False when it was not working. With `go_on`, what was queued is worked on
+/// next: often it is the correction the session was stopped for.
+pub fn Hub.stop(h: Hub, mut s: State, sid: str, go_on: bool) -> bool {
+    for l in mut s.lives {
+        if l.sid == sid {
+            if go_on {
+                h.slots[l.slot].set(true)
+                h.slots[l.slot].ring()
+            } else { h.halt(mut l) }
+            return true
+        }
+    }
+    false
+}
+
+/// What became of an item.
+@derive(Copy, Eq)
+pub enum Admitted { Queued, Starts { slot: u64 }, Full }
+
+/// Gives `item` to a session. A session that was idle gets a slot, and its run must be started.
+pub fn Hub.enqueue(h: Hub, sid: str, item: Item) -> Admitted needs { std.sys.Clock } {
+    let now = now_ms()
+    h.state.with { mut s =>
+        if item is .Prompt { said } { s.arriving.retain({ a => a != said.id }) }
+        for l in mut s.lives {
+            if l.sid == sid {
+                l.queue.push(item.clone())
+                return .Queued
+            }
+        }
+        let .Some(slot) = s.free_slot() else { return .Full }
+        h.slots[slot].set(false)
+        s.lives.push(Live { sid: sid.clone(), slot, since: now, queue: [item.clone()] })
+        .Starts { slot }
+    }
+}
+
+/// Announces that a prompt will be saved and then queued. False when no slot is left for it.
+pub fn Hub.expect(h: Hub, sid: str, id: str) -> bool {
+    h.state.with { mut s =>
+        let works = false
+        for l in s.lives { if l.sid == sid { works = true } }
+        if !works && s.free_slot().is_none() { return false }
+        s.arriving.push(id.clone())
+        true
+    }
+}
+
+/// Whether a session or a program beside the engine has this place.
+fn State.uses(s: State, slot: u64) -> bool { s.lives.any({ l => l.slot == slot }) || s.partners.any({ w => w.slot == slot }) }
+
+fn State.free_slot(s: State) -> Option<u64> {
+    for i in 0..MAX_RUNS { if !s.uses(i) { return .Some(i) } }
+    .None
+}
+
+// --- Sessions ---
+
+/// What is known about a session. Reads it from disk the first time.
+pub fn Hub.info(h: Hub, sid: str) -> Option<SessionInfo> needs { Parts } {
+    let data = h.setup.place.data.clone()
+    h.state.with { mut s => known_info(mut s, data, sid) }
+}
+
+priv fn known_info(mut s: State, data: str, sid: str) -> Option<SessionInfo> needs { Parts } {
+    for i in s.infos { if i.id == sid { return .Some(i.clone()) } }
+    let .Some(info) = Parts.info(data, sid) else { return .None }
+    remember_info(mut s, info)
+    .Some(info)
+}
+
+/// New details for a session. What is empty or `None` stays as it was, and `Some("")` takes something away.
+/// Another model goes with its usual thinking level, unless `variant` says which.
+pub struct Edit {
+    pub title: str = ""
+    pub agent: str = ""
+    pub provider: str = ""
+    pub model: str = ""
+    pub variant: Option<str> = .None
+    pub directory: str = ""
+    pub project: Option<str> = .None
+    pub archived: Option<u64> = .None
+    pub revert: Option<str> = .None
+    pub goal: Option<str> = .None
+    /// Whether the session stays where it is in the list.
+    pub quiet: bool = false
+}
+
+/// Changes `info` as asked.
+pub fn Edit.apply(e: Edit, mut info: SessionInfo, now: u64) {
+    if !e.quiet { info.updated = now }
+    if !e.title.is_empty() { info.title = e.title.clone() }
+    if !e.agent.is_empty() { info.agent = e.agent.clone() }
+    if !e.model.is_empty() {
+        info.provider = e.provider.clone()
+        info.model = e.model.clone()
+        info.variant = ""
+    }
+    if !e.directory.is_empty() { info.directory = e.directory.clone() }
+    if e.project is .Some(x) { info.project = x.clone() }
+    if e.variant is .Some(x) { info.variant = x.clone() }
+    if e.archived is .Some(x) { info.archived = x }
+    if e.revert is .Some(x) { info.revert = x.clone() }
+    if e.goal is .Some(x) { info.goal = x.clone() }
+}
+
+/// Changes and saves a session's details, and moves it to the top of the list. The lock is held
+/// over the save, so that two changes at once both last. False when the session is gone.
+pub fn Hub.edit_info(h: Hub, sid: str, e: Edit) -> bool needs { std.sys.Clock, Parts } fails { std.sys.IoError } {
+    let data = h.setup.place.data.clone()
+    let now = now_ms()
+    h.state.with { mut s =>
+        let .Some(info) = Parts.edit_info(data, sid, e, now)? else { return false }
+        remember_info(mut s, info)
+        true
+    }
+}
+
+/// Replaces what is known about a session with what was just read. Another program may have changed it.
+priv fn remember_info(mut s: State, info: SessionInfo) {
+    for i in mut s.infos {
+        if i.id == info.id {
+            i = info.clone()
+            return
+        }
+    }
+    s.infos.push(info.clone())
+}
+
+/// Takes in details that were read while others could change them. What was saved since then is newer.
+fn note_info(mut s: State, info: SessionInfo) { if !s.infos.any({ i => i.id == info.id && i.updated >= info.updated }) { remember_info(mut s, info) } }
+
+/// Deletes a session that is not working, or not any more.
+pub fn Hub.forget(h: Hub, sid: str) needs { std.sys.Clock, Parts } fails { std.sys.IoError } {
+    let data = h.setup.place.data.clone()
+    let dir = h.state.with { mut s =>
+        Parts.delete(data, sid)?
+        let dir = ""
+        for i in s.infos { if i.id == sid { dir = i.directory.clone() } }
+        s.infos.retain({ i => i.id != sid })
+        s.lives.retain({ l => l.sid != sid })
+        dir
+    }
+    let _ = h.drop_ahead(sid, false)
+    h.emit("session.deleted", dir, sid, "{\"sessionID\":${ocb.quote(sid)}}")
+}
+
+// --- Models ---
+
+/// Jobs for connected providers whose models are not known. Marks them as being loaded.
+pub fn Hub.missing_models(h: Hub) -> Vec<Job> {
+    h.state.with { mut s =>
+        let out: Vec<Job> = []
+        for p in s.providers {
+            let unwanted = !h.setup.only.is_empty() && p.id != h.setup.only
+            // Of one that the settings only name, the catalogue says which variable has the key.
+            let nameless = p.key.is_empty() && p.more.own && p.base.is_empty() && !s.troubles.any({ t => t.0 == p.id })
+            if unwanted || (p.key.is_empty() && !nameless) || s.loading.contains(p.id) { continue }
+            let known = false
+            for m in s.models { if m.provider == p.id { known = true } }
+            if !known { out.push(.Models { provider: p.id.clone() }) }
+        }
+        for j in out { if j is .Models { provider } { s.loading.push(provider.clone()) } }
+        out
+    }
+}
+
+/// Loads one provider's models, and tells the screen only when they changed: it asks again for the
+/// list on every `model.updated`, which starts this again for a provider without any.
+@cold
+fn Hub.load_models(h: Hub, provider: str) needs { Io, Parts } {
+    let .Some(p) = h.provider(provider) else { return }
+    if p.key.is_empty() { h.learn_key(p); return }
+    let found = Parts.models(p, h.setup.place.data, h.quit)
+    let refused = found.is_empty() && Parts.refuses(p, h.quit)
+    let changed = h.state.with { mut s =>
+        s.loading.retain({ l => l != provider })
+        s.troubles.retain({ t => t.0 != provider })
+        if found.is_empty() { s.troubles.push((provider.clone(), refused)) }
+        // The key may have been removed meanwhile.
+        let connected = false
+        for q in s.providers { if q.id == provider && !q.key.is_empty() { connected = true } }
+        if !connected { return false }
+        let before: Vec<ModelInfo> = []
+        for m in s.models { if m.provider == provider { before.push(m.clone()) } }
+        if before == found { return false }
+        s.models.retain({ m => m.provider != provider })
+        s.add_models(provider, found)
+        true
+    }
+    if raised(h.quit) { return }
+    if changed { h.emit("model.updated", h.setup.place.root, "", "{}") }
+    h.emit("integration.updated", h.setup.place.root, "", "{}")
+}
+
+/// Looks up which variables hold the key of a provider that the settings only name, and goes on with it
+/// when one of them is set.
+@cold
+fn Hub.learn_key(h: Hub, p: Provider) needs { Io, Parts } {
+    let names = [n.clone() for n in catalogue_env(p, h.quit) if is_variable(n)]
+    h.state.with { mut s =>
+        s.loading.retain({ l => l != p.id })
+        s.troubles.push((p.id.clone(), false))
+        if names.is_empty() { return }
+        for d in mut s.settings.providers { if d.id == p.id { d.config = merged(d.config, one_field("env", parsed(list_json(names)))) } }
+        for n in names { if !is_everyday(n) && !s.settings.hidden.contains(n) { s.settings.hidden.push(n.clone()) } }
+    }
+    let providers = h.read_providers()
+    h.state.with { mut s =>
+        s.providers = providers.clone()
+        if providers.any({ q => q.id == p.id && !q.key.is_empty() }) { s.troubles.retain({ t => t.0 != p.id }) }
+    }
+    for j in h.missing_models() { let _ = h.later(j.clone()) }
+    for kind in ["provider.updated", "integration.updated"] { h.emit(kind, h.setup.place.root, "", "{}") }
+}
+
+/// Adds a provider's models where the provider stands. The lists come in any order, and two providers
+/// can have models of the same name: the menu, and the model that is taken when none was chosen, must
+/// not depend on who answered first.
+fn State.add_models(mut s: State, provider: str, found: Vec<ModelInfo>) {
+    let before: Vec<str> = []
+    for p in s.providers { if p.id == provider { break } else { before.push(p.id.clone()) } }
+    let at: u64 = 0
+    while at < s.models.len() && before.contains(s.models[at].provider) { at += 1 }
+    let rest = s.models.slice(at, s.models.len())
+    s.models.truncate(at)
+    s.models.append_cloned(found)
+    s.models.append_move(rest)
+}
+
+pub fn Hub.provider(h: Hub, id: str) -> Option<Provider> {
+    h.state.with { mut s =>
+        for p in s.providers { if p.id == id { return .Some(p.clone()) } }
+        .None
+    }
+}
+
+/// The model's sizes, or zeros while its list is still loading.
+pub fn Hub.model(h: Hub, provider: str, id: str) -> ModelInfo {
+    h.state.with { mut s =>
+        for m in s.models { if m.provider == provider && m.id == id { return m.clone() } }
+        ModelInfo { id: id.clone(), provider: provider.clone(), name: id.clone() }
+    }
+}
+
+/// The model that the settings give to an agent that a person talks to, once its provider is connected.
+pub fn Hub.model_of_agent(h: Hub, id: str) -> Option<(str, str)> {
+    h.state.with { mut s =>
+        let a = s.settings.agent(id)?
+        if s.providers.any({ p => p.id == a.provider && !p.key.is_empty() }) { .Some((a.provider.clone(), a.model.clone())) } else { .None }
+    }
+}
+
+/// The model for a session that names none: that of the settings, else the one of the session used last, else the newest.
+pub fn Hub.usual_model(h: Hub) -> Option<(str, str)> needs { Parts } {
+    if h.state.with({ mut s => s.model_of_settings() }) is .Some(m) { return .Some(m) }
+    let last = Parts.list(h.setup.place.data, "", 0).find({ i => !i.model.is_empty() && i.parent.is_empty() && i.archived == 0 })
+    h.state.with { mut s =>
+        if last is .Some(r) {
+            // One that its provider does not have was a mistake.
+            let there = s.models.any({ m => m.provider == r.provider && m.id == r.model }) || !s.models.any({ m => m.provider == r.provider })
+            if there && s.providers.any({ p => p.id == r.provider && !p.key.is_empty() }) { return .Some((r.provider.clone(), r.model.clone())) }
+        }
+        let newest: Option<ModelInfo> = .None
+        for m in s.models { if newest is .Some(n) && n.released >= m.released { continue }; newest = .Some(m.clone()) }
+        if newest is .Some(m) { .Some((m.provider.clone(), m.id.clone())) } else { .None }
+    }
+}

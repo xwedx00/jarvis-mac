@@ -1,0 +1,341 @@
+namespace engine
+
+// The tool that searches the web, through one of the services that OpenCode knows. The first search asks the person whether
+// it may, and by which. Most of these services say themselves that anybody may search without a key, a little at
+// a time (docs.exa.ai/reference/exa-mcp, docs.parallel.ai/integrations/mcp/search-mcp, docs.firecrawl.dev/mcp-server/keyless,
+// docs.tavily.com/documentation/keyless). The others are only there with a key.
+
+const WEBSEARCH: str = "websearch"
+const WEBSEARCH_SCHEMA: str = r#"{"type":"object","properties":{"query":{"type":"string","description":"Websearch query"}},"required":["query"],"additionalProperties":false}"#
+
+priv fn websearch_about(year: str) -> str { "Search the web using the user's selected search integration. Use this for current information beyond knowledge cutoff.\n\nThe current year is $year. Use this year when searching for recent information or current events." }
+
+/// A search service: its ID and name, where it is, the variable with its key, and whether it can be used without one.
+struct Searcher { id: str, name: str, url: str, variable: str, open: bool }
+
+/// In the order of their names, as they are offered.
+priv fn searchers() -> Vec<Searcher> {
+    [
+        Searcher { id: "exa", name: "Exa", url: "https://mcp.exa.ai/mcp", variable: "EXA_API_KEY", open: true },
+        Searcher { id: "firecrawl", name: "Firecrawl", url: "https://mcp.firecrawl.dev/v2/mcp", variable: "FIRECRAWL_API_KEY", open: true },
+        Searcher { id: "parallel", name: "Parallel", url: "https://search.parallel.ai/mcp", variable: "PARALLEL_API_KEY", open: true },
+        Searcher { id: "perplexity", name: "Perplexity", url: "https://api.perplexity.ai/search", variable: "PERPLEXITY_API_KEY", open: false },
+        Searcher { id: "tavily", name: "Tavily", url: "https://api.tavily.com/search", variable: "TAVILY_API_KEY", open: true },
+        Searcher { id: "tinyfish", name: "TinyFish", url: "https://agent.tinyfish.ai/mcp", variable: "TINYFISH_API_KEY", open: false },
+    ]
+}
+
+/// What is kept about searches while this runs. Look at it under the lock.
+pub struct SearchState {
+    /// Whether a person is being asked which service to use. Other searches wait for that.
+    asking: bool = false
+    /// The service each session was given at random, and services that wanted a rest, until when.
+    given: Vec<(str, str)> = []
+    resting: Vec<(str, u64)> = []
+}
+
+/// What was found.
+@derive(Eq, Show)
+priv struct WebHit { url: str, title: str = "", content: str = "", published: str = "" }
+
+/// Why a search came to nothing.
+priv struct NoHits {
+    /// What the model is told, or nothing when it only hears that it did not work.
+    text: str = ""
+    /// How long the service wants a rest, or 0. Then another one can be tried.
+    rest_ms: u64 = 0
+}
+
+/// How long a service rests that says its free searches are used up.
+priv const QUOTA_REST_MS: u64 = 900_000
+priv const SEARCH_BYTES: u64 = 262_144
+priv const SEARCH_NS: u64 = 25_000_000_000
+/// How long the person may think about where to search.
+priv const SEARCH_ASK_NS: u64 = 60_000_000_000
+priv const HITS: u64 = 8
+
+// --- Which service ---
+
+/// What the settings or the person said: a service's ID, `random`, `off`, or nothing.
+priv fn choice_in(json: str) -> str {
+    let v = std.json.Value.parse(json) ?? return ""
+    if v.as_bool() == .Some(false) { return "off" }
+    let .Some(p) = v.get_view("provider") else { return "" }
+    if p.as_bool() == .Some(false) { "off" } else { p.as_str() ?? "" }
+}
+
+priv fn choice_file(data: str) -> str { "$data/websearch.json" }
+
+/// The service for searches in a folder. One that is not there counts as nothing said.
+fn Hub.search_choice(h: Hub, root: str) -> str needs { std.sys.Fs } {
+    let known = h.searchers_now()
+    for said in [choice_in(h.small_for(root).websearch), choice_in(std.sys.Fs.read_text(choice_file(h.setup.place.data)) ?? "")] {
+        if said is "off" | "random" || known.any({ x => x.id == said }) { return said.clone() }
+    }
+    ""
+}
+
+/// Whether models are offered the tool.
+pub fn Hub.may_search(h: Hub, root: str) -> bool needs { std.sys.Fs } { h.search_choice(root) != "off" }
+
+/// The services that can be used now.
+fn Hub.searchers_now(h: Hub) -> Vec<Searcher> needs { std.sys.Fs } { [x.clone() for x in searchers() if x.open || !h.search_key(x).is_empty()] }
+
+/// The key of a service: one that was saved here, or else the one in the environment.
+fn Hub.search_key(h: Hub, x: Searcher) -> str needs { std.sys.Fs } {
+    let saved = std.json.Value.parse(std.sys.Fs.read_text(h.setup.auth_file) ?? "") ?? std.json.Value.Null
+    let own = if saved.get_view(x.id) is .Some(e) { ocb.text_at(e, "key").trim().clone() } else { "" }
+    if own.is_empty() { env_key(h.setup.env, [x.variable.clone()]) } else { own }
+}
+
+/// Asks the person something with a few answers. Nothing when they do not want to say, or took too long.
+fn Hub.ask_choice(h: Hub, r: Run, c: Asked, title: str, key: str, about: str, options: Vec<(str, str)>, until: u64) -> Option<str> needs { std.sys.Clock, Parts } {
+    let id = Parts.new_id("frm")
+    let list = std.text.join(["{\"value\":${ocb.quote(o.0)},\"label\":${ocb.quote(o.1)}}" for o in options], ",")
+    let json = "{\"id\":${ocb.quote(id)},\"sessionID\":${ocb.quote(r.sid)},\"title\":${ocb.quote(title)},\"metadata\":{\"kind\":\"websearch.provider\"},\"fields\":[{\"key\":\"$key\",\"description\":${ocb.quote(about)},\"type\":\"string\",\"required\":true,\"custom\":false,\"options\":[$list]}]}"
+    // As with the questions of a server, leaving this one open stops nothing.
+    h.state.with { mut s => s.forms.push(Form { id: id.clone(), sid: r.sid.clone(), slot: r.slot, directory: r.place.root.clone(), json: json.clone(), several: [], by_server: true, call: c.id.clone() }) }
+    h.emit("form.created", r.place.root, r.sid, "{\"form\":$json}")
+    while true {
+        let over = h.slots[r.slot].stopped() || std.sys.Clock.now() > until
+        if h.state.with({ mut s => take_form(mut s, id, over) }) is .Some(end) {
+            let .Answered { answer } = end else { return .None }
+            let said = ocb.text_at(std.json.Value.parse(answer) ?? std.json.Value.Null, key)
+            return if options.any({ o => o.0 == said }) { .Some(said) } else { .None }
+        }
+        if over { h.emit("form.cancelled", r.place.root, r.sid, "{\"id\":${ocb.quote(id)},\"sessionID\":${ocb.quote(r.sid)}}"); return .None }
+        h.slots[r.slot].wait(200)
+    }
+    .None
+}
+
+/// Asks once for all sessions whether to search, and by which service, and keeps the answer. False when the person did
+/// not say.
+fn Hub.settle_searcher(h: Hub, r: Run, c: Asked) -> bool needs { std.sys.Clock, std.sys.Fs, Parts } {
+    let until = std.sys.Clock.now() + SEARCH_ASK_NS
+    while h.state.with({ mut s => std.mem.replace(mut s.search.asking, true) }) {
+        if h.slots[r.slot].stopped() || std.sys.Clock.now() > until { return false }
+        h.slots[r.slot].wait(100)
+    }
+    defer { h.state.with { mut s => s.search.asking = false } }
+    // Another search may have asked meanwhile.
+    if !h.search_choice(r.place.root).is_empty() { return true }
+    let list = h.searchers_now()
+    let first = h.ask_choice(r, c, "Web Search", "choice", "Allow ocb to search the web for up-to-date information?", [("allow", "Allow search via ${std.text.join([x.name.clone() for x in list], ", ")}"), ("choose", "Choose another provider"), ("disable", "Disable web search")], until) ?? return false
+    let said = match first {
+        "disable" => "false",
+        "choose" => ocb.quote(h.ask_choice(r, c, "Choose a web search provider", "provider", "Choose a provider for web search.", [(x.id.clone(), x.name.clone()) for x in list], until) ?? return false),
+        _ => "\"random\"",
+    }
+    // When it cannot be kept, the next search asks again.
+    write_private(choice_file(h.setup.place.data), std.bytes.of_str("{\"provider\":$said}\n")) ?? ()
+    !h.search_choice(r.place.root).is_empty()
+}
+
+/// A service for a session that takes any: the one it had, unless that rests or was tried.
+fn Hub.any_searcher(h: Hub, sid: str, tried: Vec<str>) -> Option<Searcher> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let (list, now) = (h.searchers_now(), now_ms())
+    let dice: Vec<u8> = std.sys.Random.bytes(1) ?? []
+    h.state.with { mut s =>
+        s.search.resting.retain { x => x.1 > now }
+        let free = [x.id.clone() for x in list if !tried.contains(x.id) && !s.search.resting.any({ z => z.0 == x.id })]
+        let had = ""
+        for g in s.search.given { if g.0 == sid { had = g.1.clone() } }
+        if !free.contains(had) {
+            if free.is_empty() { return .None }
+            had = free[(if dice.is_empty() { 0 } else { dice[0].to_u64() }) % free.len()].clone()
+            s.search.given.retain { g => g.0 != sid }
+            s.search.given.push((sid.clone(), had.clone()))
+        }
+        for x in list { if x.id == had { return .Some(x.clone()) } }
+        .None
+    }
+}
+
+// --- Searching ---
+
+/// The body of a call to a server that speaks MCP.
+priv fn mcp_ask(tool: str, args: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args}}" }
+
+/// What is sent to a service: the address, headers and the body.
+priv fn search_request(x: Searcher, key: str, query: str) -> (str, Vec<str>, str) {
+    let q = ocb.quote(query)
+    let bearer = if key.is_empty() { "" } else { "Authorization: Bearer $key" }
+    let (url, more, body) = match x.id {
+        // The only way Exa takes a key here. It is sent over https, and nothing repeats the address.
+        "exa" => (if key.is_empty() { x.url.clone() } else { "${x.url}?exaApiKey=${ocb.encoded(key)}" }, "", mcp_ask("web_search_exa", "{\"query\":$q,\"numResults\":$HITS}")),
+        "firecrawl" => (x.url.clone(), bearer, mcp_ask("firecrawl_search", "{\"query\":$q,\"limit\":$HITS}")),
+        "parallel" => (x.url.clone(), bearer, mcp_ask("web_search", "{\"objective\":$q,\"search_queries\":[$q]}")),
+        "perplexity" => (x.url.clone(), bearer, "{\"query\":$q,\"max_results\":$HITS}"),
+        "tavily" => (x.url.clone(), if key.is_empty() { "X-Tavily-Access-Mode: keyless" } else { bearer }, "{\"query\":$q,\"search_depth\":\"basic\",\"chunks_per_source\":3,\"max_results\":$HITS}"),
+        _ => (x.url.clone(), "X-API-Key: $key", mcp_ask("search", "{\"query\":$q}")),
+    }
+    let headers: Vec<str> = ["Content-Type: application/json", if x.id is "perplexity" | "tavily" { "Accept: application/json" } else { "Accept: application/json, text/event-stream" }]
+    if !more.is_empty() { headers.push(more) }
+    (url, headers, body)
+}
+
+/// Asks a service, and gives its status, its body and the headers it sent.
+fn Hub.ask_searcher(h: Hub, r: Run, url: str, headers: Vec<str>, body: str) -> (HttpHead, str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { NoHits } {
+    let at = match outside(h.setup.env, STAND_IN_SEARCH) { .Real => url.clone(), .Off => fail NoHits {}, .StandIn { at: there } => "$there/${url[8..]}" }
+    let (head, got) = (HttpHead {}, std.bytes.Bytes.new())
+    let until = std.sys.Clock.now() + SEARCH_NS
+    let sent = std.bytes.Bytes.new()
+    sent.push_str(body)
+    let end = http_follow(HttpAsk { url: at, headers: headers.clone(), body: sent, squeeze: true, who: "The search service" }, { => h.slots[r.slot].stopped() || std.sys.Clock.now() > until }, { => HTTP_POLL_NS }) { x, bytes =>
+        head = HttpHead { status: x.status, fields: x.fields.clone() }
+        got.push_bytes(bytes)
+        got.len() <= SEARCH_BYTES
+    }
+    if head.status != 0 && (head.status < 200 || head.status > 299) { fail refused_search(head) }
+    if !(end is .Whole) { fail NoHits {} }
+    (head, std.text.from_utf8_lossy(got.view_of()))
+}
+
+/// What a status means that is none of success. After some, another service can be tried.
+priv fn refused_search(h: HttpHead) -> NoHits {
+    let rest: u64 = match h.status {
+        429 => { let n = (std.num.parse_f64(h.get("retry-after")) ?? -1.0); if n >= 0.0 { std.num.max((n * 1000.0).to_u64(), 1) } else { 60_000 } },
+        402 | 432 => QUOTA_REST_MS,
+        _ => 0,
+    }
+    NoHits { rest_ms: rest, text: match h.status { 429 => "Web search rate limited (HTTP 429)", 401 => "Web search authentication failed (HTTP 401)", n => "Web search request failed (HTTP $n)" } }
+}
+
+/// The result of a call in the answer of an MCP server, which comes as JSON or as events. Other messages can come before it.
+priv fn mcp_result(body: str) -> Option<std.json.Value> fails { NoHits } {
+    let messages: Vec<str> = []
+    if body.trim_start().starts_with("{") { messages.push(body.clone()) } else {
+        let data = ""
+        for line in body.replace("\r\n", "\n").split("\n") {
+            if line.starts_with("data:") { data.push("${if data.is_empty() { "" } else { "\n" }}${line[5..].trim_start()}") } else if line.is_empty() && !data.is_empty() { messages.push(std.mem.take(mut data)) }
+        }
+        if !data.is_empty() { messages.push(data) }
+    }
+    for text in messages {
+        let v = std.json.Value.parse(text.trim()) ?? continue
+        if v.get_view("id").is_none() || v.get_view("method").is_some() { continue }
+        if v.get_view("error") is .Some(e) && e.is_object() { fail NoHits {} }
+        let result = v.get("result") ?? continue
+        if ocb.flag_at(result, "isError") {
+            let why = std.text.join(said_in(result), "\n")
+            fail NoHits { text: "Web search failed: ${if why.is_empty() { "The service returned an error" } else { why }}", rest_ms: QUOTA_REST_MS }
+        }
+        return .Some(result)
+    }
+    .None
+}
+
+priv fn said_in(result: std.json.Value) -> Vec<str> {
+    let .Some(list) = result.get_view("content") else { return [] }
+    let out: Vec<str> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) && !ocb.text_at(x, "text").is_empty() { out.push(ocb.text_at(x, "text")) } }
+    out
+}
+
+/// A time as services write it, in the one way that models get it.
+priv fn search_time(text: str) -> str {
+    let t = text.trim()
+    let whole = if t.len() == 10 { "${t}T00:00:00Z" } else if t.len() > 10 && !t.ends_with("Z") && !t[10..].contains("+") && !t[10..].contains("-") { "${t}Z" } else { t.clone() }
+    let at = std.time.parse_rfc3339(whole.replace(" ", "T")) ?? return ""
+    let ms = "${1_000 + std.num.max(at.ns / 1_000_000 % 1_000, 0)}"
+    "${std.time.format_civil(std.time.utc(at), "%Y-%m-%dT%H:%M:%S")}.${ms[1..]}Z"
+}
+
+/// The value behind a name at the start of a line, as Exa writes its results.
+priv fn exa_value(block: str, name: str) -> str {
+    for line in block.split("\n") { if line.starts_with("$name:") { let v = line[name.len() + 1..].trim().clone(); return if v == "N/A" { "" } else { v } } }
+    ""
+}
+
+/// Everything after a line that begins with one of these names.
+priv fn exa_text(block: str) -> str {
+    let at: u64 = 0
+    while at <= block.len() {
+        let line = block[at..]
+        for name in ["Highlights:", "Text:"] { if line.starts_with(name) { return line[name.len()..].trim().clone() } }
+        at = (block.find_from("\n", at) ?? return "") + 1
+    }
+    ""
+}
+
+/// What a service found, out of its answer.
+priv fn hits_in(id: str, body: str) -> Vec<WebHit> fails { NoHits } {
+    if id is "perplexity" | "tavily" {
+        let list = (std.json.Value.parse(body) ?? fail NoHits {}).get("results") ?? fail NoHits {}
+        return [WebHit { url: ocb.text_at(x, "url"), title: ocb.text_at(x, "title"), content: ocb.text_at(x, if id == "tavily" { "content" } else { "snippet" }), published: search_time(ocb.text_at(x, "date")) } for x in items_of(list)]
+    }
+    let .Some(result) = mcp_result(body)? else { return [] }
+    if id == "parallel" {
+        let list = (result.get("structuredContent") ?? fail NoHits {}).get("results") ?? fail NoHits {}
+        return [WebHit { url: ocb.text_at(x, "url"), title: named_or_address(x), content: std.text.join(ocb.texts_at(x, "excerpts"), "\n\n"), published: search_time(ocb.text_at(x, "publish_date")) } for x in items_of(list)]
+    }
+    let texts = said_in(result)
+    if texts.is_empty() { return [] }
+    if id == "exa" {
+        let out: Vec<WebHit> = []
+        for block in texts[0].split("\n\n---\n\n") {
+            let url = exa_value(block, "URL")
+            if url.is_empty() { continue }
+            let title = exa_value(block, "Title")
+            out.push(WebHit { url: url.clone(), title: if title.is_empty() { url } else { title }, content: exa_text(block), published: search_time(exa_value(block, "Published")) })
+        }
+        return out
+    }
+    let v = std.json.Value.parse(texts[0]) ?? return []
+    if id == "firecrawl" {
+        let list = (v.get("data") ?? return []).get("web") ?? return []
+        return [WebHit { url: ocb.text_at(x, "url"), title: named_or_address(x), content: ocb.text_at(x, "description") } for x in items_of(list)]
+    }
+    [WebHit { url: ocb.text_at(x, "url"), title: ocb.text_at(x, "title"), content: ocb.text_at(x, "snippet") } for x in items_of(v.get("results") ?? return [])]
+}
+
+priv fn items_of(v: std.json.Value) -> Vec<std.json.Value> { [v.at(i) ?? std.json.Value.Null for i in 0..(if v.is_array() { v.len() } else { 0 })] }
+priv fn named_or_address(x: std.json.Value) -> str { let t = ocb.text_at(x, "title"); if t.is_empty() { ocb.text_at(x, "url") } else { t } }
+
+priv fn hits_text(hits: Vec<WebHit>) -> str {
+    if hits.is_empty() { return "No search results found. Please try a different query." }
+    std.text.join(["## [${x.title}](${x.url})${if x.published.is_empty() { "" } else { "\nPublished: ${x.published}" }}${if x.content.is_empty() { "" } else { "\n\n${x.content}" }}" for x in hits], "\n\n")
+}
+
+fn Hub.search_with(h: Hub, r: Run, x: Searcher, query: str) -> Vec<WebHit> needs { Io } fails { NoHits } {
+    let key = h.search_key(x)
+    let (url, headers, body) = search_request(x, key, query)
+    if x.id == "tinyfish" {
+        // It wants to be greeted first, and then told in which of its sessions this is.
+        let (head, _) = h.ask_searcher(r, url, headers, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"ocb\",\"version\":${ocb.quote(ocb.VERSION)}}}}")?
+        if head.get("mcp-session-id").is_empty() { fail NoHits {} }
+        headers.push("Mcp-Session-Id: ${head.get("mcp-session-id")}")
+        let _ = h.ask_searcher(r, url, headers, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")?
+    }
+    let (_, text) = h.ask_searcher(r, url, headers, body)?
+    hits_in(x.id, text) catch { NoHits { text: why, rest_ms } => fail NoHits { text: hide_key(why, key), rest_ms } }
+}
+
+fn Hub.run_websearch(h: Hub, r: Run, m: Saved, c: Asked, args: std.json.Value) -> Ended needs { Io, Parts } {
+    let .Some(query) = arg_text(args, "query") else { return wrong_argument(WEBSEARCH, if args.get_view("query").is_some() { "query: Expected string" } else { "query: Missing key" }, args) }
+    let nothing = "Unable to search the web for $query"
+    let choice = h.search_choice(r.place.root)
+    if choice.is_empty() {
+        if !h.settle_searcher(r, c) { return if h.slots[r.slot].stopped() { Ended.stopped(INTERRUPTED) } else { Ended.failed("unknown", nothing) } }
+        choice = h.search_choice(r.place.root)
+    }
+    if choice == "off" { return Ended.failed("unknown", nothing) }
+    let tried: Vec<str> = []
+    let last = NoHits {}
+    while true {
+        let picked: Option<Searcher> = if choice == "random" { h.any_searcher(r.sid, tried) } else { h.searchers_now().find({ x => x.id == choice }) }
+        let .Some(x) = picked else { break }
+        let metadata = "{\"provider\":\"${x.id}\"}"
+        h.progress(r, m.id, c.id, metadata)
+        let got: Result<Vec<WebHit>, NoHits> = try h.search_with(r, x, query)
+        if h.slots[r.slot].stopped() { return Ended.stopped(INTERRUPTED) }
+        if got is .Ok(hits) { return Ended { outcome: Outcome { text: fit_output(hits_text(hits), r.place.data, r.place.room), metadata } } }
+        if got is .Err(e) { last = NoHits { text: e.text.clone(), rest_ms: e.rest_ms } }
+        tried.push(x.id.clone())
+        if choice != "random" || last.rest_ms == 0 { return Ended { outcome: Outcome { text: if last.text.is_empty() { nothing } else { last.text.clone() }, metadata, failed: true } } }
+        let until = now_ms() + last.rest_ms
+        h.state.with { mut s => s.search.resting.push((x.id.clone(), until)) }
+    }
+    Ended.failed("tool.execution", if last.text.is_empty() { nothing } else { last.text.clone() })
+}

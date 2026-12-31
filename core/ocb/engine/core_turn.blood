@@ -1,0 +1,574 @@
+namespace engine
+
+// A session at work: deliver what was typed, ask the model, run its tools, and repeat.
+
+/// The most output to ask for, and the least worth asking for, as in OpenCode.
+priv const MAX_OUTPUT: u64 = 256_000
+priv const MIN_OUTPUT: u64 = 1_024
+
+/// A session while it works.
+pub struct Run {
+    pub sid: str
+    pub slot: u64
+    pub place: Place
+    /// The conversation since the last compaction.
+    pub messages: Vec<Saved> = []
+    /// What the whole session used.
+    pub used: Used = Used {}
+    /// The tokens of the last reply whose provider counted any: how full the context is, as far as is known.
+    pub counted: Tokens = Tokens {}
+    pub steps: u64 = 0
+    /// The system prompt, and the agent and model it was written for.
+    pub system: str = ""
+    pub head: u64 = 0
+    pub system_for: str = ""
+    /// What it was told at the beginning, since the compaction named first. `Hub.tell_changes` looks that up for each step.
+    pub first: Option<(str, Told)> = .None
+    /// The names of the tools that the last request offered.
+    pub offered: Vec<str> = []
+    /// Still to be said to the model: that its reply was cut off, or empty.
+    pub nudge: str = ""
+    /// How many replies in a row were empty or cut off.
+    pub short: u64 = 0
+}
+
+/// Why a turn ended early.
+@derive(Eq, Show)
+pub enum Halt {
+    Stopped
+    /// `more` has fields for the error in the event, as JSON.
+    Failed { kind: str, message: str, more: str = "" }
+}
+
+// --- The run ---
+
+/// The file that is locked while a session works, whichever copy of this program does it. It bears the
+/// session's name, so that nobody has to look through a folder for it.
+priv fn session_lock(data: str, sid: str) -> str { "$data/$LOCKS/s-${hash_of(sid)[..16]}.lock" }
+
+/// Whether another copy of this program works on a session. It would do here once more what it does there,
+/// because each copy has an engine of its own.
+pub fn Hub.works_elsewhere(h: Hub, sid: str) -> bool needs { std.sys.Fs } {
+    if h.state.with({ mut s => s.lives.any({ l => l.sid == sid }) }) { return false }
+    let fd = std.sys.Fs.open(session_lock(h.setup.place.data, sid), .ReadWrite) ?? return false
+    let got: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+    std.sys.Fs.close_quiet(move fd)
+    got.is_err()
+}
+
+@cold
+pub fn Hub.run_session(h: Hub, sid: str, slot: u64) needs { Io, Parts } {
+    let r = Run { sid: sid.clone(), slot, place: Place { root: "", home: h.setup.place.home.clone(), data: h.setup.place.data.clone() } }
+    while true {
+        let end = h.run_locked(mut r)
+        if h.finish(r, end) {
+            h.after_run(r, end)
+            return
+        }
+    }
+}
+
+/// Works on all there is, with the session locked for other copies of this program. The lock is let go of
+/// before the end is told: whoever hears of that may have more to do at once.
+fn Hub.run_locked(h: Hub, mut r: Run) -> Option<Halt> needs { Io, Parts } {
+    let file = session_lock(h.setup.place.data, r.sid)
+    make_log_dirs("${h.setup.place.data}/$LOCKS") ?? ()
+    let lock = lock_file(file)
+    defer { if move lock is .Some(fd) { remove_quiet(file); std.sys.Fs.close_quiet(move fd) } }
+    h.emit("session.execution.started", "", r.sid, "{\"sessionID\":${ocb.quote(r.sid)}}")
+    h.rest_aim(r.sid)
+    h.state.with { mut s => s.logins.resting.retain { x => x.0 != r.sid } }
+    let end: Option<Halt> = .None
+    try { h.work(mut r)? } catch { e => { h.keep_failure(mut r, e); end = .Some(e) } }
+    let (outcome, why) = match end { .None => ("succeeded", ""), .Some(.Stopped) => ("interrupted", ""), .Some(.Failed { message, .. }) => ("failed", message.clone()) }
+    if outcome == "interrupted" { let _ = h.drop_ahead(r.sid, true) }
+    h.run_over(mut r, outcome, why)
+    h.aim_after(r, outcome, why)
+    try { h.save_parked(mut r)? } catch { e => { end = .Some(e) } }
+    h.keep_report(r, end)
+    end
+}
+
+/// Saves why a turn failed with the conversation, so that it still shows when the session is opened
+/// again: on the last reply when that has no error of its own, or else on an empty one.
+fn Hub.keep_failure(h: Hub, mut r: Run, why: Halt) needs { Io, Parts } {
+    let .Failed { kind, message, .. } = why else { return }
+    if kind == "storage" || r.place.root.is_empty() { return }
+    let n = r.messages.len()
+    if n == 0 || r.messages[n - 1].kind != .Assistant {
+        let .Some(info) = h.info(r.sid) else { return }
+        r.messages.push(Saved { id: Parts.new_id("msg"), kind: .Assistant, agent: info.agent, provider: info.provider, model: info.model, created: now_ms(), completed: now_ms() })
+        n += 1
+    }
+    if !r.messages[n - 1].error.is_empty() { return }
+    r.messages[n - 1].error = message.clone()
+    // The turn failed already, and that is what the person is told.
+    h.save(r, r.messages[n - 1]) ?? ()
+}
+
+/// Reads the session. Everything before its last compaction is dropped at once, to save memory.
+fn Hub.open(h: Hub, mut r: Run) needs { Io, Parts } fails { Halt } {
+    if !r.place.root.is_empty() { return }
+    let .Some(s) = Parts.load(h.setup.place.data, r.sid) else { fail Halt.Failed { kind: "unknown", message: "Session not found: ${r.sid}" } }
+    // Without a project there would be no telling what is inside it.
+    if s.info.directory.is_empty() { fail Halt.Failed { kind: "unknown", message: "The session's file is damaged: it does not say which directory the session belongs to." } }
+    let data = h.setup.place.data.clone()
+    let left = h.state.with { mut state =>
+        note_info(mut state, s.info)
+        for l in mut state.lives { if l.sid == r.sid { l.aside.retain { x => !s.messages.any({ m => m.id == x.0 }) } } }
+        let coming = coming_prompts(state, r.sid)
+        [q.clone() for q in Parts.queued(data, r.sid) if !coming.contains(q.prompt.id)]
+    }
+    r.place.root = s.info.directory.clone()
+    r.place.room = h.small_for(r.place.root).room()
+    r.messages = std.mem.take(mut s.messages)
+    for m in r.messages {
+        r.used = r.used.plus(m.tokens, m.cost)
+        if m.tokens.total() > 0 && (m.kind != .Compaction || has_summary(m)) { r.counted = m.tokens }
+    }
+    r.used = r.used.all(s.more, s.less)
+    r.forget_old()
+    // Accepted before a crash, or by this program when it could not save them as delivered.
+    let waits: Vec<Item> = []
+    for q in left {
+        if !is_orphan(q) { continue }
+        if q.later { waits.push(.Prompt { said: q.prompt.clone(), later: true }) } else { h.deliver(mut r, q.prompt)? }
+    }
+    if waits.is_empty() { return }
+    // They have waited longer than anything that is new.
+    h.state.with { mut state => for l in mut state.lives { if l.sid == r.sid { waits.append_move(std.mem.take(mut l.queue)); l.queue = std.mem.take(mut waits) } } }
+}
+
+/// Whether no other program is about to deliver this prompt.
+priv fn is_orphan(q: Queued) -> bool needs { std.sys.Process } { q.pid == std.sys.Process.pid().to_u64() || is_ended(q.pid) }
+
+/// The IDs of the prompts that a session will still be given.
+priv fn coming_prompts(s: State, sid: str) -> Vec<str> {
+    let out = s.arriving.clone()
+    for l in s.lives {
+        if l.sid != sid { continue }
+        for list in [l.queue.view_of(), l.parked.view_of()] { for item in list { if item is .Prompt { said } { out.push(said.id.clone()) } } }
+    }
+    out
+}
+
+/// Keeps what the model still gets: from the last summary on, and none that failed.
+fn Run.forget_old(mut r: Run) {
+    r.messages.retain { m => m.kind != .Compaction || has_summary(m) }
+    let from: u64 = 0
+    for i in 0..r.messages.len() { if has_summary(r.messages[i]) { from = i } }
+    if from == 0 { return }
+    let kept = Vec.with_capacity<Saved>(r.messages.len() - from)
+    for m in move std.mem.take(mut r.messages) { if from > 0 { from -= 1 } else { kept.push(move m) } }
+    r.messages = kept
+}
+
+/// Goes on until the model is done and nothing is queued.
+fn Hub.work(h: Hub, mut r: Run) needs { Io, Parts } fails { Halt } {
+    h.open(mut r)?
+    let going = false
+    while true {
+        if h.slots[r.slot].stopped() { fail Halt.Stopped }
+        // Before anything new is delivered, so that what is typed comes after what has changed.
+        h.tell_changes(mut r, going)?
+        while h.next_item(r.sid, !going) is .Some(item) {
+            match item {
+                .Prompt { said, .. } => {
+                    let now = said.clone()
+                    h.before_prompt(r, mut now)
+                    h.deliver(mut r, now)?
+                    going = true
+                    r.steps = 0
+                },
+                .Compact { id } => {
+                    h.emit("session.inbox.delivered", r.place.root, r.sid, inbox_json(r.sid, id))
+                    h.compact(mut r, id, false)?
+                },
+            }
+        }
+        // Stopped while it delivered something: what came after that is for the next run.
+        if h.slots[r.slot].stopped() { fail Halt.Stopped }
+        // What it was given meanwhile is delivered first.
+        if !going { if h.goes_idle(mut r) { continue }; return }
+        r.steps += 1
+        going = h.step(mut r)?
+    }
+}
+
+/// What the session is given next. Nothing once it was stopped: what is typed after an interrupt
+/// waits for a run of its own. A prompt that waits for the end of the work is only given while it is `free`, one at a
+/// time, and after everything else.
+fn Hub.next_item(h: Hub, sid: str, free: bool) -> Option<Item> {
+    h.state.with { mut s =>
+        let .Some(i) = s.lives.find_index({ l => l.sid == sid && !h.slots[l.slot].stopped() }) else { return .None }
+        let at = s.lives[i].queue.find_index({ x => !x.waits() })
+        if at.is_none() && free && !s.lives[i].queue.is_empty() { at = .Some(0) }
+        let item = std.Vec.remove(mut s.lives[i].queue, at?) ?? return .None
+        // From here on nobody can take it back.
+        if item is .Prompt { said, .. } { s.arriving.push(said.id.clone()) }
+        .Some(item)
+    }
+}
+
+pub fn inbox_json(sid: str, id: str) -> str { "{\"sessionID\":${ocb.quote(sid)},\"inboxID\":${ocb.quote(id)}}" }
+
+/// Saves a prompt or a report and says that it is now part of the conversation.
+fn Hub.deliver(h: Hub, mut r: Run, said: Saved) needs { Io, Parts } fails { Halt } {
+    if !said.before.is_empty() {
+        let first = Saved { id: Parts.new_id("msg"), kind: .Report, text: said.before.clone(), created: now_ms() }
+        h.save(r, first)?
+        r.messages.push(first)
+    }
+    // Names the model it is for, so that thoughts of another one are left out.
+    let info = h.info(r.sid) ?? SessionInfo { id: r.sid.clone(), directory: r.place.root.clone() }
+    let m = Saved { agent: info.agent, provider: info.provider, model: info.model, variant: info.variant, created: now_ms(), before: "", ..said.clone() }
+    let saved: Result<(), Halt> = try h.save(r, m)
+    // It arrived, or it is on disk for the next run.
+    h.state.with { mut s => s.arriving.retain { a => a != said.id } }
+    saved?
+    r.messages.push(move m)
+    r.short = 0
+    h.emit("session.inbox.delivered", r.place.root, r.sid, inbox_json(r.sid, said.id))
+    h.touch(r)?
+}
+
+pub fn Hub.save(h: Hub, r: Run, m: Saved) needs { Io, Parts } fails { Halt } {
+    try { Parts.save_message(h.setup.place.data, r.sid, m)? } catch {
+        e => fail Halt.Failed { kind: "storage", message: "Could not save the session: ${io_text(e)}" },
+    }
+}
+
+/// Moves the session to the top of the list.
+fn Hub.touch(h: Hub, r: Run) needs { Io, Parts } fails { Halt } {
+    try { let _ = h.edit_info(r.sid, Edit {})? } catch {
+        e => fail Halt.Failed { kind: "storage", message: "Could not save the session: ${io_text(e)}" },
+    }
+}
+
+/// Keeps prompts that were queued when the person interrupted. The next prompt brings them along.
+fn Hub.save_parked(h: Hub, mut r: Run) needs { Io, Parts } fails { Halt } {
+    let items = h.state.with { mut s =>
+        for l in mut s.lives { if l.sid == r.sid { return std.mem.take(mut l.parked) } }
+        []
+    }
+    for item in items {
+        match item {
+            .Prompt { said, .. } => h.deliver(mut r, said)?,
+            .Compact { id } => h.emit("session.inbox.cancelled", r.place.root, r.sid, inbox_json(r.sid, id)),
+        }
+    }
+}
+
+/// Reports how a run ended. False when there is more to do. The event goes out under the lock, so
+/// that a prompt sent now starts its own run after it.
+fn Hub.finish(h: Hub, r: Run, end: Option<Halt>) -> bool needs { std.sys.Clock, Parts } {
+    let head = "{\"sessionID\":${ocb.quote(r.sid)}"
+    let last = match end {
+        .None => h.event("session.execution.succeeded", "", r.sid, "$head}"),
+        .Some(.Stopped) => h.event("session.execution.interrupted", "", r.sid, "$head,\"reason\":\"${if raised(h.quit) { "shutdown" } else { "user" }}\"}"),
+        .Some(.Failed { kind, message, more }) => { let error = error_json(kind, message); h.event("session.execution.failed", "", r.sid, "$head,\"error\":${error[..error.len() - 1]}$more}}") },
+    }
+    let left = h.state.with { mut s => h.leave(mut s, r, last, end.is_none()) }
+    if left == .Remains {
+        try { h.forget(r.sid)? } catch {
+            e => {
+                // It is still there, so it can be deleted again.
+                h.state.with { mut s => s.lives.retain({ l => l.sid != r.sid }) }
+                h.emit("session.execution.failed", "", r.sid, "$head,\"error\":${error_json("storage", "Could not delete the session: ${io_text(e)}")}}")
+            },
+        }
+    }
+    left != .Work
+}
+
+/// Takes the run off the list of working sessions, unless something is left for it. After one that did not end `well`,
+/// prompts that wait for the end of the work go on waiting, on disk, for whatever starts the next run.
+fn Hub.leave(h: Hub, mut s: State, r: Run, last: Out, well: bool) -> Left {
+    for i in 0..s.lives.len() {
+        if s.lives[i].sid != r.sid { continue }
+        if !s.lives[i].parked.is_empty() { return .Work }
+        h.put(last.clone())
+        if s.lives[i].gone { h.pass_on(mut s, r.sid); return .Remains }
+        // A session that could not even be read is not tried again for what is queued.
+        if !s.lives[i].queue.any({ x => well || !x.waits() }) || r.place.root.is_empty() {
+            let _ = std.Vec.remove(mut s.lives, i) ?? return .Nothing
+            h.pass_on(mut s, r.sid)
+            return .Nothing
+        }
+        // Sent after the interrupt, or behind a step that failed.
+        h.slots[r.slot].set(false)
+        return .Work
+    }
+    .Nothing
+}
+
+/// What a finished run leaves: prompts to work on, or a session to delete.
+@derive(Copy, Eq)
+priv enum Left { Nothing, Work, Remains }
+
+// --- A step ---
+
+/// Tokens as OpenCode guesses them, with its margin for text that has more of them than most.
+priv fn guessed(bytes: u64) -> u64 { bytes * 115 / 400 }
+
+/// The size of the conversation: the tokens that the provider counted at the last reply, and the bytes of what came
+/// after it. The count is 0 when there is none since the last compaction.
+fn Run.size(r: Run) -> (u64, u64) {
+    let counted: u64 = 0
+    let bytes: u64 = 0
+    for m in r.messages {
+        if m.kind == .Compaction || m.tokens.total() > 0 { bytes = 0 }
+        if m.kind == .Compaction { counted = 0 } else if m.tokens.total() > 0 { counted = m.tokens.total() }
+        if m.kind != .Assistant { bytes += m.text.len() }
+        for f in m.files { bytes += f.weight() }
+        for p in m.pieces {
+            // A call's result is sent after the reply it was counted with.
+            if p is .Tool { args, text, error, files, .. } {
+                bytes += text.len() + error.len() + if m.tokens.total() == 0 { args.len() } else { 0 }
+                for f in files { bytes += f.weight() }
+            }
+            if p is .Text { text } { if m.tokens.total() == 0 || m.kind == .Compaction { bytes += text.len() } }
+        }
+    }
+    (counted, bytes)
+}
+
+/// How much output to ask for. Many providers refuse a request whose input and output together
+/// could pass the context, so it is never more than the room that is left.
+priv fn output_room(m: ModelInfo, input: u64) -> u64 {
+    if m.output == 0 { return 0 }
+    let most = std.num.min(m.output, MAX_OUTPUT)
+    if m.context == 0 { return most }
+    // One percent stays free: providers count a little more than is sent.
+    let room = minus_or_zero(m.context - m.context / 100, input)
+    std.num.min(most, std.num.max(room, MIN_OUTPUT))
+}
+
+/// Waits for the lists of models that are being loaded: the first of them may be the one to use.
+fn Hub.await_models(h: Hub, r: Run) {
+    while h.state.with({ mut s => s.models.is_empty() && !s.loading.is_empty() }) && !h.slots[r.slot].stopped() {
+        h.slots[r.slot].wait(50)
+    }
+}
+
+/// How long a turn waits for what is known about its model, such as how much it can write.
+priv const LIST_WAIT_NS: u64 = 3_000_000_000
+
+/// Waits for the list of a provider's models while it is being loaded. It is not used for long without
+/// one, unless only the list says where the provider is and which key it takes.
+fn Hub.await_list(h: Hub, r: Run, provider: str, model: str) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + LIST_WAIT_NS
+    while !h.slots[r.slot].stopped() {
+        let (waits, must) = h.state.with { mut s =>
+            let must = s.providers.any({ p => p.id == provider && p.more.own && p.base.is_empty() })
+            (s.loading.contains(provider) && !s.models.any({ m => m.provider == provider && m.id == model }), must)
+        }
+        if !waits || (!must && std.sys.Clock.now() > until) { return }
+        h.nap(r.slot, 20)
+    }
+}
+
+/// The session's model and its provider. A session without one gets the usual model for good.
+pub fn Hub.engaged(h: Hub, r: Run) -> (SessionInfo, Provider) needs { Io, Parts } fails { Halt } {
+    let .Some(info) = h.info(r.sid) else { fail Halt.Failed { kind: "unknown", message: "Session not found: ${r.sid}" } }
+    if info.model.is_empty() {
+        h.await_models(r)
+        let .Some((provider, model)) = h.usual_model() else {
+            fail Halt.Failed { kind: "provider.no-route", message: "No model is selected. Connect a provider, then choose a model." }
+        }
+        info.provider = provider.clone()
+        info.model = model.clone()
+        try { let _ = h.edit_info(r.sid, Edit { provider: provider.clone(), model: model.clone() })? } catch { e => fail Halt.Failed { kind: "storage", message: "Could not save the session: ${io_text(e)}" } }
+    }
+    h.await_list(r, info.provider, info.model)
+    let .Some(p) = h.provider(info.provider) else {
+        fail Halt.Failed { kind: "provider.no-route", message: "Unknown provider: ${info.provider}" }
+    }
+    h.check_agent(r, info.agent)?
+    if p.key.is_empty() { fail Halt.Failed { kind: "provider.auth", message: "${p.name} is not connected. Add a key for it${if p.env.is_empty() { "" } else { ", here or in ${std.text.join(p.env, " or ")}" }}, or choose another model." } }
+    let signed_in = h.with_login(p, h.slots[r.slot].stop) catch { ModelError { message, .. } => {
+        h.check_account(p)
+        fail Halt.Failed { kind: "provider.auth", message }
+    } }
+    (info, h.fitted(signed_in, info.model, info.variant))
+}
+
+/// What to send: the system prompt, the tools, and the conversation with `extra` said last.
+pub fn Hub.model_call(h: Hub, mut r: Run, info: SessionInfo, extra: str) -> ModelCall needs { Io, Parts } {
+    let tools = h.tools_of(r.place.root, info)
+    h.fit_tools(r, info, mut tools)
+    let ours: Option<Profile> = if h.setup.helm is .Some(helm) { helm.profile(r.sid) } else { .None }
+    if ours is .Some(x) { tools = x.tools.clone(); r.system = x.system.clone(); r.head = x.system.len(); r.system_for = "${info.agent} ${info.provider} ${info.model}" }
+    r.offered = [t.name.clone() for t in tools]
+    let model = h.model(info.provider, info.model)
+    let who = "${info.agent} ${info.provider} ${info.model}"
+    if r.system.is_empty() || r.system_for != who {
+        let at = h.look_about(r, info)
+        let prompt = h.agent_prompt(r.place.root, info.agent, system_prompt(tools, h.agent_words(r, info), at, model, h.words_for(r, info)))
+        r.system = prompt.whole()
+        r.head = prompt.head.len()
+        r.system_for = who
+    }
+    // Thoughts go back only to the model that had them, which `to_turns` knows by the last message
+    // that names one. After a switch in the middle of a turn, that is an empty one.
+    let n = r.messages.len()
+    r.messages.push(Saved { id: "", kind: .User, provider: info.provider.clone(), model: info.model.clone() })
+    let turns = Parts.turns(r.messages)
+    r.messages.truncate(n)
+    let m = model
+    ready_files(mut turns, m, r.place.data)
+    if !extra.is_empty() {
+        turns.push(Turn { who: .User, blocks: [.Text { text: extra.clone() }] })
+    }
+    let (counted, more) = r.size()
+    let before = if counted == 0 { r.system.len() + SCHEMA_BYTES * tools.len() } else { 0 }
+    let max_output = output_room(m, counted + guessed(more + before + extra.len()))
+    let call = ModelCall { model: info.model.clone(), system: h.with_server_advice(r.system, tools), head: r.head, turns, tools, max_output, data: r.place.data.clone(), variant: info.variant.clone(), session: info.affinity() }
+    h.before_request(r, info, mut call)
+    call
+}
+
+/// About what a tool's description and schema take in a request.
+priv const SCHEMA_BYTES: u64 = 1_200
+
+/// One reply of the model and the tools it asks for. Whether the model wants to go on.
+fn Hub.step(h: Hub, mut r: Run) -> bool needs { Io, Parts } fails { Halt } {
+    h.stir_aims(r.sid)
+    let (info, p) = h.engaged(r)?
+    h.await_servers(r)
+    h.turn_tools()
+    let small = h.small_for(r.place.root)
+    if small.compact_auto && h.is_full(r, info, small.buffer) { h.compact(mut r, "", false)? }
+    h.remind_of_aim(mut r)?
+    h.write_ahead(mut r, info, p)
+    // Only an agent whose settings say so has a limit.
+    let most = h.most_steps(r.place.root, info.agent)
+    let last = most > 0 && r.steps >= most
+    let nudge = if last { LAST_STEP.clone() } else { "" }
+    let (m, calls) = h.whole_reply(mut r, info, p, nudge) catch { e => {
+        h.check_account(p)
+        fail e
+    } }
+    h.guard_account(p)
+    m.streamed = now_ms()
+    h.emit("session.step.streamed", r.place.root, r.sid, step_json(r.sid, m.id, ""))
+    if m.finish == .Filtered {
+        let why = "The provider's safety filter stopped this reply."
+        h.give_up(mut r, mut m, p, calls, "provider.content-filter", why)?
+        fail Halt.Failed { kind: "provider.content-filter", message: why }
+    }
+    if !calls.is_empty() {
+        // Saved before the tools run, so that a crash does not hide what was being done.
+        h.save(r, m)?
+        h.run_calls(mut r, mut m, p, calls, last)?
+    }
+    h.step_ended(mut r, mut m, p)?
+    if !calls.is_empty() { r.short = 0 }
+    let more = if calls.is_empty() { r.goes_on(m, last)? } else { !last }
+    if !r.nudge.is_empty() {
+        let said = std.mem.take(mut r.nudge)
+        let _ = h.add_report(mut r, "", said, "", [])?
+    }
+    // The session is about to rest, which is time enough to write one.
+    if !more { h.write_ahead(mut r, info, p) }
+    more
+}
+
+/// Whether a reply without calls has to be followed by another: one that was cut off or says
+/// nothing is, twice in a row, with a word about what was wrong with it.
+fn Run.goes_on(mut r: Run, m: Saved, last: bool) -> bool fails { Halt } {
+    let cut = m.finish == .Length
+    if !cut && says_something(m) {
+        r.short = 0
+        return false
+    }
+    if last || r.short >= MAX_NUDGES {
+        if cut { fail Halt.Failed { kind: "output-limit", message: "Response still truncated after two output token limit continuations" } }
+        fail Halt.Failed { kind: "empty-response", message: "Response remained empty after two continuations" }
+    }
+    r.short += 1
+    r.nudge = if cut { AFTER_CUT } else { AFTER_NOTHING }
+    true
+}
+
+priv fn says_something(m: Saved) -> bool {
+    for p in m.pieces { if p is .Text { text } { if !text.trim().is_empty() { return true } } }
+    false
+}
+
+/// Puts a summary in the place of a conversation the provider found too long. False when that failed, or when only the
+/// person does so.
+fn Hub.shortened(h: Hub, mut r: Run) -> bool needs { Io, Parts } {
+    if !h.small_for(r.place.root).compact_auto { return false }
+    let done = true
+    // What went wrong was told, and the turn fails with what the provider said first.
+    try { h.compact(mut r, "", true)? } catch { Halt.Stopped | Halt.Failed { .. } => { done = false } }
+    done
+}
+
+priv fn words_of(p: Piece) -> str { if p is .Text { text } { text.clone() } else { "" } }
+
+/// The start of every event about a step.
+priv fn step_json(sid: str, message: str, rest: str) -> str {
+    let more = if rest.is_empty() { "" } else { ",$rest" }
+    "{\"sessionID\":${ocb.quote(sid)},\"assistantMessageID\":${ocb.quote(message)}$more}"
+}
+
+fn Hub.step_started(h: Hub, r: Run, m: Saved) needs { std.sys.Clock, Parts } {
+    let model = "{\"id\":${ocb.quote(m.model)},\"providerID\":${ocb.quote(m.provider)},\"variant\":${ocb.quote(if m.variant.is_empty() { "default" } else { m.variant })}}"
+    h.emit("session.step.started", r.place.root, r.sid, step_json(r.sid, m.id, "\"agent\":${ocb.quote(m.agent)},\"model\":$model,\"started\":${m.created}"))
+}
+
+fn Hub.step_ended(h: Hub, mut r: Run, mut m: Saved, p: Provider) needs { Io, Parts } fails { Halt } {
+    m.completed = now_ms()
+    h.price(p, mut m)
+    h.step_over(mut r, mut m)
+    h.save(r, m)?
+    r.used = r.used.plus(m.tokens, m.cost)
+    // The screen shows these as the size of the context. A provider that counted nothing this time
+    // has not emptied it, and the saved message leaves the number out for the same reason.
+    if m.tokens.total() > 0 { r.counted = m.tokens }
+    let finish = finish_name(m.finish)
+    h.emit("session.step.ended", r.place.root, r.sid, step_json(r.sid, m.id, "\"finish\":\"$finish\",\"tokens\":${tokens_json(r.counted)},\"cost\":${ocb.money_json(m.cost)}${trees_json(m)}"))
+    h.tell_used(r)
+    r.messages.push(m.clone())
+    h.touch(r)?
+}
+
+/// Tells what the session used so far.
+pub fn Hub.tell_used(h: Hub, r: Run) needs { std.sys.Clock, Parts } {
+    let cost = r.used.cost
+    h.state.with { mut s => for l in s.lives { if l.sid == r.sid { for x in l.aside { cost += x.1 } } } }
+    h.emit("session.usage.updated", "", r.sid, "{\"sessionID\":${ocb.quote(r.sid)},\"cost\":${ocb.money_json(cost)},\"tokens\":${tokens_json(r.used.tokens)}}")
+}
+
+/// What a step did to files, for the event that ends it.
+priv fn trees_json(m: Saved) -> str { if m.tree_after.is_empty() { "" } else { ",\"snapshot\":${ocb.quote(m.tree_after)},\"files\":${list_json(m.changed)}" } }
+
+/// Ends a step that failed or was interrupted: calls that never finished say so, and what there is
+/// is saved, so that the session can go on.
+fn Hub.give_up(h: Hub, mut r: Run, mut m: Saved, p: Provider, calls: Vec<Asked>, kind: str, why: str) needs { Io, Parts } fails { Halt } {
+    for c in calls {
+        if m.pieces[c.at] is .Tool { state, .. } { if state != .Running { continue } }
+        h.call_ended(r, mut m, c, Ended { outcome: Outcome { text: INTERRUPTED, failed: true }, kind: "aborted" })
+    }
+    m.error = why.clone()
+    m.completed = now_ms()
+    let more = if m.finish == .Filtered { ",\"finish\":\"content-filter\"" } else { "" }
+    if m.tokens.total() > 0 {
+        r.counted = m.tokens
+        h.price(p, mut m)
+        more.push(",\"cost\":${ocb.money_json(m.cost)},\"tokens\":${tokens_json(m.tokens)}")
+    }
+    h.step_over(mut r, mut m)
+    more.push(trees_json(m))
+    h.emit("session.step.failed", r.place.root, r.sid, step_json(r.sid, m.id, "\"error\":${error_json(kind, why)}$more"))
+    r.used = r.used.plus(m.tokens, m.cost)
+    if m.cost > 0 { h.tell_used(r) }
+    r.messages.push(m.clone())
+    h.save(r, m)?
+}
+
+// --- Listening to the model ---
+
+// --- Running the tools ---

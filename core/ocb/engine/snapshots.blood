@@ -1,0 +1,258 @@
+namespace engine
+
+// What the files of a project were before a step and after it, so that prompts can be undone: see `undo.blood`.
+// `trees.blood` keeps them.
+
+/// The snapshots for a folder that sessions work in, or why there are none.
+pub fn Hub.trees(h: Hub, root: str) -> Result<Trees, str> needs { Io } {
+    if !h.small_for(root).snapshots { return .Err("the setting `snapshots` is off") }
+    trees_for(root, h.setup.place.home, h.setup.place.data, git_env(h.setup.env))
+}
+
+/// What git gets beside the environment it has. Tests and scripts keep it from everybody's settings with some of these,
+/// and so do some people.
+priv fn git_env(env: std.sys.EnvMap) -> Vec<str> {
+    let out = whole_path(env)
+    for name in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"] { if env.get(name) is .Some(x) { out.push("$name=$x") } }
+    out
+}
+
+/// Whether a call of this tool can change files. Of what others brought nobody knows.
+priv fn may_change(name: str) -> bool { !(name is "question" | "skill" | "todowrite" | "read" | "glob" | "grep" | "list" | "webfetch" | "websearch") }
+
+fn Saved.may_change(m: Saved) -> bool { m.pieces.any({ p => if p is .Tool { name, .. } { may_change(name) } else { false } }) }
+
+/// Called before the first call of a step that may change files. Notes in `m.tree_before` how they are.
+pub fn Hub.before_changes(h: Hub, mut r: Run, mut m: Saved) needs { Io, Parts } {
+    if m.tree_before.is_empty() && m.may_change() { h.first_tree(r, mut m) }
+}
+
+// What follows is kept out of the way of steps that change nothing: a large frame costs memory in every one.
+
+@cold
+fn Hub.first_tree(h: Hub, r: Run, mut m: Saved) needs { Io, Parts } {
+    let .Ok(s) = h.trees(r.place.root) else { return }
+    m.tree_before = s.begin() ?? return
+    // When the program is killed while a tool works, an undo has to know that something may have changed.
+    h.save(r, m) ?? ()
+}
+
+/// Called when a step is over, before it is saved: also one that failed or was stopped.
+pub fn Hub.step_over(h: Hub, mut r: Run, mut m: Saved) needs { Io, Parts } {
+    if !m.tree_before.is_empty() { h.second_tree(r, mut m) }
+}
+
+@cold
+fn Hub.second_tree(h: Hub, r: Run, mut m: Saved) needs { Io, Parts } {
+    let .Ok(s) = h.trees(r.place.root) else { return }
+    let after = s.take() ?? return
+    let own = m.own_paths(s, r.place)
+    let root = h.root_of(r.sid)
+    if own is .Some(names) { own = .Some(s.with_kids(names, m, root)) }
+    m.changed = s.changed_by(m, own, after) ?? return
+    m.tree_after = after
+    if m.changed.is_empty() { return }
+    s.note_touched(Touched { from: m.created, to: now_ms(), step: m.id.clone(), root, session: r.sid.clone(), exact: own.is_some(), paths: m.changed.clone() })
+}
+
+/// Called when a run has ended, before that is told. `outcome` is `succeeded`, `failed` or `interrupted`. A
+/// `Saved` of the kind `Idle` can keep it.
+pub fn Hub.run_over(h: Hub, mut r: Run, outcome: str, why: str) needs { Io } {
+    if !r.place.root.is_empty() && r.messages.any({ m => !m.tree_after.is_empty() && !m.changed.is_empty() }) { h.pack_trees(r) }
+}
+
+@cold
+fn Hub.pack_trees(h: Hub, r: Run) needs { Io } { if h.trees(r.place.root) is .Ok(s) { s.pack() } }
+
+/// The session that a person started, of which this one is a subagent.
+fn Hub.root_of(h: Hub, sid: str) -> str needs { Parts } {
+    let at = sid.clone()
+    for _ in 0..32 {
+        let .Some(i) = h.info(at) else { break }
+        if i.parent.is_empty() { break }
+        at = i.parent.clone()
+    }
+    at
+}
+
+/// The same before a step, with a mark: files made from here on have a higher number on the disk than it.
+pub fn Trees.begin(s: Trees) -> str needs { Io } fails { GitFault } {
+    let tree = s.take()?
+    remove_quiet(s.mark())
+    std.sys.Fs.write(s.mark(), []) ?? ()
+    tree
+}
+
+fn Trees.mark(s: Trees) -> str { "${s.dir}/began" }
+
+/// A tree of the files as they are now.
+pub fn Trees.take(s: Trees) -> str needs { Io } fails { GitFault } {
+    let held = s.hold()?
+    defer std.sys.Fs.close_quiet(move held)
+    s.capture()?
+}
+
+// --- Whose change it was ---
+
+/// The files that a step's calls name, when they can change no others: below the worktree, as they were written and
+/// as they are on the disk. `None` when it ran something that can change any.
+fn Saved.own_paths(m: Saved, s: Trees, place: Place) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for p in m.pieces {
+        let .Tool { name, args, .. } = p else { continue }
+        if !may_change(name) { continue }
+        let v = std.json.Value.parse(args) ?? std.json.Value.Null
+        let asked: Vec<str> = match name {
+            "write" | "edit" => [ocb.text_at(v, "path")],
+            "patch" => patch_files(ocb.text_at(v, "patchText")),
+            // What that changes, it notes itself: see `with_kids`.
+            "subagent" => [],
+            _ => return .None,
+        }
+        for a in asked { if !a.is_empty() { out.append_move(s.names_of(a, place)) } }
+    }
+    .Some(out)
+}
+
+/// The files that a step can have changed, together with those that its subagents changed meanwhile.
+fn Trees.with_kids(s: Trees, names: Vec<str>, m: Saved, root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = names.clone()
+    if m.pieces.any({ p => if p is .Tool { name, .. } { name == "subagent" } else { false } }) {
+        for t in s.touched_since(m.created) { if t.root == root && t.step != m.id { out.append_cloned(t.paths) } }
+    }
+    out
+}
+
+/// What a path that a tool was given can be called below the worktree.
+fn Trees.names_of(s: Trees, asked: str, place: Place) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let full = std.path.normalize(if asked.starts_with("/") { asked.clone() } else if asked.starts_with("~/") { "${place.home}${asked[1..]}" } else { "${place.root}/$asked" })
+    let at: Result<ToolPath, std.sys.IoError> = try locate_path(asked, place)
+    // The folder may be written with links in it that the file itself is not behind.
+    let near = "${std.sys.Fs.resolve(folder_of(full)) ?? folder_of(full)}/${leaf_of(full)}"
+    for p in [full, near, if at is .Ok(t) { t.real.clone() } else { "" }] {
+        // Also when the folders above it are written in another way than they are here.
+        if !p.is_empty() && part_below(p, s.top) is .Some(name) && !name.is_empty() && !out.contains(name) { out.push(name) }
+    }
+    out
+}
+
+/// What a step changed, from its trees: only what is certain. `own` are the only files it can have changed.
+fn Trees.changed_by(s: Trees, m: Saved, own: Option<Vec<str>>, after: str) -> Vec<str> needs { Io } fails { GitFault } {
+    let all = s.changes(m.tree_before, after)?
+    // The store is shared with sessions in other folders of the worktree.
+    if !s.scope.is_empty() { all.retain { c => s.is_in_scope(c.path) } }
+    // Somebody else changed those meanwhile.
+    if own is .Some(names) {
+        let known = [one_name(n) for n in names]
+        all.retain { c => known.contains(one_name(c.path)) }
+    }
+    if all.is_empty() { return [] }
+    // Left out of the tree now, but still there.
+    all.retain { c => !(c.now.is_none() && s.has_file(c.path)) }
+    let large = s.large()
+    all.retain { c => !(c.was.is_none() && large.contains(c.path)) }
+    // Files also come up that were there all the time: with other rules of what to ignore, once somebody may read them,
+    // or from a place that is not looked at. What has the content of a file that went was that one.
+    let came = s.unsure_of([c.path.clone() for c in all if c.was.is_none()])
+    if !came.is_empty() {
+        let old = s.older_than(came, m.created)
+        let went = [c.was.id.clone() for c in all if c.now.is_none()]
+        all.retain { c => !(c.was.is_none() && old.contains(c.path)) || went.contains(c.now.id) }
+    }
+    [c.path.clone() for c in all]
+}
+
+/// Those of these that are not certain to be new. The system of the Mac gives each new file a higher number than all
+/// before it, whatever times an archive or a copy gives it.
+priv fn Trees.unsure_of(s: Trees, paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    if paths.is_empty() || !(std.os.target() is .MacOs) { return paths.clone() }
+    let mark = std.sys.Fs.lstat(s.mark()) ?? return paths.clone()
+    [p.clone() for p in paths if !(s.seen(p) is .Some(st) && st.dev == mark.dev && st.inode > mark.inode)]
+}
+
+/// Those that were made before a time in milliseconds, or of which that cannot be told.
+fn Trees.older_than(s: Trees, paths: Vec<str>, time: u64) -> Set<str> needs { Io } {
+    let out: Set<str> = Set.new()
+    for p in paths { let _ = out.insert(p.clone()) }
+    let head: Vec<str> = if std.os.target() is .MacOs { ["-f", "%FB %N"] } else { ["-c", "%.9W %n"] }
+    let from: u64 = 0
+    while from < paths.len() {
+        let to = std.num.min(from + 500, paths.len())
+        let cmd = std.sys.command("/usr/bin/stat")
+        cmd.args = head.clone()
+        for i in from..to { cmd.args.push("${s.top}/${paths[i]}") }
+        let done: Result<std.sys.BytesOutput, std.sys.IoError> = try std.sys.run_bytes(cmd, 10_000_000)
+        if done is .Ok(o) {
+            for line in std.text.from_utf8_lossy(o.stdout.view_of()).split("\n") {
+                let at = line.find(" ") ?? continue
+                // Seconds, a point and nine digits.
+                let dot = line.find(".") ?? continue
+                if dot + 4 > at { continue }
+                let born = (std.text.parse_u64(line[..dot]) ?? continue) * 1000 + (std.text.parse_u64(line[dot + 1..dot + 4]) ?? continue)
+                if born >= time && line.len() > at + s.top.len() + 2 { let _ = out.remove(line[at + s.top.len() + 2..].clone()) }
+            }
+        }
+        from = to
+    }
+    out
+}
+
+/// Whether there is something at a path that is no folder.
+pub fn Trees.has_file(s: Trees, path: str) -> bool needs { std.sys.Fs } { if s.seen(path) is .Some(st) { !(st.kind is .Dir) } else { false } }
+
+// --- Who changed what, over all sessions ---
+
+/// The files that a step or an undo changed, and when. Kept beside the trees, for all sessions in the worktree.
+@derive(Eq, Show, std.Json)
+pub struct Touched {
+    pub from: u64
+    pub to: u64
+    /// The message of the step. Empty for an undo.
+    pub step: str = ""
+    /// The session, and the one that a person started when it is a subagent's.
+    pub root: str = ""
+    pub session: str = ""
+    /// Whether it can have changed nothing else. Otherwise somebody else may have changed some of these.
+    pub exact: bool = false
+    pub paths: Vec<str> = []
+}
+
+/// Beyond this the older half goes.
+priv const MOST_TOUCHED: u64 = 1_000_000
+
+pub fn Trees.note_touched(s: Trees, t: Touched) needs { std.sys.Fs } { s.add_touched("${std.json.encode(t)}\n") ?? () }
+
+fn Trees.add_touched(s: Trees, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${s.dir}/touched.jsonl"
+    let fd = open_log_locked(path, true)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let at = end_of_log(fd, std.sys.Fs.size(fd)?)?
+    let _ = std.sys.Fs.write_at(fd, at, line)?
+    if at < MOST_TOUCHED { return }
+    let all = std.sys.Fs.read_exact_at(fd, at / 2, at + line.len() - at / 2)?
+    let end = std.bytes.find_byte(all, 0, all.len(), '\n')
+    std.sys.Fs.write_atomic(path, all[std.num.min(end + 1, all.len())..all.len()])?
+}
+
+/// Notes what a command that a person ran changed since `tree`, for the steps that worked at the same time.
+@cold
+pub fn Trees.note_command(s: Trees, tree: str, sid: str, from: u64, to: u64) needs { Io } {
+    let after = s.take() ?? return
+    let found = s.changes(tree, after) ?? return
+    if !found.is_empty() { s.note_touched(Touched { from, to, root: OWN_COMMAND.clone(), session: sid.clone(), paths: [c.path.clone() for c in found] }) }
+}
+
+/// Stands for the session where a person's own command changed something.
+pub const OWN_COMMAND: str = "command"
+
+/// What was noted since a time.
+pub fn Trees.touched_since(s: Trees, time: u64) -> Vec<Touched> needs { std.sys.Fs } {
+    let out: Vec<Touched> = []
+    let all = std.sys.Fs.read("${s.dir}/touched.jsonl") ?? return out
+    for r in line_ranges(all) {
+        let t: Option<Touched> = try std.json.decode_bytes<Touched>(all[r.0..r.1])
+        if t is .Some(x) && x.to >= time { out.push(x.clone()) }
+    }
+    out
+}
