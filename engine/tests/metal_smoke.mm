@@ -7,9 +7,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 static id<MTLDevice> dev; static id<MTLLibrary> lib; static id<MTLCommandQueue> queue;
@@ -37,9 +39,36 @@ static bool run(const std::vector<Step> & steps) {
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     [cb addCompletedHandler:^(id<MTLCommandBuffer>) { dispatch_semaphore_signal(done); }];
     [cb commit];
-    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC)) != 0) { printf("SKIP  this graphics device (%s) does not finish its work\n", dev.name.UTF8String); exit(0); }
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC)) != 0) {
+        const bool virt = strstr(dev.name.UTF8String, "Paravirtual") != nullptr; // the test machines of GitHub
+        printf("%s  this graphics device (%s) does not finish its work\n", virt ? "SKIP" : "FAIL", dev.name.UTF8String);
+        exit(virt ? 77 : 1);
+    }
     if (cb.status == MTLCommandBufferStatusError) { printf("FAIL  command buffer: %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
     return true;
+}
+
+// The exact mode of the engine keeps one command buffer open for a whole token and lets it wait for the SSD at every layer.
+// macOS ends a command buffer that hangs for 5 s: does it add up the waits? 20 waits of 0.4 s are 8 s.
+static void many_waits() {
+    id<MTLSharedEvent> go = [dev newSharedEvent], done = [dev newSharedEvent];
+    go.signaledValue = 0; done.signaledValue = 0;
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    for (uint64_t i = 1; i <= 20; ++i) { [cb encodeSignalEvent:go value:i]; [cb encodeWaitForEvent:done value:i]; }
+    [cb commit];
+    bool reached = true;
+    for (uint64_t i = 1; i <= 20 && reached; ++i) {
+        for (int t = 0; go.signaledValue < i && t < 5000; ++t) usleep(1000);
+        reached = go.signaledValue >= i;
+        usleep(400000);
+        done.signaledValue = i;
+    }
+    done.signaledValue = 20;
+    if (!reached && strstr(dev.name.UTF8String, "Paravirtual") != nullptr) { printf("SKIP  this graphics device (%s) does not finish its work\n", dev.name.UTF8String); exit(77); }
+    if (!reached) { printf("FAIL  a command buffer with 20 waits of 0.4 s was stopped: %s\n", cb.error ? cb.error.localizedDescription.UTF8String : "no reason given"); exit(1); }
+    [cb waitUntilCompleted];
+    if (cb.status == MTLCommandBufferStatusError) { printf("FAIL  20 waits of 0.4 s: %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
+    printf("PASS  one command buffer may wait 20 times 0.4 s\n");
 }
 
 int main(int argc, char ** argv) { @autoreleasepool {
@@ -95,5 +124,6 @@ int main(int argc, char ** argv) { @autoreleasepool {
             worst = std::max(worst, std::fabs(want - ((float *) out.contents)[t * (T / 4) + b])); size = std::max(size, want); }
         const bool good = worst < 0.02 * size; ok = ok && good; printf("%s  block scores against a plain calculation (largest difference %.2g of %.2g)\n", good ? "PASS" : "FAIL", worst, size);
     }
+    many_waits();
     printf(ok ? "All checks passed\n" : "FAILED\n"); return ok ? 0 : 1;
 } }

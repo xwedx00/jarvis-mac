@@ -491,6 +491,19 @@ private:
             iovec v[32 * 4];
             const auto [first, count] = runs[(size_t) j];
             for (int i = 0; i < count; ++i) iov_of(l, bs[(size_t) (first + i)].second, v + 4 * i);
+            if (!write) { // macOS reads small unaligned pieces page by page past its cache: take the run in whole pages, then copy
+                static constexpr size_t PAGE = 16384;
+                const size_t from = (size_t) kv_off(il, bs[(size_t) first].first), len = (size_t) count * rec;
+                const size_t a = from & ~(PAGE - 1), b = (from + len + PAGE - 1) & ~(PAGE - 1);
+                thread_local std::unique_ptr<uint8_t[]> raw;
+                thread_local size_t room = 0;
+                if (room < b - a) { raw.reset(new uint8_t[b - a + PAGE]); room = b - a; }
+                uint8_t * buf = (uint8_t *) (((uintptr_t) raw.get() + PAGE - 1) & ~(uintptr_t) (PAGE - 1));
+                if (!read_pages(buf, b - a, (off_t) a, from + len - a)) { ok = false; return; }
+                const uint8_t * p = buf + (from - a);
+                for (int i = 0; i < 4 * count; ++i) { memcpy(v[i].iov_base, p, v[i].iov_len); p += v[i].iov_len; }
+                return;
+            }
             if (!io_vec(write, v, 4 * count, kv_off(il, bs[(size_t) first].first))) ok = false;
         });
         if (write) { st.write_blocks += bs.size(); st.write_calls += runs.size(); }
@@ -558,6 +571,17 @@ private:
             const size_t n = v.iov_len;
             if (!io_vec(write, &v, 1, off)) return false;
             p += n; off += (off_t) n; len -= n;
+        }
+        return true;
+    }
+    // Whole pages; the file may end inside the last one, but not before `need` bytes.
+    bool read_pages(uint8_t * p, size_t len, off_t off, size_t need) {
+        if (test_fail_reads.load() > 0 && test_fail_reads.fetch_sub(1) > 0) { io_errno = EIO; return false; }
+        for (size_t at = 0; at < need;) {
+            const ssize_t got = pread(live->fd, p + at, len - at, off + (off_t) at);
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) { io_errno = got == 0 ? EIO : errno; return false; }
+            at += (size_t) got;
         }
         return true;
     }

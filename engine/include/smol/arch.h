@@ -22,6 +22,8 @@ public:
     virtual bool idle_step() { return false; }
     virtual void set_rest_hook(std::function<void()> /*fn*/) {}
     virtual bool exact_routing() const { return false; }
+    virtual void set_quiet(bool /*on*/) {}
+    virtual bool gpu_lost() const { return false; }
     virtual bool save_session(const std::string & /*base*/, std::string & err) { err = "not supported by this backend"; return false; }
     virtual bool load_session(const std::string & /*base*/, std::string & err) { err = "not supported by this backend"; return false; }
     virtual const std::vector<int32_t> & history() const { static const std::vector<int32_t> none; return none; }

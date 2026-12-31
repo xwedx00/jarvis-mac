@@ -198,7 +198,7 @@ public:
     std::thread pf_thread;
     std::mutex pf_mu;
     std::condition_variable pf_cv;
-    bool pf_stop = false;
+    std::atomic<bool> pf_stop{false}, quiet{false}; // quiet: no reading ahead for now
     std::vector<std::pair<int, int>> pf_req;
     std::vector<StagedExp> pf_done;
 
@@ -347,6 +347,7 @@ public:
                     return oa < ob;
                 });
                 for (const auto & [il, ex] : batch) {
+                    while (quiet && !pf_stop) usleep(20000);
                     if (pf_stop) break;
                     const auto & d  = ecache.layers[il];
                     const auto & gr = ecache.groups[d.group];
@@ -383,6 +384,7 @@ public:
     // From then on every step answers with null until reset(), restore_state() or load_session() brings back a
     // whole state. The caller reads the conversation again (smol_server.mm).
     bool broken = false;
+    bool revoked = false; // macOS lets this process use the graphics chip no more: only a new process helps
     void breaks(const std::string & why) {
         if (!broken) fprintf(stderr, "smol: this step is lost: %s\n", why.c_str());
         broken = true;
@@ -394,6 +396,7 @@ public:
         [cb waitUntilCompleted];
         st.n_cb++;
         if (!cb_failed(cb)) return true;
+        if (cb.error && cb.error.code == 4) revoked = true; // MTLCommandBufferErrorAccessRevoked
         breaks(std::string("the graphics chip gave up: ") + (cb.error ? cb.error.localizedDescription.UTF8String : "no reason given"));
         return false;
     }
@@ -415,6 +418,37 @@ public:
     }
 
     // Leave a lost step without anything running behind: the word table's thread writes into a buffer of the next step.
+    // While the SSD is slow (somebody else is using it), the state before each token is kept, 33 MB, so that a token
+    // whose experts did not come in time can be done again. Without it the whole conversation has to be read again.
+    bool     late = false;
+    uint64_t slow_until = 0;
+    std::vector<uint8_t> step_copy;
+    const float * eval_token(int32_t token, bool want_logits) {
+        for (int tries = 0;; ++tries) {
+            const bool copy = st.tokens < slow_until;
+            const int n0 = n_past;
+            if (copy) {
+                step_copy.resize(gdn_bak_bytes);
+                for (const auto & sl : gdn_bak_slices) memcpy(step_copy.data() + sl.off, sl.buf.contents, sl.len);
+            }
+            late = false;
+            const float * lg = nullptr;
+            @autoreleasepool { lg = eval_ubatch(&token, 1, want_logits); }
+            if (!late) return lg;
+            late = false;
+            if (broken) return nullptr;
+            if (!copy || tries == 5) { breaks("the SSD was too slow"); if (kvp) kvp->poison("a step was lost"); return nullptr; }
+            if (opt.verbose) fprintf(stderr, "smol: the experts of a token took more than 3 s, once more\n");
+            back_to(n0, step_copy);
+        }
+    }
+    void back_to(int n, const std::vector<uint8_t> & copy) {
+        for (const auto & sl : gdn_bak_slices) memcpy(sl.buf.contents, copy.data() + sl.off, sl.len);
+        n_past = n;
+        if (kvp) kvp->truncate(n);
+        tok_history.resize((size_t) n);
+    }
+
     const float * step_lost(uint64_t ple_sig) {
         if (ev_ple && ple_sig > 0) while (ev_ple.signaledValue < ple_sig) usleep(500);
         ecache.settle();
@@ -454,6 +488,8 @@ public:
     }
     bool exact_routing() const override { return gpu_route_mode == 0 || (fast_floor > 0 && ecache.filled_bytes() < fast_floor); }
 
+    void set_quiet(bool on) override { quiet = on; }
+    bool gpu_lost() const override { return revoked; }
     std::function<void()> rest_hook;
     void set_rest_hook(std::function<void()> fn) override { rest_hook = std::move(fn); }
 
@@ -536,7 +572,7 @@ public:
                 if (!t) { err = p + n + " is missing"; return false; }
                 const int64_t in = down ? hp.n_ff_exp : hp.n_embd, out = down ? hp.n_embd : t == one ? 2 * hp.n_ff_exp : hp.n_ff_exp;
                 if (t->ne[0] != in || t->ne[1] != out || t->ne[2] != hp.n_expert) return no(*t, "has the wrong size");
-                if (!MetalRuntime::mv_ok(t->type) || t->type == GGML_TYPE_BF16 || (t->type != GGML_TYPE_F32 && !ggml_get_type_traits(t->type)->to_float)) {
+                if (!MetalRuntime::mv_ok(t->type) || t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F32 || !ggml_get_type_traits(t->type)->to_float) {
                     return no(*t, std::string("is stored as ") + ggml_type_name(t->type) + ", which this engine cannot compute." + types);
                 }
             }
@@ -818,7 +854,8 @@ public:
             want_res(p + "ffn_gate_shexp.weight",     l.ffn_gate_shexp, false, false, dense_qtype);
             want_res(p + "ffn_up_shexp.weight",       l.ffn_up_shexp, false, false, dense_qtype);
             want_res(p + "ffn_down_shexp.weight",     l.ffn_down_shexp, false, false, dense_qtype);
-            l.has_shexp = l.ffn_up_shexp.ok() && l.ffn_gate_shexp.ok() && l.ffn_down_shexp.ok();
+            l.has_shexp = l.ffn_up_shexp.ok() && l.ffn_gate_shexp.ok() && l.ffn_down_shexp.ok() && l.ffn_gate_inp_shexp.ok();
+            if (!l.has_shexp && (l.ffn_up_shexp.ok() || l.ffn_gate_shexp.ok() || l.ffn_down_shexp.ok())) { err = p + "*_shexp: only a part of the shared expert is in the file"; return false; }
 
             // SSD-streamed MoE expert tensors (never pinned in resident buffer!)
             const auto * t_gu = gguf.find(p + "ffn_gate_up_exps.weight");
@@ -3055,12 +3092,17 @@ public:
                 float   * wt = (float *)   b_sel_wts.contents   + (size_t) rs.il * hp.n_expert_used;
                 pick_experts((const float *) b_router.contents, ex, wt);
                 ecache.begin_layer(); // the layer before is over: its slots are free again
-                if (!broken && !ecache.need(rs.il, ex, hp.n_expert_used, sl, st)) breaks(ecache.error);
-                if (broken) for (int k = 0; k < hp.n_expert_used; ++k) { sl[k] = -1; wt[k] = 0.0f; } // let the chip run out
+                if (!broken && !late) {
+                    ecache.patience = 3.0; // macOS kills a command buffer that waits 5 s at one place
+                    if (!ecache.need(rs.il, ex, hp.n_expert_used, sl, st)) { if (ecache.slow) late = true; else breaks(ecache.error); }
+                    ecache.patience = 0;
+                    if (now_s() - t_go > 0.3) slow_until = st.tokens + 256;
+                }
+                if (broken || late) for (int k = 0; k < hp.n_expert_used; ++k) { sl[k] = -1; wt[k] = 0.0f; } // let the chip run out
                 ev_route_done.signaledValue = rs.seq;
                 last_done = now_s();
                 if (prof) pf_io += last_done - t_go;
-                if (rs.next >= 0 && !broken) {
+                if (rs.next >= 0 && !broken && !late) {
                     float w[16];
                     pick_experts((const float *) b_router_next.contents + (size_t) rs.next * hp.n_expert, ex, w);
                     ecache.guess(rs.next, ex, read_ahead, st);
@@ -3241,6 +3283,7 @@ public:
         ver_valid = false;
         if (dflash.active) dflash.flush_pending(rt);
         const float * out = nullptr;
+        if (n == 1) return eval_token(tokens[0], want_logits);
         for (int off = 0; off < n; off += UB) {
             const int chunk = std::min(UB, n - off);
             @autoreleasepool { // a long prompt makes hundreds of thousands of command encoders
@@ -3286,8 +3329,8 @@ public:
         ver_copy.resize(gdn_bak_bytes);
         for (const auto & sl : gdn_bak_slices) memcpy(ver_copy.data() + sl.off, sl.buf.contents, sl.len);
         ver_logits.resize((size_t) T * hp.n_vocab_pad);
-        for (int t = 0; t < T; ++t) @autoreleasepool {
-            const float * lg = eval_ubatch(tokens + t, 1, true);
+        for (int t = 0; t < T; ++t) {
+            const float * lg = eval_token(tokens[t], true);
             if (!lg) return nullptr;
             memcpy(ver_logits.data() + (size_t) t * hp.n_vocab_pad, lg, (size_t) hp.n_vocab_pad * sizeof(float));
         }
@@ -3296,11 +3339,8 @@ public:
         return ver_logits.data();
     }
     void rollback_steps(int n_keep) {
-        for (const auto & sl : gdn_bak_slices) memcpy(sl.buf.contents, ver_copy.data() + sl.off, sl.len);
-        n_past = ver_n_past0;
-        if (kvp) kvp->truncate(n_past);
-        tok_history.resize((size_t) n_past);
-        for (int t = 0; t < n_keep; ++t) @autoreleasepool { eval_ubatch(&ver_tokens[(size_t) t], 1, false); }
+        back_to(ver_n_past0, ver_copy);
+        for (int t = 0; t < n_keep; ++t) eval_token(ver_tokens[(size_t) t], false);
     }
 
     // 1-CB Batched Speculative Verification (T=2..8) with GPU-blit state snapshot & batched Q3_K LM head!
@@ -3311,7 +3351,7 @@ public:
             ver_n_past0 = n_past;
             ver_T = 1;
             ver_valid = false;
-            return eval_ubatch(tokens, 1, true);
+            return eval_token(tokens[0], true);
         }
         if (T > MAX_VERIFY_T) {
             fprintf(stderr, "smol: qwen4 eval_verify T=%d > MAX_VERIFY_T=%d\n", T, MAX_VERIFY_T);

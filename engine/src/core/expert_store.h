@@ -62,6 +62,8 @@ public:
     int32_t * map = nullptr; // [n_layers * n_experts] slot or -1; the table the graphics chip reads
     ReadAhead ahead;
     std::string error;       // why the last need() failed
+    double    patience = 0;  // seconds need() may take, 0: as long as it takes
+    bool      slow = false;  // the last need() gave up because of that. The reads go on; settle() waits for them.
 
     // Optional .q4pack beside the model: the most used experts of each layer, each in one piece.
     int                          pack_fd = -1;
@@ -105,6 +107,7 @@ public:
     }
     bool need(const std::vector<std::pair<int, int>> & want, int32_t * slots, Stats & st) {
         jobs.clear(); miss.clear();
+        slow = false;
         for (size_t i = 0; i < want.size(); ++i) {
             auto & gr = group_of(want[i].first);
             const auto it = gr.slot_of.find(key(want[i].first, want[i].second));
@@ -137,7 +140,13 @@ public:
             if (slots[i] < 0) continue;
             auto & gr = group_of(want[i].first);
             auto & s = gr.state[(size_t) slots[i]];
-            io->wait(&s.pending);
+            if (patience > 0 ? !io->wait_for(&s.pending, slow ? 0 : t0 + patience - now()) : (io->wait(&s.pending), false)) {
+                flying.push_back({(int) (&gr - groups.data()), slots[i]});
+                slots[i] = -1;
+                ok = false; slow = true;
+                error = "the SSD is too slow";
+                continue;
+            }
             if (s.bad.load() == 0) continue;
             // The pack may be damaged while the model file is not.
             if (read_gguf(want[i].first, want[i].second, gr, slots[i])) { s.bad = 0; continue; }

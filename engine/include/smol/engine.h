@@ -63,6 +63,8 @@ public:
     size_t set_cache_mib(size_t mib, std::string & err);
     bool   idle_step();               // when nobody asks for anything: about 20 ms of filling. True: there is more to do.
     bool   exact_routing() const;
+    void   set_quiet(bool on);        // from any thread: reading ahead in the background pauses
+    bool   gpu_lost() const;          // macOS refuses this process the graphics chip after errors: start it again
     // Called between two layers of a long prompt, when nothing runs on the graphics chip. set_cache_mib() is allowed there.
     void   set_rest_hook(std::function<void()> fn);
 

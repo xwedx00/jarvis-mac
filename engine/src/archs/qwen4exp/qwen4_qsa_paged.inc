@@ -172,7 +172,7 @@
 #if defined(__APPLE__)
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
-        for (;;) {
+        for (;;) @autoreleasepool {
             QsaJob j;
             {
                 std::unique_lock<std::mutex> lk(qsa_mu);
@@ -364,6 +364,16 @@
     struct SessionHeader { uint64_t magic, tag, fingerprint, bytes; };
     static constexpr uint64_t SESSION_MAGIC = 0x3153455353534c4dull;
 
+    // What was written so far reaches the disk before anything later (the renames). Not every volume can do the cheap
+    // kind; if none works the session is still good, unless the power fails in the next seconds, and then the tag shows it.
+    static void on_disk_first(int fd) {
+#if defined(F_BARRIERFSYNC)
+        if (fcntl(fd, F_BARRIERFSYNC) != -1) return;
+        if (fcntl(fd, F_FULLFSYNC) != -1) return;
+#endif
+        fsync(fd);
+    }
+
     bool save_session(const std::string & base, std::string & err) override {
         if (!kvp) { err = "start with --kv-dir to store conversations"; return false; }
         if (broken || kvp->failed()) { err = broken ? "the last step was lost" : kvp->error_text(); return false; }
@@ -380,7 +390,7 @@
             ok = n > 0;
             at += ok ? (size_t) n : 0;
         }
-        ok = ok && fsync(fd) == 0 && fsync(f->fd) == 0;
+        if (ok) { on_disk_first(fd); on_disk_first(f->fd); }
         if (fd >= 0) close(fd);
         // Between the two renames the pair does not match. The tag shows that, and loading refuses it.
         ok = ok && rename((kv + ".tmp").c_str(), kv.c_str()) == 0 && rename((state + ".tmp").c_str(), state.c_str()) == 0;

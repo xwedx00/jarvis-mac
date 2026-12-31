@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -55,6 +56,7 @@ public:
         return ok;
     }
     std::atomic<int> test_fail{0}; // tests: this many reads fail with EIO
+    std::atomic<int> test_delay_ms{0};
 private:
     struct File { std::string path; off_t size; time_t mtime; bool nocache; };
     std::mutex m;
@@ -80,6 +82,7 @@ inline bool read_exact(int fd, uint64_t off, const ReadParts & p) {
         }
         ssize_t r;
         auto & w = FileWatch::get();
+        if (const int d = w.test_delay_ms.load(std::memory_order_relaxed)) usleep((useconds_t) d * 1000);
         if (w.test_fail.load(std::memory_order_relaxed) > 0 && w.test_fail.fetch_sub(1) > 0) { r = -1; errno = EIO; }
         else r = n == 1 ? pread(fd, v[0].iov_base, v[0].iov_len, (off_t) (off + got)) : preadv(fd, v, n, (off_t) (off + got));
         if (r > 0) { got += (size_t) r; continue; }
@@ -139,6 +142,14 @@ public:
         if (!c || c->load(std::memory_order_acquire) <= 0) return;
         std::unique_lock<std::mutex> l(m);
         cv_done.wait(l, [&] { return c->load(std::memory_order_acquire) <= 0; });
+    }
+
+    // The same for at most so many seconds. False: it is not done yet.
+    bool wait_for(std::atomic<int> * c, double seconds) {
+        if (c->load(std::memory_order_acquire) <= 0) return true;
+        if (seconds <= 0) return false;
+        std::unique_lock<std::mutex> l(m);
+        return cv_done.wait_for(l, std::chrono::duration<double>(seconds), [&] { return c->load(std::memory_order_acquire) <= 0; });
     }
 
     // False when one of these jobs failed. Earlier failures don't count.

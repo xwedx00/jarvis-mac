@@ -140,6 +140,23 @@ static void broken_disk() {
     printf("expert store: broken disk passed\n");
 }
 
+// A read that takes too long: need() gives up in time, the slot is not lost, and asking again works.
+static void slow_disk() {
+    World w(40, 24, "g");
+    const int ex[8] = {1, 2, 3, 4, 5, 6, 7, 8}; int32_t slot[8];
+    FileWatch::get().test_delay_ms = 400;
+    w.s.patience = 0.1;
+    w.s.begin_layer();
+    const double a = Store::now();
+    CHECK(!w.s.need(0, ex, 8, slot, w.st) && w.s.slow && Store::now() - a < 0.39);
+    w.s.settle();
+    w.s.begin_layer();
+    CHECK(w.s.need(0, ex, 8, slot, w.st) && !w.s.slow);
+    FileWatch::get().test_delay_ms = 0;
+    w.all_true();
+    printf("expert store: slow disk passed\n");
+}
+
 // The volume went away and came back: the old handle is dead, the path leads to the same file.
 static void reopened() {
     World w(40, 24, "d");
@@ -192,6 +209,6 @@ static void too_many() {
 
 int main() {
     char t[] = "/tmp/expert-store-XXXXXX"; CHECK(mkdtemp(t)); dir = t;
-    walk(true, 1); walk(false, 2); broken_disk(); reopened(); packs(); too_many();
+    walk(true, 1); walk(false, 2); broken_disk(); slow_disk(); reopened(); packs(); too_many();
     if (system(("rm -rf '" + dir + "'").c_str()) != 0) return 1;
 }

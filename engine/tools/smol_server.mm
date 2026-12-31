@@ -11,6 +11,7 @@
 //   OPTIONS *                   -> 204 CORS preflight
 
 #include "smol/engine.h"
+#include "hold.h"
 #include "talk_book.h"
 
 #include "chat.h"
@@ -373,6 +374,7 @@ static bool send_all(int fd, const char * data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
         ssize_t w = send(fd, data + sent, len - sent, 0);
+        if (w < 0 && errno == EINTR) continue;
         if (w <= 0) return false;
         sent += (size_t) w;
     }
@@ -789,9 +791,84 @@ struct ServerState {
         const double t0 = wall_now();
         const size_t now = eng.set_cache_mib((size_t) want, err);
         if (now > 0) cache_mib_now = (long) now;
+        exact_now = eng.exact_routing();
+        filling = true;
         if (!err.empty()) fprintf(stderr, "[smol-server] memory: %s\n", err.c_str());
         else fprintf(stderr, "[smol-server] expert cache is %zu MiB now (%.2fs)\n", now, wall_now() - t0);
     }
+    std::atomic<bool> exact_now{false}, filling{false}, busy{false};
+    Hold hold; // POST /v1/memory {"hold": true}
+
+    // Every point where nothing runs comes through here, infer_mu held: between two tokens, between two pieces and two
+    // layers of a prompt.
+    void rest() {
+        apply_memory();
+        hold.pass([this] { apply_memory(); }, g_stop_requested);
+        eng.set_quiet(false);
+    }
+    void set_hold(bool on) { eng.set_quiet(on); hold.set(on); }
+
+    // For the time when nobody asks for anything: a change of the memory that came just as an answer ended, and
+    // filling a cache that has grown, 20 ms at a time.
+    void keep_house() {
+        while (!g_stop_requested.load()) {
+            bool more = false;
+            if ((want_cache_mib.load() >= 0 || filling.load()) && !hold.on()) {
+                std::unique_lock<std::mutex> lk(infer_mu, std::try_to_lock);
+                if (lk.owns_lock()) {
+                    apply_memory();
+                    more = eng.idle_step();
+                    filling = more;
+                    exact_now = eng.exact_routing();
+                }
+            }
+            usleep(more ? 3000 : 100000);
+        }
+    }
+
+    // The SSD or the graphics chip failed in the middle of an answer: the state is lost, the text is not. Read it again.
+    // Null when that fails too.
+    const float * read_again(const std::vector<int32_t> & tokens) {
+        fprintf(stderr, "[smol-server] reading %zu tokens again after an error\n", tokens.size());
+        usleep(500000);
+        eng.reset();
+        const float * lg = nullptr;
+        const size_t step = (size_t) std::max(64, cfg.ubatch);
+        for (size_t at = 0; at < tokens.size() && !g_stop_requested.load();) {
+            rest();
+            const size_t n = std::min(step, tokens.size() - at);
+            lg = eng.eval(tokens.data() + at, (int) n, at + n == tokens.size());
+            at += n;
+            if ((size_t) eng.pos() != at) return nullptr;
+        }
+        return (size_t) eng.pos() == tokens.size() ? lg : nullptr;
+    }
+
+    // After errors macOS may refuse this process the graphics chip for good. Whoever keeps the engine running starts it again.
+    void leave_if_gpu_lost(int fd) const {
+        if (!eng.gpu_lost()) return;
+        fprintf(stderr, "[smol-server] macOS no longer lets this process use the graphics chip. It ends now (70) and has to be started again.\n");
+        shutdown(fd, SHUT_WR);
+        usleep(200000); // the reply is on its way
+        _exit(70);
+    }
+
+    // The state at the end of the last thing the person said. A template drops the model's thoughts of earlier turns, so
+    // the next turn is not a continuation of what the engine holds, but it is one of this.
+    smol::StateSnapshot  turn_kv;
+    std::vector<int32_t> turn_tokens;
+    static bool begins_with(const std::vector<int32_t> & a, const std::vector<int32_t> & head) {
+        return !head.empty() && head.size() < a.size() && std::equal(head.begin(), head.end(), a.begin());
+    }
+    // Where that is in a prompt: before the last answer of the model begins, unless the last thing was a tool's result.
+    size_t turn_end(const std::string & text, const std::vector<int32_t> & tokens) const {
+        const std::string user = "<|im_start|>user\n", model = "<|im_start|>assistant\n";
+        const size_t m = text.rfind(model), u = text.rfind(user);
+        if (m == std::string::npos || u == std::string::npos || u > m || text.compare(u + user.size(), 15, "<tool_response>") == 0) return 0;
+        const std::vector<int32_t> head = tokenize_prompt(text.substr(0, m));
+        return begins_with(tokens, head) ? head.size() : 0;
+    }
+
     std::vector<int32_t> cached_tokens; // exact tokens currently resident in eng's KV/conv cache
     smol::StateSnapshot  sys_kv;        // bit-exact KV+recurrent checkpoint of system+tools prefix for instant new-chat TTFT
     std::vector<int32_t> sys_tokens;
@@ -1157,12 +1234,14 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
 
     // Serialize engine access under one mutex + fresh ObjC autorelease pool per request
     std::lock_guard<std::mutex> lock(st.infer_mu);
+    struct Busy { std::atomic<bool> & b; Busy(std::atomic<bool> & x) : b(x) { b = true; } ~Busy() { b = false; } } busy{st.busy};
     @autoreleasepool {
         auto socket_closed = [](int fd) -> bool {
             char b = 0;
             ssize_t r = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
-            return (r == 0);
+            return r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) || g_stop_requested.load();
         };
+        st.rest();
         if (socket_closed(client_fd)) {
             fprintf(stderr, "[ink-server] POST %s model=%s aborted before prefill (client disconnected)\n",
                     http_req.path.c_str(), resp_model.c_str());
@@ -1190,7 +1269,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
             }
         } kv_guard{st};
 
-        bool sys_kv_hit = false;
+        bool sys_kv_hit = false, turn_hit = false;
         size_t sys_kv_saved = 0;
         size_t sys_save_split = 0; // if > 0, save sys_kv right after prefilling [0..sys_save_split)
 
@@ -1210,6 +1289,11 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                 kv_guard.active = st.snapshot_ok(kv_guard.snap); // if not, the main conversation is read again later
                 st.eng.reset();
                 st.cached_tokens.clear();
+            } else if (st.turn_tokens.size() > st.sys_tokens.size() && ServerState::begins_with(prompt_tokens, st.turn_tokens)) {
+                st.eng.restore_state(st.turn_kv);
+                st.cached_tokens = st.turn_tokens;
+                reused = st.turn_tokens.size();
+                turn_hit = true;
             } else if (st.switch_talk(prompt_tokens, reused)) {
                 // cached_tokens and reused are set
             } else if (!st.sys_tokens.empty() &&
@@ -1240,7 +1324,11 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
         }
 
         // Chunked prefill with client-disconnect check between ubatches (and optional sys_kv checkpoint split)
-        const size_t n_prefill = prompt_tokens.size() - reused;
+        size_t n_prefill = prompt_tokens.size() - reused;
+        // With the K/V cache in memory a snapshot copies all of it, so only while that is little.
+        size_t turn_split = st.eng.arch_name() == "qwen4exp" && !kv_guard.active && (!st.cfg.kv_dir.empty() || prompt_tokens.size() <= 3000) ? st.turn_end(prompt_text, prompt_tokens) : 0;
+        if (turn_split < reused + 32) turn_split = 0; // nothing new, or not worth it
+        int tries = 0;
         const double t_pf0 = wall_now();
         const float * lg = nullptr;
         size_t pf_done = 0;
@@ -1249,23 +1337,46 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
             if (pf_done > 0 && socket_closed(client_fd)) {
                 fprintf(stderr, "[ink-server] POST %s model=%s aborted mid-prefill (%zu/%zu tok)\n",
                         http_req.path.c_str(), resp_model.c_str(), pf_done, n_prefill);
-                if (!kv_guard.active) {
-                    st.eng.reset();
-                    st.cached_tokens.clear();
+                if (!kv_guard.active) { // what was read is good; the stored version of this conversation stays as it is
+                    st.cached_tokens.assign(prompt_tokens.begin(), prompt_tokens.begin() + (ptrdiff_t) (reused + pf_done));
+                    st.talks.leave();
                 }
                 return;
             }
-            st.apply_memory();
+            st.rest();
             size_t chunk = std::min(pf_step, n_prefill - pf_done);
             bool save_here = false;
             if (sys_save_split > 0 && reused == 0 && pf_done < sys_save_split && pf_done + chunk >= sys_save_split) {
                 chunk = sys_save_split - pf_done;
                 save_here = true;
             }
+            bool turn_here = false;
+            if (turn_split > reused + pf_done && turn_split <= reused + pf_done + chunk) {
+                chunk = turn_split - reused - pf_done;
+                turn_here = true;
+                save_here = save_here && sys_save_split == turn_split;
+            }
             const bool is_last = (pf_done + chunk == n_prefill);
             lg = st.eng.eval(prompt_tokens.data() + reused + pf_done, (int) chunk, is_last);
-            if ((is_last && !lg) || (size_t) st.eng.pos() != reused + pf_done + chunk) { lg = nullptr; break; }
+            if ((is_last && !lg) || (size_t) st.eng.pos() != reused + pf_done + chunk) {
+                lg = nullptr;
+                if (sys_kv_hit) { st.sys_tokens.clear(); st.sys_kv = {}; } // they may be the cause
+                if (turn_hit) { st.turn_tokens.clear(); st.turn_kv = {}; }
+                if (++tries > 2 || st.eng.gpu_lost() || g_stop_requested.load()) break;
+                fprintf(stderr, "[smol-server] reading the whole prompt again after an error (%d)\n", tries);
+                usleep(500000);
+                st.eng.reset();
+                st.cached_tokens.clear();
+                reused = 0; pf_done = 0; sys_save_split = 0; n_prefill = prompt_tokens.size();
+                continue;
+            }
             pf_done += chunk;
+            if (turn_here) {
+                st.eng.save_state(st.turn_kv);
+                if (st.snapshot_ok(st.turn_kv)) st.turn_tokens.assign(prompt_tokens.begin(), prompt_tokens.begin() + (ptrdiff_t) turn_split);
+                else { st.turn_tokens.clear(); st.turn_kv = {}; }
+                turn_split = 0;
+            }
             if (save_here) {
                 st.eng.save_state(st.sys_kv);
                 if (st.snapshot_ok(st.sys_kv)) {
@@ -1279,12 +1390,12 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
         }
         const double t_pf = wall_now() - t_pf0;
         if (!lg) {
-            if (sys_kv_hit) { st.sys_tokens.clear(); st.sys_kv = {}; } // it may be the cause: read it again next time
             if (!kv_guard.active) {
                 st.eng.reset();
                 st.cached_tokens.clear();
             }
             send_error_json(client_fd, 500, "Internal Server Error", "engine eval returned null logits", "server_error");
+            st.leave_if_gpu_lost(client_fd);
             return;
         }
         st.cached_tokens.insert(st.cached_tokens.end(), prompt_tokens.begin() + (ptrdiff_t) reused, prompt_tokens.end());
@@ -1602,7 +1713,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
         const bool use_dspark      = false;
         const bool dspark_only     = false;
         const bool use_suffix_spec = !is_qwen4 && !dspark_only && (!getenv("SMOL_SUFFIX_SPEC") || atoi(getenv("SMOL_SUFFIX_SPEC")) != 0);
-        const int  max_draft       = getenv("INK_DRAFT_K") ? std::min(7, std::max(1, atoi(getenv("INK_DRAFT_K")))) : 4;
+        int        max_draft       = getenv("INK_DRAFT_K") ? std::min(7, std::max(1, atoi(getenv("INK_DRAFT_K")))) : 4;
 
         std::vector<int32_t> hist = prompt_tokens;
         auto bg_key = [](int32_t a, int32_t b) -> uint64_t {
@@ -1795,8 +1906,15 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
         };
 
         bool engine_failed = false;
+        int repairs = 0;
+        auto repair = [&](const std::vector<int32_t> & tokens) -> const float * {
+            const float * lg2 = nullptr;
+            while (!lg2 && repairs++ < 2 && !st.eng.gpu_lost() && !g_stop_requested.load()) lg2 = st.read_again(tokens);
+            return lg2;
+        };
         while (keep_going && client_alive) {
-            st.apply_memory();
+            st.rest();
+            if (socket_closed(client_fd)) { client_alive = false; break; } // also when nothing is sent for a long time
             if (const long rest = st.pause_ms.load(); rest > 0) usleep((useconds_t) rest * 1000);
             const int kv_rem   = st.cfg.max_ctx - st.eng.pos();
             const int rem_toks = max_new - completion_tokens;
@@ -1835,8 +1953,9 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
             if (draft.empty()) {
                 // Fast single-token eval(1) decode
                 const float * row = st.eng.step(cur, true);
-                if (!row) { engine_failed = true; break; }
                 st.cached_tokens.push_back(cur);
+                if (!row) row = repair(st.cached_tokens);
+                if (!row) { engine_failed = true; break; }
                 TargetDist dist = build_target_dist(row, nv, req.sample, hist);
                 int32_t next_tok = sample_from_dist(dist, rng);
                 keep_going = accept_generated_token(next_tok);
@@ -1854,7 +1973,11 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
                 const int T = 1 + d;
 
                 const float * lgs = st.eng.eval_verify(batch, T);
-                if (!lgs) { engine_failed = true; break; }
+                if (!lgs) { // go on with one token at a time from here
+                    if (!repair(st.cached_tokens)) { engine_failed = true; break; }
+                    max_draft = 0;
+                    continue;
+                }
                 int acc = 0;
                 int32_t bonus_tok = -1;
                 bool stop_now = false;
@@ -1918,6 +2041,7 @@ static void handle_chat_completions(int client_fd, ServerState & st, const HttpR
             const std::string what = "the engine stopped in the middle of the answer, see the server's output";
             if (!req.stream) send_error_json(client_fd, 500, "Internal Server Error", what, "server_error");
             else if (client_alive) send_str(client_fd, "data: {\"error\":{\"message\":\"" + json_escape(what) + "\",\"type\":\"server_error\",\"code\":null}}\n\n");
+            st.leave_if_gpu_lost(client_fd);
             return;
         }
 
@@ -2035,6 +2159,7 @@ static void handle_client(int client_fd, ServerState * st) {
     tv.tv_sec = 30;
     tv.tv_usec = 0;
     setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)); // a reader that stands still must not block the others
 
     HttpRequest req;
     if (!read_http_request(client_fd, req)) {
@@ -2068,6 +2193,7 @@ static void handle_client(int client_fd, ServerState * st) {
     };
 
     if (req.path == "/v1/memory") {
+        // {"hold": true} stands still, false goes on; "still" says that nothing runs any more. It ends after 10 minutes.
         // {"cache_mib": N} from the program that watches the Mac's memory. A running answer goes on: the change is made
         // between two tokens (or two pieces of a long prompt).
         if (req.method == "POST") {
@@ -2077,16 +2203,22 @@ static void handle_client(int client_fd, ServerState * st) {
             const bool parsed = p.parse(root, perr) && root.is_object();
             const JsonValue * v = parsed ? root.get("cache_mib") : nullptr;
             const JsonValue * w = parsed ? root.get("pause_ms") : nullptr;
+            const JsonValue * h = parsed ? root.get("hold") : nullptr;
+            const bool has_h = h && h->is_bool();
             const bool has_v = v && v->is_number() && v->num >= 0, has_w = w && w->is_number() && w->num >= 0;
-            if (!has_v && !has_w) { send_error_json(client_fd, 400, "Bad Request", "send cache_mib or pause_ms"); close(client_fd); return; }
+            if (!has_v && !has_w && !has_h) { send_error_json(client_fd, 400, "Bad Request", "send cache_mib, pause_ms or hold"); close(client_fd); return; }
             if (has_w) st->pause_ms = std::min(5000L, (long) w->num);
-            if (has_v) st->want_cache_mib = (long) v->num;
+            if (has_v) st->want_cache_mib = (long) std::min(v->num, 1e6);
+            if (has_h) st->set_hold(h->b);
             std::unique_lock<std::mutex> lk(st->infer_mu, std::try_to_lock);
             if (lk.owns_lock()) { @autoreleasepool { st->apply_memory(); } }
         }
+        const bool held = st->hold.on();
         task_vm_info_data_t i; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
         const long foot = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t) &i, &n) == KERN_SUCCESS ? (long) (i.phys_footprint >> 20) : -1;
         send_json_response(client_fd, 200, "OK", "{\"cache_mib\":" + std::to_string(st->cache_mib_now.load()) + ",\"pause_ms\":" + std::to_string(st->pause_ms.load()) + ",\"pending\":" + (st->want_cache_mib.load() >= 0 ? "true" : "false") +
+                                              ",\"hold\":" + (held ? "true" : "false") + ",\"still\":" + (held && (!st->busy.load() || st->hold.standing()) ? "true" : "false") +
+                                              ",\"exact\":" + (st->exact_now.load() ? "true" : "false") + ",\"filling\":" + (st->filling.load() ? "true" : "false") +
                                               ",\"footprint_mib\":" + std::to_string(foot) + "}");
         close(client_fd);
         return;
@@ -2288,7 +2420,9 @@ int main(int argc, char ** argv) {
             wall_now() - t_init0, st.eng.arch_name().c_str(), st.cfg.model_path.c_str(), st.cfg.alias.c_str(),
             st.eng.n_vocab(), st.cfg.max_ctx);
 
-    st.cache_mib_now = (long) st.cfg.cache_mib;
+    st.want_cache_mib = (long) st.cfg.cache_mib; // the same size again: tells us the real one
+    st.apply_memory();
+    st.eng.set_rest_hook([&st] { st.rest(); });
     if (!st.cfg.kv_dir.empty()) {
         const bool ok = st.talks.open(st.cfg.kv_dir, st.cfg.sessions,
             [&st](const std::string & b, std::string & e) { return st.eng.save_session(b, e); },
@@ -2356,6 +2490,8 @@ int main(int argc, char ** argv) {
             st.cfg.host.c_str(), st.cfg.port, st.cfg.alias.c_str());
     fflush(stderr);
 
+    std::thread house([&st] { pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0); st.keep_house(); });
+
     // 4. Accept loop (each client handled on a detached thread; /health & /v1/models never block on inference)
     while (!g_stop_requested.load()) {
         struct sockaddr_in peer;
@@ -2363,6 +2499,7 @@ int main(int argc, char ** argv) {
         int cfd = accept(lfd, (struct sockaddr *) &peer, &peer_len);
         if (cfd < 0) {
             if (g_stop_requested.load()) break;
+            if (errno != EINTR && errno != ECONNABORTED) usleep(50000); // out of file numbers, for example
             continue;
         }
         std::thread(handle_client, cfd, &st).detach();
@@ -2371,6 +2508,7 @@ int main(int argc, char ** argv) {
     int rem_fd = g_listen_fd.exchange(-1);
     if (rem_fd >= 0) close(rem_fd);
 
+    house.join();
     // Wait for any in-flight inference to finish before freeing engine & llama vocab
     {
         std::lock_guard<std::mutex> lk(st.infer_mu);
