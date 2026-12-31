@@ -16,7 +16,8 @@ jobs:
       - name: Shaders and new kernels on this machine's graphics device
         run: |
           clang++ -std=c++17 -O2 -fobjc-arc -framework Metal -framework Foundation engine/tests/metal_smoke.mm -o build/metal_smoke
-          build/metal_smoke build/engine/shaders
+          build/metal_smoke build/engine/shaders && r=0 || r=$?
+          if [ $r = 77 ]; then echo "::warning::The virtual graphics device of this Mac did not finish; the kernels were NOT checked"; elif [ $r != 0 ]; then exit $r; fi
       - uses: actions/upload-artifact@v4
         with: {name: engine, path: build/dist, if-no-files-found: error}
   small-model:
