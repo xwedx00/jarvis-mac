@@ -9,8 +9,8 @@ namespace jarvis
 // - Loading: Qwen 5 s (docs/DESIGN.md), Dory 3 s, leaving 1.5 s. Guesses.
 // - macOS compresses what stands still (SIGSTOP) with 800 MB a second to 40 % of its size, but only when less than
 //   700 MB are available, and brings it back when it goes on. A guess, on the careful side: what runs isn't compressed.
-// - Speed of Qwen: 27 tokens a second with the full cache (engine/README.md), 2 with the smallest (docs/DESIGN.md), in
-//   between along a line; half of it when builds that are not in the background use every core.
+// - Speed of Qwen: 5.6 tokens a second with the smallest cache, 11.4 just below 1,680 MiB, 20 above (engine/docs/memory-and-
+//   speed.md, calculated there). Beside a build 70 % of it, half when builds that are not in the background use every core.
 // - First word of an answer: Qwen reads 60 new tokens, seven times as fast as it writes; Dory reads 700 (its own system
 //   text and a short hand-over) with 140 a second, or 60 when it is already there.
 
@@ -106,9 +106,10 @@ priv fn Sim.available(s: Sim) -> f64 {
 
 priv fn Sim.is_loading(s: Sim, now: f64) -> bool { now < s.ready_at }
 
-priv fn Sim.speed(s: Sim, full: bool) -> f64 {
-    let v = 2.0 + 25.0 * std.num.clamp((s.cache - 260.0) / 3004.0, 0.0, 1.0)
-    if full { v / 2.0 } else { v }
+/// Tokens a second.
+priv fn Sim.speed(s: Sim, builds: bool, all_cores: bool) -> f64 {
+    let v = if s.model == .Small { 9.0 } else if s.cache >= 1680.0 { 20.0 } else { 5.6 + 5.8 * std.num.max(0.0, s.cache - 260.0) / 1420.0 }
+    if all_cores { v / 2.0 } else if builds { v * 0.7 } else { v }
 }
 
 /// How far the engine is in what it was told.
@@ -169,8 +170,9 @@ priv fn Sim.play(mut s: Sim) {
         // --- the user ---
         if asked < 0.0 && word < s.words.len() && now >= s.words[word] { asked = now; read = 0.0; word += 1; last_model = .None }
         let heavy = used >= 7.0 && s.tools.any({ t => t.runs() && !t.paused && !t.calm && t.kind == .Build })
+        let builds = s.tools.any({ t => t.runs() && !t.paused && t.kind == .Build })
         if asked >= 0.0 && s.model != .None && s.model == s.to && !s.is_loading(now) {
-            read += dt * (if s.model == .Big { s.speed(heavy) * 7.0 } else { 140.0 })
+            read += dt * (if s.model == .Big { s.speed(builds, heavy) * 7.0 } else { 140.0 })
             let needs = if s.model == .Big || last_model == .Small { 60.0 } else { 700.0 }
             if read >= needs { s.slowest_answer = std.num.max(s.slowest_answer, now - asked); asked = -1.0 }
         }
@@ -187,7 +189,7 @@ priv fn Sim.play(mut s: Sim) {
         let r = Readings { at: 1000 + (now * 1000.0).to_u64(), available_mb: std.num.max(20.0, free).to_u64(), disk_free_mb: std.num.max(0.0, s.disk).to_u64(), cpu: std.num.min(100.0, used * 12.5).to_u64() }
         r.pressure = if free < 100.0 { .Critical } else if free < 350.0 { .Warning } else { .Normal }
         r.groups.push(Group { pid: 1, mb: s.engine.to_u64() })
-        let w = Work { model: s.to, engine: 1, changing: s.model != s.to || s.is_loading(now), wanted: s.model_works || asked >= 0.0, user_waits: asked >= 0.0 }
+        let w = Work { model: s.to, engine: 1, changing: s.model != s.to || s.is_loading(now), wanted: s.model_works || asked >= 0.0, user_waits: asked >= 0.0, speed: if s.model_works && s.model != .None && !s.is_loading(now) { s.speed(builds, heavy) } else { 0.0 } }
         for t in s.tools {
             if !t.runs() { continue }
             r.groups.push(Group { pid: t.pid, mb: t.size().to_u64(), cpu: (t.cores * 100.0).to_u64() })

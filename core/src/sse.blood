@@ -1,0 +1,33 @@
+namespace jarvis
+
+/// Takes a stream of server-sent events apart. The pieces may end anywhere, also inside a character or a line end.
+pub struct Sse {
+    line: std.bytes.Bytes = std.bytes.Bytes.new()
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    has_data: bool = false
+    after_cr: bool = false
+}
+
+/// The data of each event that is complete now.
+pub fn Sse.feed(mut s: Sse, bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in bytes {
+        if s.after_cr && c == '\n' { s.after_cr = false; continue }
+        s.after_cr = c == '\r'
+        if c != '\n' && c != '\r' { s.line.push_byte(c); continue }
+        if s.line.is_empty() {
+            if s.has_data { out.push(std.text.from_utf8_lossy(s.data)) }
+            s.data.clear()
+            s.has_data = false
+            continue
+        }
+        if s.line.view_of().starts_with(b"data:") {
+            let from: u64 = if s.line.len() > 5 && s.line.view_of()[5] == ' ' { 6 } else { 5 }
+            if s.has_data { s.data.push_byte('\n') }
+            s.data.push_bytes(s.line.view_of()[from..])
+            s.has_data = true
+        }
+        s.line.clear()
+    }
+    out
+}

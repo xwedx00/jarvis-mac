@@ -1,150 +1,275 @@
 namespace jarvis
 
-// Keeps the engine: starts it, waits until it answers, ends it so that it can store its conversation.
+// Keeps the two engines: ours for Qwen 4 and llama.cpp for Dory. Only one of them runs at a time. The keeper starts it,
+// waits until it answers, tells it how much memory it may use, holds it still while somebody speaks, starts it again when
+// it dies, and ends it so that it can store its conversation. It decides nothing about memory; that is the guard.
+//
+// Everything here is a wish and what has become of it. `use_model`, `set_cache` and `hold` only write the wish down (and
+// `hold` sends it at once); `tend` compares it with what is there and takes the next step. So nothing ever waits, and it
+// doesn't matter in which order wishes come or whether one gets lost on the way.
 
 @derive(Copy, Eq, Show)
 pub enum EnginePart { Off, Starting, Ready, Stopping }
 
+/// What the caller should know.
+@derive(Eq, Show)
+pub enum News {
+    /// A model answers. Its name.
+    Ready(str)
+    /// The model ended by itself while it was in use. It is being started again.
+    Down(str)
+    /// The model can't be started. Nothing more is tried until somebody wishes for something.
+    Failed(str)
+    /// The last process has ended, as wished.
+    Gone
+}
+
+/// What is to be loaded.
+@derive(Copy, Eq, Show)
+priv struct Target { load: Load = .None, loops: u64 = 0, lean: bool = false }
+
 pub struct Keeper {
-    /// The command that starts it. Empty when somebody else runs the engine.
-    pub command: Vec<str> = []
+    pub dir: str = ""
     pub addr: std.sys.SocketAddr
     pub url: str = "http://127.0.0.1:8080"
-    pub ready_timeout_ms: u64 = 120_000
+    pub port: u64 = 8080
+    /// Somebody else runs the engine: it is only asked, never started or stopped.
+    pub outside: bool = false
+    /// A command from config.json that is used instead of the list of models.
+    pub command: Vec<str> = []
+    pub ready_timeout_ms: u64 = 180_000
     pub part: EnginePart = .Off
+    /// Why it is as it is, for the screen.
     pub why: str = ""
+    /// The name of the model that answers.
     pub model: str = ""
+    /// The memory of our engine as it said last, in MB.
+    pub cache: u64 = 0
+    /// Whether it stands still, as it said last.
+    pub still: bool = false
+    want: Target = Target {}
+    have: Target = Target {}
     pid: i32 = 0
     since: u64 = 0
-    probe: Option<Link> = .None
-    probe_body: std.bytes.Bytes = std.bytes.Bytes.new()
-    next_probe: u64 = 0
-    /// Whether it comes back as soon as it has ended.
-    again: bool = false
     killed: bool = false
-    pub told: str = "\"state\":\"off\",\"agent\":\"\",\"cache_mib\":0,\"why\":\"\""
+    /// Whether the same one has to start anew.
+    anew: bool = false
+    /// The wishes for our engine, and what it has confirmed: cache, rest, hold.
+    wish: Orders = Orders {}
+    done: Option<Orders> = .None
+    sent: Orders = Orders {}
+    stopped: bool = false
+    link: Option<Link> = .None
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    asks: bool = false
+    asked: u64 = 0
+    next_ask: u64 = 0
+    /// When it died, to notice that starting it again doesn't help.
+    deaths: Vec<u64> = []
+    not_before: u64 = 0
+    /// Models that can't be started.
+    broken: Vec<Load> = []
 }
+
+@derive(Copy, Eq, Show)
+priv struct Orders { cache: u64 = 0, rest: u64 = 0, hold: bool = false }
 
 const PROBE_MS: u64 = 250
+/// An engine that hasn't said anything for so long about its memory is asked again.
+const LINK_MS: u64 = 3_000
 const STORE_MS: u64 = 60_000
+const DEATHS: u64 = 3
+const DEATH_MS: u64 = 300_000
 
-pub fn Keeper.is_ready(k: Keeper) -> bool { k.part == .Ready }
-pub fn Keeper.is_managed(k: Keeper) -> bool { !k.command.is_empty() }
+pub fn Keeper.is_ready(k: Keeper) -> bool { k.part == .Ready && k.have == k.want && !k.anew }
 /// Whether there is no process of ours left.
 pub fn Keeper.is_gone(k: Keeper) -> bool { k.pid == 0 }
+/// For `Work`: the model that is there or coming, whether it is still on its way, and its process.
+pub fn Keeper.load(k: Keeper) -> Load { if k.broken.contains(k.want.load) { .None } else { k.want.load } }
+pub fn Keeper.is_changing(k: Keeper) -> bool { !k.is_ready() && !(k.load() == .None && k.pid == 0) }
+pub fn Keeper.process(k: Keeper) -> i32 { k.pid }
+/// Whether this model can be tried. Not when it has just failed several times.
+pub fn Keeper.can(k: Keeper, load: Load) -> bool { !k.broken.contains(load) }
 
-/// Notes a process, so that the next run can end it when this one crashes. The time of its birth goes along, because
-/// numbers are used again.
-pub fn Core.note_process(c: Core, pid: i32) needs { World } { append_private("${c.dir}/processes", "$pid ${birth_of(pid)}\n") ?? () }
+// --- Wishes ---
 
-/// Takes a process that has ended off the list.
-pub fn Core.forget_process(c: Core, pid: i32) needs { World } {
-    let lines = ["$l\n" for l in read_or_empty("${c.dir}/processes").split("\n") if !l.is_empty() && !l.starts_with("$pid ")]
-    write_private("${c.dir}/processes", std.bytes.of_str(std.text.join(lines, ""))) ?? ()
+/// Loads this model instead of the present one, or none. `loops` and `lean` (little memory, because something is built)
+/// only matter for the small one, and changing them loads it anew.
+pub fn Keeper.use_model(mut k: Keeper, load: Load, loops: u64, lean: bool, why: str) {
+    let to = if load == .Small { Target { load, loops, lean } } else { Target { load } }
+    if to != k.want { k.why = why.clone() }
+    k.want = to
+    k.not_before = 0
+    k.broken.retain { x => x != load }
 }
 
-/// Ends what a crashed run left behind. The engine may have a conversation to store, so there is some time for it.
-pub fn Core.end_old_processes(mut c: Core) needs { World } {
-    let left: Vec<(i32, u64)> = []
-    for line in read_or_empty("${c.dir}/processes").split("\n") {
-        let words = line.split(" ")
-        if words.len() != 2 { continue }
-        let (pid, birth) = (number_of(words[0]), number_of(words[1]))
-        if pid > 1 && pid < 2_147_483_647 && birth > 0 && birth_of(pid.to_i32()) == birth { left.push((pid.to_i32(), birth)) }
+/// Starts the same model anew, because it gives errors.
+pub fn Keeper.restart(mut k: Keeper, why: str) { if k.pid != 0 { k.anew = true; k.why = why.clone() } }
+
+/// Ends the engine for good, after it has stored its conversation.
+pub fn Keeper.stop(mut k: Keeper, why: str) { k.want = Target {}; k.anew = false; k.why = why.clone() }
+
+pub fn Keeper.set_cache(mut k: Keeper, mib: u64) { k.wish.cache = mib }
+pub fn Keeper.set_rest(mut k: Keeper, ms: u64) { k.wish.rest = ms }
+
+/// Stands still at once, or goes on. Our engine is told so, because the graphics chip may be waiting for one of its threads and
+/// a signal would leave it waiting. llama.cpp has no such command and none of such threads, so it gets the signal.
+pub fn Keeper.hold(mut k: Keeper, mut poll: std.sys.Poller, on: bool) needs { World } {
+    if k.wish.hold == on { return }
+    k.wish.hold = on
+    // A model that is still loading goes on, because what is being said now will need it.
+    if k.part != .Ready { return }
+    if k.is_ours() { k.drop_link(mut poll); k.send_orders(mut poll) } else { k.freeze(on) }
+}
+
+priv fn Keeper.freeze(mut k: Keeper, on: bool) needs { World } {
+    if k.pid == 0 { return }
+    let _ = signal_group(k.pid, if on { STOP } else { CONT })
+    k.stopped = on
+    k.still = on
+}
+
+/// Our engine understands orders about memory. A command from config.json is taken for one of ours.
+priv fn Keeper.is_ours(k: Keeper) -> bool { k.outside || !k.command.is_empty() || k.have.load == .Big }
+
+// --- What becomes of them ---
+
+/// Looks after everything. Call it in each round of the loop.
+pub fn Keeper.tend(mut k: Keeper, mut poll: std.sys.Poller, s: Settings) -> Vec<News> needs { World } {
+    let news: Vec<News> = []
+    let now = now_ms()
+    if k.pid != 0 && reap(k.pid) is .Some(how) { k.on_exit(mut poll, how, now, mut news) }
+    if k.outside { k.have = k.want; if k.want.load == .None { k.part = .Off; k.drop_link(mut poll); return news } else if k.part == .Off { k.part = .Starting; k.since = now } }
+    let other = k.have != k.want || k.anew
+    if (k.part is .Starting | .Ready) && other && !k.outside { k.end(mut poll, now) }
+    if k.part == .Stopping && !k.killed && now.saturating_sub(k.since) >= STORE_MS { k.killed = true; let _ = signal_group(k.pid, KILL) }
+    if k.part == .Off && k.pid == 0 && k.want.load != .None && now >= k.not_before && !k.broken.contains(k.want.load) { k.begin(s, now, mut news) }
+    if k.link.is_some() && now.saturating_sub(k.asked) >= LINK_MS && !(k.part == .Starting) { k.drop_link(mut poll) }
+    if k.part == .Starting {
+        if now.saturating_sub(k.since) >= k.ready_timeout_ms {
+            let late = "the model didn't answer within ${k.ready_timeout_ms / 1000} s"
+            if k.outside { k.since = now; news.push(.Failed(late)) } else { k.give_up(late, mut news); k.end(mut poll, now) }
+        }
+        else if k.link.is_none() && now >= k.next_ask {
+            k.next_ask = now + PROBE_MS
+            // llama.cpp answers /v1/models before it has loaded anything; /health says when it is ready.
+            k.ask(mut poll, "GET", if k.is_ours() { "/v1/models" } else { "/health" }, "", false)
+        } else if k.link.is_some() && now.saturating_sub(k.asked) >= LINK_MS { k.drop_link(mut poll) }
     }
-    for p in left { c.log("ending process ${p.0}, which an earlier run left behind"); let _ = signal_group(p.0, CONT); let _ = signal_group(p.0, TERM) }
-    let until = now_ms() + 10_000
-    while now_ms() < until && left.any({ p => birth_of(p.0) == p.1 }) { std.sys.Clock.sleep(std.time.millis(50)) }
-    for p in left { let _ = signal_group(p.0, KILL) }
-    std.sys.Fs.remove("${c.dir}/processes") ?? ()
+    if k.part == .Ready && k.is_ours() && k.link.is_none() && now >= k.next_ask {
+        let settled = if k.done is .Some(d) { d == k.wish } else { k.wish == Orders {} }
+        if !settled { k.send_orders(mut poll) }
+        // Nobody else may have told it anything, but a hold ends by itself after ten minutes.
+        else if k.wish.hold && now.saturating_sub(k.asked) >= 60_000 { k.send_orders(mut poll) }
+    }
+    news
 }
 
-pub fn Core.start_engine(mut c: Core) needs { World } {
-    if c.keeper.part != .Off || c.quitting { return }
-    c.keeper.why = ""
-    c.keeper.since = now_ms()
-    c.keeper.next_probe = c.keeper.since
-    if c.keeper.is_managed() {
-        let child = start(Start { argv: c.keeper.command.clone(), log: "${c.dir}/engine.log" }) catch { std.os.Errno { code } => {
-            c.engine_failed("${c.keeper.command[0]} can't be started: ${std.sys.io_of(code, "").kind.message()}")
+/// Something has happened on the connection to the engine: call it when the queue shows its mark.
+pub fn Keeper.on_event(mut k: Keeper, mut poll: std.sys.Poller) -> Vec<News> needs { World } {
+    let news: Vec<News> = []
+    let .Some(l) = std.mem.take(mut k.link) else { return news }
+    let state = l.step(mut poll, FROM_PROBE << 32, mut k.body)
+    if state is .Open { k.link = .Some(move l); return news }
+    l.close(mut poll)
+    let good = state is .Ended && l.reply.status == 200
+    if k.asks {
+        // Without `/v1/memory` it is another server, and there is nothing to order.
+        if good || (state is .Ended && l.reply.status == 404) {
+            k.done = .Some(k.sent)
+            k.cache = field_number(k.body, "cache_mib")
+            k.still = field_flag(k.body, "still") ?? false
+        } else { k.next_ask = now_ms() + PROBE_MS }
+    } else if good && k.part == .Starting {
+        let name = first_model(k.body)
+        if !name.is_empty() { k.model = name }
+        k.part = .Ready
+        k.why = ""
+        k.done = .None
+        k.next_ask = 0
+        news.push(.Ready(k.model.clone()))
+        if k.wish.hold && !k.is_ours() { k.freeze(true) }
+    }
+    k.body.clear()
+    news
+}
+
+/// Starts the wished model.
+priv fn Keeper.begin(mut k: Keeper, s: Settings, now: u64, mut news: Vec<News>) needs { World } {
+    let argv = k.command.clone()
+    if argv.is_empty() {
+        let .Some(m) = model_for(load_models(k.dir), s, k.want.load) else {
+            k.give_up(if k.want.load == .Big { "there is no large model; get one with: jarvis models add qwen4 --as big" } else { "there is no small model; get one with: jarvis models add dory --as small" }, mut news)
             return
-        } }
-        c.keeper.pid = child.pid
-        c.keeper.killed = false
-        c.note_process(child.pid)
-        write_private("${c.dir}/engine.pid", std.bytes.of_str("${child.pid}\n")) ?? ()
+        }
+        if !(std.sys.Fs.exists(m.file) ?? false) { k.give_up("the file of ${m.name} is missing: ${m.file}", mut news); return }
+        argv = m.command(k.dir, s, k.port, Manner { loops: k.want.loops, lean: k.want.lean, cache: k.wish.cache })
+        k.model = m.name.clone()
+        if m.engine == "smol" { std.sys.Fs.make_dir_all("${k.dir}/kv/${m.name}") ?? () }
     }
-    c.keeper.part = .Starting
+    let child = start(Start { argv: argv.clone(), env: ["GGML_METAL_RESIDENCY_KEEP_ALIVE_S=15"], log: "${k.dir}/engine.log" }) catch { std.os.Errno { code } => { k.give_up("${argv[0]} can't be started: ${std.sys.io_of(code, "").kind.message()}", mut news); return } }
+    k.pid = child.pid
+    k.have = k.want
+    k.part = .Starting
+    k.anew = false
+    k.killed = false
+    k.stopped = false
+    k.still = false
+    k.done = .None
+    k.since = now
+    k.next_ask = now
+    note_process(k.dir, child.pid)
+    write_private("${k.dir}/engine.pid", std.bytes.of_str("${child.pid}\n")) ?? ()
 }
 
-/// Ends the engine. It stores its conversation before it goes.
-pub fn Core.stop_engine(mut c: Core, again: bool, why: str) needs { World } {
-    c.keeper.again = again
-    c.keeper.why = why.clone()
-    c.drop_probe()
-    if c.keeper.pid == 0 {
-        c.keeper.part = .Off
-        if again { c.start_engine(); c.keeper.why = why.clone() }
+/// Asks the engine to end. It stores its conversation first.
+priv fn Keeper.end(mut k: Keeper, mut poll: std.sys.Poller, now: u64) needs { World } {
+    k.drop_link(mut poll)
+    if k.pid == 0 { k.part = .Off; return }
+    if k.part == .Stopping { return }
+    k.part = .Stopping
+    k.since = now
+    let _ = signal_group(k.pid, TERM)
+    // Who stands still can't end.
+    if k.stopped { let _ = signal_group(k.pid, CONT); k.stopped = false }
+}
+
+priv fn Keeper.give_up(mut k: Keeper, why: str, mut news: Vec<News>) {
+    k.why = why.clone()
+    if !k.broken.contains(k.want.load) { k.broken.push(k.want.load) }
+    news.push(.Failed(why.clone()))
+}
+
+priv fn Keeper.on_exit(mut k: Keeper, mut poll: std.sys.Poller, how: std.sys.Exit, now: u64, mut news: Vec<News>) needs { World } {
+    // Whoever it left behind goes, too.
+    let _ = signal_group(k.pid, KILL)
+    forget_process(k.dir, k.pid)
+    std.sys.Fs.remove("${k.dir}/engine.pid") ?? ()
+    let part = k.part
+    k.drop_link(mut poll)
+    k.pid = 0
+    k.part = .Off
+    k.have = Target {}
+    k.anew = false
+    k.cache = 0
+    k.still = false
+    if part == .Stopping { if k.want.load == .None { news.push(.Gone) }; return }
+    let last = last_line(read_or_empty("${k.dir}/engine.log"))
+    let end = match how { .Signal { number } => "was ended by signal $number", .Code { code } => "ended with code $code", _ => "ended" }
+    let why = "the model $end: $last"
+    // Our engine says with code 70 that macOS has taken the graphics chip from it and that a new start helps.
+    if how is .Code { code: 70 } && now.saturating_sub(k.since) > 10_000 { k.not_before = now; k.why = why.clone(); news.push(.Down(why)); return }
+    k.deaths.push(now)
+    k.deaths.retain { t => now - t < DEATH_MS }
+    if k.deaths.len() >= DEATHS {
+        k.deaths.clear()
+        k.give_up("$why. It happened $DEATHS times, so I don't start it again by myself", mut news)
         return
     }
-    if c.keeper.part == .Stopping { return }
-    c.keeper.part = .Stopping
-    c.keeper.since = now_ms()
-    let _ = signal_group(c.keeper.pid, TERM)
-}
-
-priv fn Core.drop_probe(mut c: Core) needs { World } {
-    if std.mem.take(mut c.keeper.probe) is .Some(l) { l.close(mut c.poll) }
-    c.keeper.probe_body.clear()
-}
-
-/// Nobody can work without the engine, so all who would now are told.
-priv fn Core.engine_failed(mut c: Core, why: str) needs { World } {
-    c.drop_probe()
-    c.keeper.why = why.clone()
-    if c.keeper.pid != 0 { c.stop_engine(false, why) } else { c.keeper.part = .Off }
-    c.log(why)
-    let any = false
-    for i in 0..c.agents.len() {
-        if !c.agents[i].busy || c.agents[i].doing != .InLine { continue }
-        let sid = c.agents[i].sid.clone()
-        c.call("post", "/api/session/$sid/interrupt", "", .Nothing)
-        c.fail_agent(i, why)
-        any = true
-    }
-    if !any { c.tell("error", "\"text\":${q(why)}") }
-}
-
-pub fn Core.tend_engine(mut c: Core) needs { World } {
-    let now = now_ms()
-    if c.keeper.pid != 0 && reap(c.keeper.pid) is .Some(_) {
-        let gone = c.keeper.pid
-        let _ = signal_group(gone, KILL)
-        c.keeper.pid = 0
-        std.sys.Fs.remove("${c.dir}/engine.pid") ?? ()
-        c.forget_process(gone)
-        c.loaded = ""
-        match c.keeper.part {
-            .Stopping => {
-                c.keeper.part = .Off
-                if c.keeper.again && !c.quitting { let why = c.keeper.why.clone(); c.start_engine(); if c.keeper.part != .Off { c.keeper.why = why } }
-            },
-            .Starting => { c.engine_failed("The engine ended while it was starting: ${last_line(read_or_empty("${c.dir}/engine.log"))}") },
-            _ => { c.drop_probe(); c.keeper.part = .Off; c.keeper.why = "the engine ended by itself" },
-        }
-    }
-    if c.keeper.part == .Stopping && !c.keeper.killed && now.saturating_sub(c.keeper.since) >= STORE_MS {
-        c.keeper.killed = true
-        let _ = signal_group(c.keeper.pid, KILL)
-    }
-    if c.keeper.part == .Starting {
-        if now.saturating_sub(c.keeper.since) >= c.keeper.ready_timeout_ms { c.engine_failed("The engine didn't answer within ${c.keeper.ready_timeout_ms / 1000} s."); return }
-        if c.keeper.probe.is_none() && now >= c.keeper.next_probe {
-            c.keeper.next_probe = now + PROBE_MS
-            let addr = c.keeper.addr
-            c.keeper.probe = (try send_request(mut c.poll, FROM_PROBE << 32, addr, "GET", "/v1/models", [])).ok()
-        }
-    }
+    // At once the first time, then with a pause: often there wasn't enough memory for a moment.
+    k.not_before = if k.deaths.len() < 2 { now } else { now + 5000 }
+    k.why = why.clone()
+    news.push(.Down(why))
 }
 
 priv fn last_line(log: str) -> str {
@@ -152,18 +277,26 @@ priv fn last_line(log: str) -> str {
     if lines.is_empty() { "it said nothing" } else { one_line(lines[lines.len() - 1], 200) }
 }
 
-pub fn Core.on_probe(mut c: Core) needs { World } {
-    let .Some(l) = std.mem.take(mut c.keeper.probe) else { return }
-    let state = l.step(mut c.poll, FROM_PROBE << 32, mut c.keeper.probe_body)
-    if state is .Open { c.keeper.probe = .Some(move l); return }
-    l.close(mut c.poll)
-    if state is .Ended && l.reply.status == 200 && c.keeper.part == .Starting {
-        c.keeper.model = first_model(c.keeper.probe_body)
-        c.keeper.part = .Ready
-        c.keeper.why = ""
-        c.events.tell(wall_ms(), "guard", "\"level\":\"free\",\"action\":\"ready\",\"why\":\"the engine is ready\"")
-    }
-    c.keeper.probe_body.clear()
+priv fn Keeper.ask(mut k: Keeper, mut poll: std.sys.Poller, method: str, path: str, body: str, orders: bool) needs { World } {
+    k.body.clear()
+    k.asks = orders
+    k.asked = now_ms()
+    let addr = k.addr
+    k.link = (try send_request(mut poll, FROM_PROBE << 32, addr, method, path, std.bytes.of_str(body))).ok()
+    if k.link.is_none() { k.next_ask = k.asked + PROBE_MS }
+}
+
+/// Sends all orders together, so that one that got lost comes along with the next. Its own size isn't an order: 0 means
+/// that nobody has said anything about it.
+priv fn Keeper.send_orders(mut k: Keeper, mut poll: std.sys.Poller) needs { World } {
+    k.sent = k.wish
+    let cache = if k.wish.cache == 0 { "" } else { "\"cache_mib\":${k.wish.cache}," }
+    k.ask(mut poll, "POST", "/v1/memory", "{$cache\"pause_ms\":${k.wish.rest},\"hold\":${k.wish.hold}}", true)
+}
+
+priv fn Keeper.drop_link(mut k: Keeper, mut poll: std.sys.Poller) needs { World } {
+    if std.mem.take(mut k.link) is .Some(l) { l.close(mut poll) }
+    k.body.clear()
 }
 
 priv fn first_model(raw: [u8]) -> str {
@@ -173,15 +306,82 @@ priv fn first_model(raw: [u8]) -> str {
     } catch { std.json.Bad { .. } => "" }
 }
 
-/// Tells the screen how the engine is, when that changed.
-pub fn Core.tell_engine(mut c: Core) needs { World } {
-    let agent = ""
-    let state = match c.keeper.part { .Off => "off", .Starting => "starting", .Stopping => "off", .Ready => "ready" }
-    for a in c.agents { if a.doing is .Thinking | .Writing && c.keeper.is_ready() { agent = a.id.clone(); state = if a.doing == .Writing { "writing" } else { "reading" } } }
-    let fields = "\"state\":\"$state\",\"agent\":${q(agent)},\"cache_mib\":0,\"why\":${q(c.keeper.why)}"
-    if fields == c.keeper.told { return }
-    c.keeper.told = fields.clone()
-    c.tell("engine", fields)
+/// Ends it without mercy.
+pub fn Keeper.kill(k: Keeper) needs { World } { let _ = signal_group(k.pid, KILL) }
+
+/// How soon `tend` has something to do, in milliseconds.
+pub fn Keeper.rest_ms(k: Keeper) -> u64 {
+    if k.part is .Starting | .Stopping { return 50 }
+    if k.is_changing() || (k.part == .Ready && k.is_ours() && k.done != .Some(k.wish) && k.wish != Orders {}) { 50 } else { 1000 }
 }
 
-pub fn Keeper.kill(k: Keeper) needs { World } { let _ = signal_group(k.pid, KILL) }
+// --- What a crash leaves behind ---
+
+/// Notes a process, so that the next run can end it when this one crashes. The time of its birth goes along, because
+/// numbers are used again.
+pub fn note_process(dir: str, pid: i32) needs { World } { append_private("$dir/processes", "$pid ${birth_of(pid)}\n") ?? () }
+
+/// Takes a process that has ended off the list.
+pub fn forget_process(dir: str, pid: i32) needs { World } {
+    let lines = ["$l\n" for l in read_or_empty("$dir/processes").split("\n") if !l.is_empty() && !l.starts_with("$pid ")]
+    write_private("$dir/processes", std.bytes.of_str(std.text.join(lines, ""))) ?? ()
+}
+
+/// Ends what a crashed run left behind, and says which. The engine may have a conversation to store, so there is some time for it.
+pub fn end_old_processes(dir: str) -> Vec<i32> needs { World } {
+    let left: Vec<(i32, u64)> = []
+    for line in read_or_empty("$dir/processes").split("\n") {
+        let words = line.split(" ")
+        if words.len() != 2 { continue }
+        let (pid, birth) = (number_of(words[0]), number_of(words[1]))
+        if pid > 1 && pid < 2_147_483_647 && birth > 0 && birth_of(pid.to_i32()) == birth { left.push((pid.to_i32(), birth)) }
+    }
+    for p in left { let _ = signal_group(p.0, CONT); let _ = signal_group(p.0, TERM) }
+    let until = now_ms() + 10_000
+    while now_ms() < until && left.any({ p => birth_of(p.0) == p.1 }) { std.sys.Clock.sleep(std.time.millis(50)) }
+    for p in left { let _ = signal_group(p.0, KILL) }
+    std.sys.Fs.remove("$dir/processes") ?? ()
+    [p.0 for p in left]
+}
+
+// --- The hand-over between two models ---
+
+/// What the next model has to know. The program writes it from what it has anyway; no model is asked.
+pub struct Handover {
+    /// What the user wants, in their own words.
+    pub task: str = ""
+    /// How far it is: jobs, files that were changed, what runs.
+    pub state: Vec<str> = []
+    /// The last messages, oldest first: who, and what.
+    pub said: Vec<(str, str)> = []
+    /// Calls whose result hasn't come yet.
+    pub open: Vec<str> = []
+}
+
+/// As text of at most so many tokens. The task and the open calls always stay; old messages go first. English text has about
+/// four bytes a token, code and paths about three; three is taken.
+pub fn Handover.text(h: Handover, tokens: u64) -> str {
+    let most = std.num.max(tokens, 100) * 3
+    let out = "[Hand-over. Another model worked on this until now. Go on from here; don't greet, don't repeat.]\n"
+    if !h.task.is_empty() { out.push("Task: ${head(h.task, most / 3)}\n") }
+    if !h.open.is_empty() { out.push("Not finished yet: ${head(std.text.join(h.open, "; "), most / 6)}\n") }
+    if !h.state.is_empty() { out.push("State:\n${head(std.text.join(["- ${one_line(s, 200)}" for s in h.state], "\n"), most / 4)}\n") }
+    let left = most.saturating_sub(out.len() + 20)
+    let lines: Vec<str> = []
+    let i = h.said.len()
+    while i > 0 {
+        i -= 1
+        let m = h.said[i]
+        // The newest message may be long, older ones only show what it was about.
+        let line = "${m.0}: ${head(m.1.trim(), if i + 1 == h.said.len() { std.num.min(left, most / 3) } else { 400 })}"
+        if line.len() + 1 > left { break }
+        left -= line.len() + 1
+        lines.push(line)
+    }
+    if !lines.is_empty() {
+        out.push("Last messages:\n")
+        let k = lines.len()
+        while k > 0 { k -= 1; out.push(lines[k]); out.push("\n") }
+    }
+    out
+}

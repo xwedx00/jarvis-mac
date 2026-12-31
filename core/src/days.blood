@@ -110,9 +110,15 @@ pub fn Words.new() -> Words {
 /// The value of a number, spoken or written, or nothing.
 pub fn Words.number(w: Words, word: str) -> Option<u64> {
     if !word.is_empty() && std.text.is_ascii_digit(word.byte(0)) { return (try std.num.parse_u64(word)).ok() }
-    w.numbers.get_cloned(std.hash.fnv1a32(word))
+    if w.numbers.get_cloned(std.hash.fnv1a32(word)) is .Some(n) { return .Some(n) }
+    // "fifty seven", "twenty third"
+    let gap = word.find(" ") ?? return .None
+    let tens = w.numbers.get_cloned(std.hash.fnv1a32(word[..gap])) ?? return .None
+    let ones = w.numbers.get_cloned(std.hash.fnv1a32(word[gap + 1..])) ?? return .None
+    if is_tens(tens) && ones >= 1 && ones <= 9 { .Some(tens + ones) } else { .None }
 }
 
+priv fn is_tens(n: u64) -> bool { n >= 20 && n <= 90 && n % 10 == 0 }
 priv fn is_vowel(b: u8) -> bool { b is 'a' | 'e' | 'i' | 'o' | 'u' | 'y' }
 priv fn ends(b: [u8], s: [u8]) -> bool { b.len() >= s.len() && std.bytes.cmp(b[b.len() - s.len()..], s) is .Equal }
 
@@ -175,7 +181,16 @@ pub fn Words.terms(w: Words, text: [u8], mut small: std.bytes.Bytes, mut out: Ve
         if to == at || to - at > 64 { continue }
         let word = small.view_range(at, to)
         if !every && w.empty.contains(std.hash.fnv1a32(word)) { continue }
-        out.push(Term { hash: w.stem_of(word), at: at.to_u32(), to: to.to_u32(), capital })
+        let hash = w.stem_of(word)
+        // "fifty seven" is one number, so that it is found as 57.
+        if out.len() > 0 && w.numbers.get_cloned(std.hash.fnv1a32(word)) is .Some(ones) && ones >= 1 && ones <= 9 {
+            let last = out[out.len() - 1]
+            if last.to.to_u64() + 1 == at && w.numbers.get_cloned(std.hash.fnv1a32(small.view_range(last.at.to_u64(), last.to.to_u64()))) is .Some(tens) && is_tens(tens) {
+                out[out.len() - 1] = Term { hash: std.hash.fnv1a32("${tens + ones}"), at: last.at, to: to.to_u32(), capital: last.capital }
+                continue
+            }
+        }
+        out.push(Term { hash, at: at.to_u32(), to: to.to_u32(), capital })
     }
 }
 
@@ -258,6 +273,13 @@ const PIECE_WORDS: u64 = 60
 /// More of one text isn't indexed.
 const PIECE_MOST: u64 = 40
 
+/// Other words with which somebody may ask for a line, thought of by the model while it learned: `cues/2026-12.txt`. They
+/// stand in the index like words that mean about the same, and are never shown to anybody.
+pub struct Cue { pub at: Moment, pub text: str, pub words: str }
+
+/// A line is known by its day and the hash of its text, so that the file of the cues tells nothing by itself.
+priv fn cue_key(day: i64, text: [u8]) -> str { "${day_text(day)} ${std.hash.fnv1a32(text)}" }
+
 /// The index of one month while it is made or added to.
 priv struct Shelf {
     month: u64
@@ -268,6 +290,7 @@ priv struct Shelf {
     stamps: Vec<Stamp> = []
     small: std.bytes.Bytes = std.bytes.Bytes.new()
     terms: Vec<Term> = []
+    cues: Map<str, str> = Map.new()
 }
 
 priv fn Shelf.count(s: Shelf) -> u64 { s.rows.len() / ROW }
@@ -279,6 +302,7 @@ priv fn length_class(words: u64) -> u64 { if words <= 3 { 0 } else if words <= 6
 priv fn Shelf.take(mut s: Shelf, w: Words, text: [u8], at: u64, day: i64, minute: u64, who: Who) {
     let from: u64 = 0
     let pieces: u64 = 0
+    let cue = if s.cues.is_empty() { "" } else { s.cues.get_cloned(cue_key(day, text)) ?? "" }
     while from < text.len() && pieces < PIECE_MOST {
         let to = piece_end(text, from)
         let k = s.count()
@@ -294,6 +318,10 @@ priv fn Shelf.take(mut s: Shelf, w: Words, text: [u8], at: u64, day: i64, minute
             while j < hashes.len() && hashes[j] == hashes[i] { j += 1 }
             s.marks.push((hashes[i].to_u64() << 32) | (k << 8) | (class << 2) | std.num.min(j - i, 3))
             i = j
+        }
+        if pieces == 0 && !cue.is_empty() {
+            w.terms(cue, mut s.small, mut s.terms)
+            for t in s.terms { if !hashes.contains(t.hash) { s.marks.push((t.hash.to_u64() << 32) | (k << 8) | (class << 2)) } }
         }
         from = to
         pieces += 1
@@ -390,7 +418,7 @@ priv fn parts_of(b: [u8]) -> Option<Parts> {
     let rows = HEAD + n * STAMP
     let terms = rows + count * ROW
     let from = terms + n_terms * 12
-    if places > b.len() || from + places != b.len() || n > 31 || count > 1 << 20 { return .None }
+    if places > b.len() || from + places != b.len() || n > 32 || count > 1 << 20 { return .None }
     .Some(Parts { stamps: n, rows, count, terms, n_terms, places: from, end: b.len() })
 }
 
@@ -424,7 +452,7 @@ priv fn Tally.start(mut t: Tally, count: u64) {
 priv fn Tally.mark(mut t: Tally, k: u64, group: u64, near: bool, info: u64) {
     if k >= t.own.len() { return }
     let shift = group * 4
-    let value: u64 = if near { 1 } else if info & 3 >= 2 { 3 } else { 2 }
+    let value: u64 = if near || info & 3 == 0 { 1 } else if info & 3 >= 2 { 3 } else { 2 }
     let old = (t.own[k] >> shift) & 15
     if value > old { t.own[k] = t.own[k] ^ ((old ^ value) << shift) }
     t.class[k] = ((info >> 2) & 7).to_u8()
@@ -485,11 +513,30 @@ pub struct Span { pub from: i64, pub to: i64 }
 
 pub fn Span.has(s: Span, day: i64) -> bool { day >= s.from && day <= s.to }
 
+/// What was matched just before and after a piece, in the same talk. An answer often holds none of the words of its
+/// question: "Ursel comes on Friday." "What time is her train?" "Ten past seven." What came from outside doesn't count.
+priv fn beside_of(t: Tally, rows: [u8], k: u64, first: i64, r: Row) -> u64 {
+    let out: u64 = 0
+    for step in 0..3 {
+        // One before, one after, two before.
+        let at = if step == 1 { k + 1 } else if step == 0 { k - std.num.min(k, 1) } else { k - std.num.min(k, 2) }
+        if at == k || at >= t.own.len() || t.own[at] == 0 || (step == 2 && k < 2) { continue }
+        let o = row_at(rows, at, first)
+        let far = if o.minute > r.minute { o.minute - r.minute } else { r.minute - o.minute }
+        if o.day != r.day || far > SAME_TALK || o.who == .Read { continue }
+        for g in 0..MOST_SOUGHT {
+            let v = (t.own[at] >> (g * 4)) & 15
+            if v > (out >> (g * 4)) & 15 { out = (out & ~(15u64 << (g * 4))) | (v << (g * 4)) }
+        }
+    }
+    out
+}
+
 priv fn collect_hits(t: Tally, rows: [u8], month: u64, first: i64, before: Moment, span: Option<Span>, mut out: Vec<Hit>) {
     let n = t.own.len()
     for k in 0..n {
         let own = t.own[k]
-        let left = if k > 0 { t.own[k - 1] } else { 0 }
+        let left = (if k > 0 { t.own[k - 1] } else { 0 }) | (if k > 1 { t.own[k - 2] } else { 0 })
         let right = if k + 1 < n { t.own[k + 1] } else { 0 }
         let quiet = (own | left | right) == 0
         if quiet && span.is_none() { continue }
@@ -497,12 +544,7 @@ priv fn collect_hits(t: Tally, rows: [u8], month: u64, first: i64, before: Momen
         if quiet && !(span is .Some(s) && s.has(r.day)) { continue }
         // Nothing from after the moment that is asked from: a replayed day must not know its future.
         if r.day > before.day || (r.day == before.day && r.minute > before.minute) { continue }
-        let beside: u64 = 0
-        if left != 0 { let l = row_at(rows, k - 1, first); if l.day == r.day && r.minute - std.num.min(l.minute, r.minute) <= SAME_TALK { beside = left } }
-        if right != 0 {
-            let l = row_at(rows, k + 1, first)
-            if l.day == r.day && l.minute - std.num.min(l.minute, r.minute) <= SAME_TALK { for g in 0..MOST_SOUGHT { let v = (right >> (g * 4)) & 15; if v > (beside >> (g * 4)) & 15 { beside = (beside & ~(15u64 << (g * 4))) | (v << (g * 4)) } } }
-        }
+        let beside = beside_of(t, rows, k, first, r)
         if (own | beside) == 0 && !(span is .Some(s) && s.has(r.day)) { continue }
         out.push(Hit { month, row: k, own, beside, class: t.class[k].to_u64(), at: r })
     }
@@ -530,6 +572,14 @@ pub struct Days {
 priv fn Days.file(d: Days, day: i64) -> str { "${d.dir}/days/${day_text(day)}.md" }
 priv fn Days.index_file(d: Days, month: u64) -> str { "${d.dir}/index/${month_name(month)}.idx" }
 
+priv fn Days.cue_file(d: Days, month: u64) -> str { "${d.dir}/cues/${month_name(month)}.txt" }
+
+/// The file of the cues counts as day 0 of its month.
+priv fn Days.cue_stamp(d: Days, month: u64) -> Vec<Stamp> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(d.cue_file(month)) ?? return []
+    [Stamp { day: 0, len: st.len, changed: st.modified.ns }]
+}
+
 priv fn Days.stamp(d: Days, day: i64) -> Option<Stamp> needs { std.sys.Fs } {
     let st = std.sys.Fs.stat(d.file(day)) ?? return .None
     .Some(Stamp { day, len: st.len, changed: st.modified.ns })
@@ -537,7 +587,7 @@ priv fn Days.stamp(d: Days, day: i64) -> Option<Stamp> needs { std.sys.Fs } {
 
 /// Opens the memory of the days. What is missing is made by `tend`.
 pub fn Days.open(dir: str, today: i64) -> Days needs { std.sys.Fs } {
-    for x in ["$dir/days", "$dir/index"] { std.sys.Fs.make_dir_all(x) ?? () }
+    for x in ["$dir/days", "$dir/index", "$dir/cues"] { std.sys.Fs.make_dir_all(x) ?? () }
     let d = Days { dir: dir.clone(), words: Words.new(), now: Shelf { month: month_of(today) } }
     d.look()
     d
@@ -559,7 +609,8 @@ priv fn Days.look(mut d: Days) needs { std.sys.Fs } {
         let j = i
         while j < there.len() && month_of(there[j]) == month { j += 1 }
         if month < d.now.month {
-            let stamps = [s for day in there[i..j] if d.stamp(day) is .Some(s)]
+            let stamps = d.cue_stamp(month)
+            for day in there[i..j] { if d.stamp(day) is .Some(s) { stamps.push(s) } }
             match d.read_index(month, stamps) {
                 .Ok(count) => d.volumes.push(Volume { month, count }),
                 .Err(why) => { d.missing.push(month); if !why.is_empty() { d.remarks.push("${month_name(month)}: $why") } },
@@ -587,7 +638,12 @@ priv fn Days.read_index(mut d: Days, month: u64, stamps: Vec<Stamp>) -> Result<u
 
 /// Reads all days of a month from their files.
 priv fn Days.shelve(d: Days, month: u64) -> Shelf needs { std.sys.Fs } {
-    let s = Shelf { month }
+    let s = Shelf { month, stamps: d.cue_stamp(month) }
+    for line in read_or_empty(d.cue_file(month)).split("\n") {
+        // "2026-12-31 4711 words"
+        let at = line.find_from(" ", std.num.min(line.len(), 11)) ?? continue
+        s.cues.insert(line[..at].clone(), line[at + 1..].clone())
+    }
     let first = first_day(month)
     for day in first..first_day(month + 1) {
         let stamp = d.stamp(day) ?? continue
@@ -622,6 +678,7 @@ pub fn Days.tend(mut d: Days) -> bool needs { std.sys.Fs } {
 }
 
 pub fn Days.is_behind(d: Days) -> bool { !d.missing.is_empty() }
+pub fn Days.missing_months(d: Days) -> Vec<str> { [month_name(m) for m in d.missing] }
 pub fn Days.count(d: Days) -> u64 { let n = d.now.count(); for v in d.volumes { n += v.count }; n }
 
 /// Notices a new month, and files of this month that somebody else has changed.
@@ -632,7 +689,7 @@ pub fn Days.refresh(mut d: Days, today: i64) needs { std.sys.Fs } {
         d.read_month()
         return
     }
-    for s in d.now.stamps { if d.stamp(s.day) != .Some(s) { d.read_month(); return } }
+    for s in d.now.stamps { if s.day != 0 && d.stamp(s.day) != .Some(s) { d.read_month(); return } }
 }
 
 /// Writes down what was said or done. The text is on the disk when this returns.
@@ -724,6 +781,24 @@ pub fn Days.all_days(d: Days) -> Vec<i64> needs { std.sys.Fs } {
     out
 }
 
+/// Keeps the cues of some lines and takes them into the index.
+pub fn Days.add_cues(mut d: Days, cues: Vec<Cue>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let months: Vec<u64> = []
+    for c in cues {
+        let month = month_of(c.at.day)
+        append_private(d.cue_file(month), "${cue_key(c.at.day, std.bytes.of_str(c.text.replace("\n", "\n  ")))} ${c.words}\n")?
+        if !months.contains(month) { months.push(month) }
+    }
+    for m in months { d.stale(m) }
+}
+
+/// The index of a month has to be made again.
+priv fn Days.stale(mut d: Days, month: u64) needs { std.sys.Fs } {
+    if month == d.now.month { d.read_month(); return }
+    d.volumes.retain { v => v.month != month }
+    if !d.missing.contains(month) { d.missing.push(month) }
+}
+
 /// Takes entries out of the file of a day and out of the index. The file is replaced as a whole.
 pub fn Days.cut(mut d: Days, day: i64, gone: Vec<Entry>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let file = std.sys.Fs.read(d.file(day))?
@@ -737,9 +812,10 @@ pub fn Days.cut(mut d: Days, day: i64, gone: Vec<Entry>) needs { std.sys.Fs } fa
     out.push_bytes(file[at..])
     std.sys.Fs.write_atomic(d.file(day), out)?
     let month = month_of(day)
-    if month == d.now.month { d.read_month(); return }
+    let keys = [cue_key(day, std.bytes.of_str(g.text.replace("\n", "\n  "))) for g in gone]
+    let cues = read_or_empty(d.cue_file(month))
+    if !cues.is_empty() { write_private(d.cue_file(month), std.text.join([l.clone() for l in cues.split("\n") if !keys.any({ k => l.starts_with("$k ") })], "\n"))? }
     // The old index still knows the words, so it goes at once and not when there is time.
     std.sys.Fs.remove(d.index_file(month)) ?? ()
-    d.volumes.retain { v => v.month != month }
-    if !d.missing.contains(month) { d.missing.push(month) }
+    d.stale(month)
 }

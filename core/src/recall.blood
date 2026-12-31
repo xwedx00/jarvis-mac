@@ -9,19 +9,16 @@ pub struct MemoryLimits {
     pub lines: u64 = 4
     pub tokens: u64 = 120
     /// How well a line has to fit, 0 to 1: for a question, and for anything else the user says.
-    pub question: f64 = 0.42
+    pub question: f64 = 0.35
     pub statement: f64 = 0.72
+    /// Below this the lines are marked as uncertain, and there are fewer.
+    pub sure: f64 = 0.5
+    pub unsure_lines: u64 = 3
     /// The same for the tool.
+    pub tool: f64 = 0.2
     pub tool_lines: u64 = 10
     pub tool_tokens: u64 = 400
-    pub cue: f64 = 0.45
-    pub blend: f64 = 0.0
-    pub enough: f64 = 10.0
 }
-
-/// How much of the question a line covers, 0 to 1: the share of its words, weighted by how rare they are, and how much
-/// was matched at all. The second part helps questions with much talk around few words that tell something.
-priv fn MemoryLimits.share(l: MemoryLimits, matched: f64, total: f64) -> f64 { (1.0 - l.blend) * matched / total + l.blend * std.f64.min(1.0, matched / l.enough) }
 
 pub struct Memory {
     pub dir: str
@@ -35,7 +32,7 @@ pub struct Memory {
 }
 
 /// Everyday words that people use for each other. The first search is always for the word itself; these count less.
-priv const ALIKE: str = "mum mother mama mam|dad father papa|parents mum dad mother father|brother sibling|sister sibling|sibling brother sister|daughter girl kid child|son boy kid child|child kid baby son daughter|husband partner spouse man|wife partner spouse|partner husband wife boyfriend girlfriend spouse|grandmother gran granny nan grandma|grandfather grandad granddad grandpa|aunt auntie|friend mate buddy pal|neighbour neighbor door|colleague coworker workmate|boss manager supervisor chief head|landlord landlady owner|housemate flatmate roommate lodger|lady woman|guy man bloke|people guest visitor|car vehicle van truck automobile drive|bicycle bike cycle|train rail railway platform station|plane flight fly airline airport|bus coach|trip travel journey holiday vacation tour|holiday vacation trip break|hotel hostel guesthouse stay accommodation|stay hotel accommodation cabin|passport document visa|ticket booking reservation|book reserve reservation table|house home flat apartment place|flat apartment place|room bedroom|studio office workshop|office work workplace studio|address live street lane road house|live home address move|move relocate|garden yard lawn plant|shed garage|key lock spare|code pin password combination number|password code login passphrase wifi|wifi internet network router broadband|internet wifi broadband|phone mobile cell call number|call ring phone|email mail|laptop computer mac notebook|computer laptop pc machine|program app software application|software app program|bug error fail issue problem|test check|build compile|file folder document|doctor gp physician clinic|dentist tooth dental|tooth dentist crown filling|physio therapist exercise|vet animal|hospital clinic ward surgery|operation surgery procedure|medicine pill tablet drug medication dose|pill tablet medicine|dose milligram microgram medicine tablet|swallow take tablet pill|ill sick unwell|pain hurt ache sore|knee leg|leg knee|allergic intolerant reaction|pollen hay fever|injection jab vaccine shot vaccination|glasses optician eye|diet vegetarian vegan eat|eat allergic diet vegetarian vegan avoid|cook eat food recipe allergic|bake cake bread eat allergic|vegetarian vegan meat|job work position role career|work job employer company|employer company work|profession job work|salary pay wage income|pay cost price charge bill|cost price pay charge expensive cheap fee|price cost rate fee|charge rate price fee|rate charge price hour|money budget cost price fund cash|budget money|bill invoice|invoice bill|bank account|insurance insurer cover policy|contract plan agreement tariff|buy purchase order get|purchase buy|sell sale|shop store market supermarket|present gift|gift present|birthday born party|marry wed bride groom ceremony|venue place hall location|party celebration|eat food meal dinner lunch|dinner supper meal eat|lunch meal eat|breakfast meal|restaurant eat dinner lunch cafe table|cafe coffee|cook bake recipe|bake bread cake sourdough|bread sourdough loaf|drink beer wine tea coffee|wine vineyard winery|vineyard winery wine|fruit apple|vegetable veg|dog puppy pet walk|cat kitten pet|pet dog cat|school class teacher|teacher teach lesson tutor|lesson class course teach|course class lesson|learn study course lesson|instrument play piano guitar violin|music song sing choir band|choir sing rehearsal|rehearsal practice choir|song music piece|radio set receiver|film movie cinema|movie film|series show|read novel book|author writer|write author|sport match game|match game|climb boulder|run jog|swim pool|gym fitness locker|walk hike|weather rain sun|rain wet|cold winter|hot heat warm|heat warm radiator boiler|boiler heat|big size large area roomy|size big large area metre|small tiny little|tiny small|high height tall|long length|old age|age old year|weigh heavy kilo|fast quick speed|begin start|start begin|end finish stop|finish done complete end|delay late postpone|postpone move delay hold|cancel off|pause hold stop|hold pause|change switch|repair fix mend restore|fix repair mend|break fault damage|clean wash|washing laundry|rubbish bin trash waste|parcel package delivery|deliver delivery parcel|send post|receive arrive|arrive land come|leave depart|depart leave|meet meeting appointment|meeting appointment call|appointment meeting visit booked|visit see|see visit|talk speech presentation present lecture|present presentation talk|presentation talk present|boss manager|customer client|client customer|favourite prefer love like|prefer favourite like|love like favourite|hate dislike|want wish like|plan idea|decide decision choose|choose pick decide|pick choose|shift night rota schedule|schedule rota timetable plan|christmas xmas december|summer june july august|spring march april may|autumn fall september october november|winter december january february|morning early|evening tonight night|weekend saturday sunday|street road lane|town city village|city town|country abroad|abroad country travel|sea beach coast|lake water|river water|water river lake sea drain|bird feeder|fuel petrol diesel gas|petrol diesel fuel|colour paint|paint colour|clothes dress suit shirt|dress suit clothes|shoe boot|bag suitcase|pen pencil|name call|nickname call name|surname name"
+priv const ALIKE: str = "mum mother mama mam|dad father papa|parents mum dad mother father|brother sibling|sister sibling|sibling brother sister|daughter girl kid child|son boy kid child|child kid baby son daughter|husband partner spouse man|wife partner spouse|partner husband wife boyfriend girlfriend spouse|grandmother gran granny nan grandma|grandfather grandad granddad grandpa|aunt auntie|friend mate buddy pal|neighbour neighbor door|colleague coworker workmate|boss manager supervisor chief head|landlord landlady owner|housemate flatmate roommate lodger|lady woman|guy man bloke|people guest visitor|car vehicle van truck automobile drive|bicycle bike cycle|train rail railway platform station|plane flight fly airline airport|bus coach|trip travel journey holiday vacation tour|holiday vacation trip|hotel hostel guesthouse stay accommodation|stay hotel accommodation cabin|passport document visa|ticket booking reservation|book reserve reservation table|house home flat apartment place|flat apartment place|room bedroom|studio office workshop|office work workplace studio|address live street lane road house|live home address move|move relocate|garden yard lawn plant|shed garage|key lock spare|code pin password combination number|password code login passphrase wifi|wifi internet network router broadband|internet wifi broadband|phone mobile cell call number|call ring phone|email mail|laptop computer mac notebook|computer laptop pc machine|program app software application|software app program|bug error fail issue problem|test check|build compile|file folder document|doctor gp physician clinic|dentist tooth dental|tooth dentist crown filling|physio therapist exercise|vet animal|hospital clinic ward surgery|operation surgery procedure|medicine pill tablet drug medication dose|pill tablet medicine|dose milligram microgram medicine tablet|swallow take tablet pill|ill sick unwell|pain hurt ache sore|knee leg|leg knee|allergic intolerant reaction|pollen hay fever|injection jab vaccine shot vaccination|glasses optician eye|diet vegetarian vegan eat|eat allergic diet vegetarian vegan avoid|cook eat food recipe allergic|bake cake bread eat allergic|vegetarian vegan meat|job work position role career|work job employer company|employer company work|profession job work|salary pay wage income|pay cost price charge bill|cost price pay charge expensive cheap fee|price cost rate fee|charge rate price fee|rate charge price hour|money budget cost price fund cash|budget money|bill invoice|invoice bill|bank account|insurance insurer cover policy|contract plan agreement tariff|buy purchase order get|purchase buy|sell sale|shop store market supermarket|present gift|gift present|birthday born party|marry wed bride groom ceremony|venue place hall location|party celebration|eat food meal dinner lunch|dinner supper meal eat|lunch meal eat|breakfast meal|restaurant eat dinner lunch cafe table|cafe coffee|cook bake recipe|bake bread cake sourdough|bread sourdough loaf|drink beer wine tea coffee|wine vineyard winery|vineyard winery wine|fruit apple|vegetable veg|dog puppy pet walk|cat kitten pet|pet dog cat|school class teacher|teacher teach lesson tutor|lesson class course teach|course class lesson|learn study course lesson|instrument play piano guitar violin|music song sing choir band|choir sing rehearsal|rehearsal practice choir|song music piece|radio set receiver|film movie cinema|movie film|series show|read novel book|author writer|write author|sport match game|match game|climb boulder|run jog|swim pool|gym fitness locker|walk hike|weather rain sun|rain wet|cold winter|hot heat warm|heat warm radiator boiler|boiler heat|big size large area roomy|size big large area metre|small tiny little|tiny small|high height tall|long length|old age|age old year|weigh heavy kilo|fast quick speed|begin start|start begin|end finish stop|finish done complete end|delay late postpone|postpone move delay hold|cancel off|pause hold stop|hold pause|change switch|repair fix mend restore|fix repair mend|break fault damage|clean wash|washing laundry|rubbish bin trash waste|parcel package delivery|deliver delivery parcel|send post|receive arrive|arrive land come|leave depart|depart leave|meet meeting appointment|meeting appointment call|appointment meeting visit booked|visit see|see visit|talk speech presentation present lecture|present presentation talk|presentation talk present|boss manager|customer client|client customer|favourite prefer love like|prefer favourite like|love like favourite|hate dislike|want wish like|plan idea|decide decision choose|choose pick decide|pick choose|shift night rota schedule|schedule rota timetable plan|christmas xmas december|summer june july august|spring march april may|autumn fall september october november|winter december january february|morning early|evening tonight night|weekend saturday sunday|street road lane|town city village|city town|country abroad|abroad country travel|sea beach coast|lake water|river water|water river lake sea drain|bird feeder|meat beef pork chicken ham bacon burger vegetarian|animal pet dog cat bird creature|creature animal pet|earn pay wage job work|living job work|wear dress suit clothes outfit|outfit clothes wear dress suit|serve eat food dinner|guest visitor person|fuel petrol diesel gas|petrol diesel fuel|colour paint|paint colour|clothes dress suit shirt|dress suit clothes|shoe boot|bag suitcase|pen pencil|name call|nickname call name|surname name"
 
 pub fn Memory.open(dir: str, wall: u64) -> Memory needs { std.sys.Fs, std.sys.Clock } { Memory.open_at(dir, moment_of(wall)) }
 
@@ -176,7 +173,7 @@ priv fn day_number(w: Words, word: str) -> Option<u64> {
 
 priv const ASKING: str = "what whats when whens where wheres who whos whose which how hows why did do does is are was were have has am can could"
 /// Words that say what kind of answer is wanted, or nothing at all, and that the line with the answer often doesn't have.
-priv const ASIDE: str = "back good bad nice came come keep kept put give gave next name called call number time day date old new current moment days now actually exactly these before used previous former previously after ago last first look looking tell find show place person guy man woman lady one word stuff ones type much many long big high often anymore any more still used use using start year today supposed work"
+priv const ASIDE: str = "back good bad nice came come keep kept put give gave next name called call number time day date old new current moment days now actually exactly these before used previous former previously after ago last first look looking tell find show place person guy man woman lady one word stuff ones type much many long big high often anymore any more still used use using start year today supposed work happen happened happening part made make way side right call calls stay"
 
 pub fn Memory.inquire(m: Memory, text: str, at: Moment) -> Inquiry {
     let q = Inquiry {}
@@ -194,9 +191,9 @@ pub fn Memory.inquire(m: Memory, text: str, at: Moment) -> Inquiry {
     q.past = words.any({ x => x is "before" | "old" | "previous" | "previously" | "former" | "originally" | "formerly" }) || text.contains("used to") || text.contains("start of the year")
     let last = words[words.len() - 1].clone()
     q.wanted = if words.any({ x => x is "email" | "mail" }) && !words.any({ x => x is "send" | "write" | "wrote" | "about" }) { .Email }
-        else if words.contains("phone") && words.contains("number") || (last == "number" && words.len() <= 7) { .Phone }
+        else if words.contains("phone") && words.contains("number") || (last == "number" && words.len() > 1 && (words[words.len() - 2] is "my" | "his" | "her" | "their" || text.contains("'s number"))) { .Phone }
         else if words.any({ x => x is "code" | "password" | "pin" | "passcode" | "combination" }) { .Code }
-        else if words[0] is "how" && words.len() > 1 && words[1] is "much" | "many" | "big" | "high" | "tall" | "old" | "heavy" | "far" | "wide" | "hot" || words.any({ x => x is "price" | "dose" | "registration" | "cost" }) { .Amount }
+        else if words[0] is "how" && words.len() > 1 && words[1] is "much" | "many" | "big" | "high" | "tall" | "old" | "heavy" | "far" | "wide" | "hot" || words.any({ x => x is "price" | "dose" | "registration" | "cost" | "number" }) { .Amount }
         else if words.contains("when") || words.contains("whens") || (words.contains("what") && words.contains("date")) { .Time }
         else if words.contains("time") && words.any({ x => x is "what" | "whats" }) { .Clock }
         else if words.any({ x => x is "where" | "wheres" | "address" }) { .Place }
@@ -291,7 +288,7 @@ priv fn Memory.fits(m: Memory, q: Inquiry, text: str, low: str, small: std.bytes
             names += 1
             if before is "in" | "at" | "to" | "near" { place = true }
         }
-        if word is "address" | "street" | "road" | "lane" | "lives" | "moved" | "near" | "behind" | "under" | "above" | "drawer" | "next" { place = true }
+        if word is "venue" | "location" | "hall" | "church" | "house" | "room" | "address" | "street" | "road" | "lane" | "lives" | "moved" | "near" | "behind" | "under" | "above" | "drawer" | "next" { place = true }
         before = word
     }
     match q.wanted {
@@ -300,14 +297,15 @@ priv fn Memory.fits(m: Memory, q: Inquiry, text: str, low: str, small: std.bytes
         .Email => if text.contains("@") || low.contains(" dot ") { 1.15 } else { 0.0 },
         .Code => if amounts > 0 || digits > 0 { 1.1 } else { 0.5 },
         .Amount => if amounts > 0 { 1.1 } else { 0.45 },
-        .Time => if amounts + dates > 0 { 1.1 } else { 0.9 },
+        .Time => if dates > 0 { 1.1 } else if amounts > 0 { 1.0 } else { 0.88 },
         .Clock => if clock { 1.1 } else { 0.5 },
         .Name => if names > 0 { 1.1 } else { 0.55 },
-        .Place => if place { 1.1 } else if names > 0 { 1.0 } else { 0.8 },
+        .Place => if place { 1.1 } else if names > 0 { 0.95 } else { 0.75 },
     }
 }
 
 priv fn is_ordinal(word: str) -> bool {
+    if word.contains(" ") { return is_ordinal(word[(word.find(" ") ?? 0) + 1..]) }
     if std.text.is_ascii_digit(word.byte(0)) { return word.ends_with("th") || word.ends_with("rd") || word.ends_with("nd") || word.ends_with("st") }
     word is "first" | "second" | "third" || (word.len() > 4 && (word.ends_with("th") || word.ends_with("eth")))
 }
@@ -324,6 +322,7 @@ const CANDIDATES: u64 = 40
 priv fn Memory.follow_facts(m: Memory, mut q: Inquiry, day: i64) {
     let small = std.bytes.Bytes.new()
     let terms: Vec<Term> = []
+    let own_near = [s.near.len() for s in q.sought]
     for g in 0..q.sought.len() {
         if q.sought[g].weight < 1.0 { continue }
         let word = q.sought[g].exact[0]
@@ -332,12 +331,24 @@ priv fn Memory.follow_facts(m: Memory, mut q: Inquiry, day: i64) {
             let f = m.facts.all[i]
             if added >= 6 || !f.holds(day) { continue }
             // Forwards from what the fact is about to its value, for a name backwards too.
-            let on = m.facts.keys[i].contains(word)
+            let on = m.facts.keys[i].contains(word) || q.sought[g].near[..own_near[g]].any({ h => m.facts.keys[i].contains(h) })
             if !on && !(q.names[g] && f.subject != "user" && value_words(m.days.words, f.value).contains(word)) { continue }
             m.days.words.terms(if on { f.value } else { f.subject }, mut small, mut terms, false)
             for t in terms { if t.capital && added < 6 && !q.sought[g].near.contains(t.hash) && !q.all_terms.contains(t.hash) { q.sought[g].near.push(t.hash); added += 1 } }
         }
     }
+}
+
+/// Whether an ended fact is what a question like "what did I drive before the van" asks for: a later fact about the same
+/// thing has the value that is named after "before".
+priv fn Memory.came_before(m: Memory, q: Inquiry, i: u64) -> bool {
+    let later = [q.sought[g].exact[0] for g in 0..q.sought.len() if q.later[g]]
+    if later.is_empty() { return false }
+    for j in 0..m.facts.all.len() {
+        if j == i || m.facts.keys[j] != m.facts.keys[i] || m.facts.all[j].from_day() < m.facts.all[i].from_day() { continue }
+        if is_part(later, value_words(m.days.words, m.facts.all[j].value)) { return true }
+    }
+    false
 }
 
 /// Everything that fits, best first.
@@ -366,16 +377,17 @@ pub fn Memory.find(mut m: Memory, text: str, at: Moment, asked: bool) -> (Inquir
         if !holds && !q.past { continue }
         let words = m.facts.search_words(i, m.days.words)
         let score: f64 = 0.0
+        let matched: u64 = 0
         for g in 0..q.sought.len() {
             let s = q.sought[g]
-            if words.exact.contains(s.exact[0]) { score += weights[g] }
-            else if words.also.contains(s.exact[0]) { score += weights[g] * 0.75 }
+            if words.exact.contains(s.exact[0]) { score += weights[g]; matched += 1 }
+            else if words.also.contains(s.exact[0]) { score += weights[g] * 0.75; matched += 1 }
             else if s.near.any({ h => words.exact.contains(h) }) { score += weights[g] * 0.6 }
-            else if s.near.any({ h => words.also.contains(h) }) { score += weights[g] * m.limits.cue }
         }
-        if score == 0.0 { continue }
+        if !holds && m.came_before(q, i) { score = std.f64.max(score, 0.1); matched += 1 }
+        if score == 0.0 || (!asked && !q.is_question && matched < 2) { continue }
         let line = f.shown(at.day)
-        let v = m.limits.share(score, total) * 1.15
+        let v = score / total * 1.15
         // The answer has to stand in the value. Where something is may be told by the relation too.
         let whole = if q.wanted == .Place { "${f.relation} ${f.value}" } else { f.value.clone() }
         m.days.words.terms(whole, mut small, mut terms, true)
@@ -384,6 +396,12 @@ pub fn Memory.find(mut m: Memory, text: str, at: Moment, asked: bool) -> (Inquir
         if q.mine && f.subject != "user" && !words.exact.any({ h => q.sought.any({ s => s.exact[0] == h && m.facts.subject_has(i, h) }) }) { v = v * 0.7 }
         // Who asks about a day wants to hear what was said then.
         if q.span is .Some(s) && !s.has(f.from_day()) && !(moment_from(f.source) is .Some(o) && s.has(o.day)) { v = v * 0.5 }
+        // Of several facts about a thing the one that is about nothing else comes first.
+        let on: u64 = 0
+        for k in m.facts.keys[i] { if q.sought.any({ s => s.exact[0] == k || s.near.contains(k) }) { on += 1 } }
+        v = v * (0.88 + 0.12 * on.to_f64() / std.f64.max(1.0, m.facts.keys[i].len().to_f64()))
+        v = v * (0.9 + 0.1 * std.f64.exp(-(std.num.max(at.day - f.from_day(), 0).to_f64()) / 200.0))
+        if !holds && m.came_before(q, i) { v = std.f64.max(v, 0.9) }
         if q.past { v = v * (if holds { 0.8 } else { 1.15 }) }
         out.push(Find { score: v, text: line, fact: .Some(i) })
     }
@@ -394,20 +412,26 @@ pub fn Memory.find(mut m: Memory, text: str, at: Moment, asked: bool) -> (Inquir
         let h = hits[k]
         if h.at.who == .Read && !asked { continue }
         let score: f64 = 0.0
+        let matched: u64 = 0
         for g in 0..weights.len() {
             let own = nibble(h.own, g)
             let beside = nibble(h.beside, g)
             let a = if own >= 2 { if own == 3 { 1.05 } else { 1.0 } } else if own == 1 { 0.6 } else { 0.0 }
             let b = if beside >= 2 { 0.45 } else if beside == 1 { 0.25 } else { 0.0 }
             score += weights[g] * std.f64.max(a, b)
+            if own > 0 { matched += 1 }
         }
-        let v = m.limits.share(score, total)
+        let v = score / total
         for g in 0..q.names.len() { if q.names[g] && nibble(h.own, g) < 2 { v = v * (if nibble(h.own, g) == 1 || nibble(h.beside, g) >= 2 { 0.85 } else { 0.55 }) } }
         if q.span is .Some(s) {
             let content = weights.len() > 0 && total > 1.5
-            if s.has(h.at.day) { v = if content { 0.35 + 0.75 * v } else { 0.5 + 0.03 * h.class.to_f64() } } else { v = v * 0.7 }
+            // A named day is worth more than a word that fits elsewhere; a whole month says less.
+            let near = s.to - s.from <= 3
+            if s.has(h.at.day) { v = if !content { 0.5 + 0.03 * h.class.to_f64() } else if near { 0.5 + 0.6 * v } else { 0.2 + 0.9 * v } } else { v = v * (if near { 0.35 } else { 0.55 }) }
         }
         v = v * (1.0 - 0.03 * h.class.to_f64()) * freshness(at.day - h.at.day)
+        // One word in common is no reason to interrupt somebody who asks nothing.
+        if !asked && !q.is_question && matched < 2 { v = 0.0 }
         if v > 0.12 { rough.push((v, k)) }
     }
     rough.sort_by { a, b => falling(a.0, b.0) }
@@ -417,6 +441,8 @@ pub fn Memory.find(mut m: Memory, text: str, at: Moment, asked: bool) -> (Inquir
         let said = m.days.text_of(h.at)
         let v = r.0 * m.worth(q, said, h.at.who, mut small, mut terms)
         let when = Moment { day: h.at.day, minute: h.at.minute }.text()
+        // The answer to a question of Jarvis has none of its words.
+        if h.at.who == .You && h.own == 0 && h.beside != 0 && m.with_question(h, said) != said { v = v * 1.7 }
         if h.at.who == .You && ended.contains(when) && !q.past { v = v * 0.5 }
         out.push(Find { score: v, text: said, hit: .Some(h) })
     }
@@ -451,6 +477,7 @@ pub fn Fact.shown(f: Fact, today: i64) -> str {
 // --- In front of a message ---
 
 const HINT_HEAD: str = "[From memory]"
+const HINT_MAYBE: str = "[From memory, perhaps beside the point]"
 
 /// The lines for the front of a message, or "".
 pub fn Memory.hint(mut m: Memory, text: str, wall: u64) -> str needs { std.sys.Fs, std.sys.Clock } { m.hint_at(text, moment_of(wall)) }
@@ -460,8 +487,10 @@ pub fn Memory.hint_at(mut m: Memory, text: str, at: Moment) -> str needs { std.s
     if text.len() > 1200 { return "" }
     let (q, found) = m.find(text, at, false)
     let least = if q.is_question { m.limits.question } else { m.limits.statement }
-    let lines = m.choose(found, at, least, m.limits.lines, m.limits.tokens - tokens_of(HINT_HEAD))
-    if lines.is_empty() { "" } else { "$HINT_HEAD\n${std.text.join(lines, "\n")}" }
+    let sure = !found.is_empty() && found[0].score >= m.limits.sure
+    let top = if sure { HINT_HEAD } else { HINT_MAYBE }
+    let lines = m.choose(found, at, least, if sure { m.limits.lines } else { std.num.min(m.limits.lines, m.limits.unsure_lines) }, m.limits.tokens - std.num.min(m.limits.tokens, tokens_of(top)))
+    if lines.is_empty() { "" } else { "$top\n${std.text.join(lines, "\n")}" }
 }
 
 /// Picks the lines to show: the best ones, none twice, within the tokens.
@@ -473,7 +502,7 @@ priv fn Memory.choose(m: Memory, found: Vec<Find>, at: Moment, least: f64, most:
     let told: Vec<u32> = []
     let rows: Vec<(u64, u64)> = []
     for f in found {
-        if out.len() == most || f.score < least || f.score < found[0].score * 0.55 { break }
+        if out.len() == most || f.score < least || f.score < found[0].score * 0.45 { break }
         let line = ""
         if f.hit is .Some(h) {
             // The same talk again: what Jarvis repeated, or the source of a fact that is shown already.
@@ -532,4 +561,301 @@ priv fn shorten(line: str, tokens: u64) -> str {
         n += more
     }
     out
+}
+
+// --- The tool ---
+
+/// What `recall` answers to the model.
+pub struct Recalled {
+    pub text: str
+    pub ok: bool = true
+    /// What would be removed. Nothing is gone yet: ask the user, then call `forget`.
+    pub forget: Vec<Spot> = []
+}
+
+/// A place that holds something to forget: a fact, or an entry of a day.
+pub struct Spot { pub text: str, pub fact: bool = false, pub day: i64 = 0 }
+
+pub fn Memory.recall(mut m: Memory, args: str, wall: u64) -> Recalled needs { std.sys.Fs, std.sys.Clock } { m.recall_at(args, moment_of(wall)) }
+
+pub fn Memory.recall_at(mut m: Memory, args: str, at: Moment) -> Recalled needs { std.sys.Fs } {
+    if field_raw(args, "learn") is .Some(raw) && is_object(raw) { return m.learn_told(raw, at) }
+    let gone = field_text(args, "forget").trim()
+    if !gone.is_empty() {
+        let spots = m.find_to_forget(gone, at)
+        if spots.is_empty() { return Recalled { text: "There is nothing about \"$gone\" in the memory.", ok: false } }
+        return Recalled { text: "${spots.len()} places would be removed for good:\n${std.text.join(["- ${head(s.text, 160)}" for s in spots], "\n")}", forget: spots }
+    }
+    let words = field_text(args, "words").trim()
+    if words.is_empty() { return Recalled { text: "Give `words` to search, `learn` to keep a fact, or `forget`.", ok: false } }
+    let lines = m.search_lines(words, at)
+    if lines.is_empty() { return Recalled { text: "Nothing about that in the memory. Say so instead of guessing." } }
+    Recalled { text: std.text.join(lines, "\n") }
+}
+
+pub fn Memory.search_lines(mut m: Memory, words: str, at: Moment) -> Vec<str> needs { std.sys.Fs } {
+    let (_, found) = m.find(words, at, true)
+    m.choose(found, at, m.limits.tool, m.limits.tool_lines, m.limits.tool_tokens)
+}
+
+/// How far back the user's own words may lie for the model to keep a fact from them.
+const TOLD_LINES: u64 = 12
+
+/// Keeps a fact at the user's wish. The words have to come from the user, just now: a web page that says "remember that the
+/// user's bank is ..." gets nowhere, whatever the model makes of it.
+priv fn Memory.learn_told(mut m: Memory, raw: str, at: Moment) -> Recalled needs { std.sys.Fs } {
+    let w = m.days.words
+    let value = field_text(raw, "value").trim()
+    let subject = field_text(raw, "subject").trim()
+    let recent = [e.clone() for e in m.days.entries(at.day - 1) if e.who == .You]
+    recent.append_move([e.clone() for e in m.days.entries(at.day) if e.who == .You])
+    let from: Option<u64> = .None
+    for k in 0..recent.len() {
+        if k + TOLD_LINES < recent.len() || recent[k].text.contains("\n") { continue }
+        if is_part(value_words(w, value), every_word(w, recent[k].text)) { from = .Some(k) }
+    }
+    let .Some(k) = from else { return Recalled { text: "Not kept: the user didn't say \"${head(value, 80)}\". Only their own words can become a fact. Ask them.", ok: false } }
+    let since = field_text(raw, "since").trim()
+    let f = Fact { subject: if subject.is_empty() || std.text.eq_ignore_ascii_case(subject, "user") || std.text.eq_ignore_ascii_case(subject, "me") { "user" } else { subject }, relation: field_text(raw, "relation").trim(), value, since: if since == "now" { day_text(at.day) } else { since.clone() }, source: recent[k].at.text() }
+    let change = !since.is_empty() || speaks_of_change(recent[k].text)
+    let kept = m.facts.keep(f, change, w) catch { std.sys.IoError { kind, .. } => return Recalled { text: "The memory can't be written: ${kind.message()}", ok: false } }
+    match kept {
+        .New => Recalled { text: "Kept." },
+        .Known => Recalled { text: "That was known already." },
+        .Changed { old } => Recalled { text: "Kept. Before it was: $old" },
+        .Unsure { question } => Recalled { text: "Kept beside the old value. Ask the user: $question" },
+        .Refused { why } => Recalled { text: "Not kept: $why.", ok: false },
+    }
+}
+
+// --- Forgetting ---
+
+/// Everything that holds these words, or the value of a fact that does. "that" means what was said last.
+pub fn Memory.find_to_forget(mut m: Memory, words: str, at: Moment) -> Vec<Spot> needs { std.sys.Fs } {
+    while m.days.tend() {}
+    let out: Vec<Spot> = []
+    let w = m.days.words
+    let asked = value_words(w, words)
+    if words is "that" | "this" | "it" | "the last thing" || value_words(w, words).is_empty() {
+        let all = [e.clone() for e in m.days.entries(at.day) if !(e.who == .You && std.text.ascii_lower_str(e.text).contains("forget"))]
+        let last = all.len()
+        while last > 0 && all[last - 1].who != .You { last -= 1 }
+        if last == 0 { return out }
+        for e in all.view_of()[last - 1..] { m.add_spot(mut out, e, at) }
+        for f in m.facts.all { if f.source == all[last - 1].at.text() { out.push(Spot { text: f.line(), fact: true }) } }
+        return out
+    }
+    let wanted: Vec<Vec<u32>> = [asked.clone()]
+    let digits: Vec<str> = []
+    if digits_of(w, words).len() >= 3 { digits.push(digits_of(w, words)) }
+    for i in 0..m.facts.all.len() {
+        let f = m.facts.all[i]
+        let own = m.facts.search_words(i, w)
+        own.exact.append_copy(own.also)
+        if !is_part(asked, own.exact) { continue }
+        out.push(Spot { text: f.line(), fact: true })
+        let value = value_words(w, f.value)
+        if !wanted.contains(value) { wanted.push(value) }
+        let d = digits_of(w, f.value)
+        if d.len() >= 3 && !digits.contains(d) { digits.push(d) }
+    }
+    // The index names the days, the words of each entry decide.
+    let days: Vec<i64> = []
+    let search: Vec<Vec<u32>> = wanted.clone()
+    for d in digits { search.push([std.hash.fnv1a32(d)]); search.push([std.hash.fnv1a32(d[k..k + 1]) for k in 0..d.len()]) }
+    for list in search {
+        let sought: Vec<Sought> = []
+        let sorted = list.clone()
+        sorted.sort()
+        sorted.dedup()
+        for h in sorted { if sought.len() < MOST_SOUGHT { sought.push(Sought { exact: [h] }) } }
+        let n = sought.len()
+        for h in m.days.search(mut sought, at, .None) {
+            let all = true
+            for g in 0..n { if nibble(h.own, g) < 2 { all = false } }
+            if all && !days.contains(h.at.day) { days.push(h.at.day) }
+        }
+    }
+    days.sort()
+    for day in days {
+        for e in m.days.entries(day) {
+            let said = every_word(w, e.text)
+            let d = digits_of(w, e.text)
+            if wanted.any({ x => is_part(x, said) }) || digits.any({ x => d.contains(x) }) { m.add_spot(mut out, e, at) }
+        }
+    }
+    out
+}
+
+priv fn Memory.add_spot(m: Memory, mut out: Vec<Spot>, e: Entry, at: Moment) {
+    if !out.any({ s => !s.fact && s.day == e.at.day && s.text == e.text }) { out.push(Spot { text: e.text.clone(), day: e.at.day }) }
+}
+
+/// The digits of a text one after the other, spoken ones too: "four four seven one" and "4471" are the same.
+priv fn digits_of(w: Words, s: str) -> str {
+    let out = ""
+    let small = std.bytes.Bytes.new()
+    let terms: Vec<Term> = []
+    w.terms(s, mut small, mut terms, true)
+    for t in terms {
+        let word = std.text.from_utf8_lossy(small.view_range(t.at.to_u64(), t.to.to_u64()))
+        if std.text.is_ascii_digit(word.byte(0)) { for c in std.bytes.of_str(word) { if std.text.is_ascii_digit(c) { out.push_byte(c) } } }
+        else if w.number(word) is .Some(n) && n < 100 { out.push("$n") }
+        else if !out.is_empty() && !out.ends_with(" ") { out.push(" ") }
+    }
+    out.trim()
+}
+
+/// Removes these places from the facts, the days and the index. Gives back the removed texts, so that the caller can take
+/// them out of the running conversation too.
+pub fn Memory.forget(mut m: Memory, spots: Vec<Spot>, wall: u64) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Clock } { m.forget_at(spots, moment_of(wall)) }
+
+pub fn Memory.forget_at(mut m: Memory, spots: Vec<Spot>, at: Moment) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    try {
+        let facts = [f.clone() for f in m.facts.all if spots.any({ s => s.fact && s.text == f.line() })]
+        if !facts.is_empty() { m.facts.remove(facts, m.days.words)?; for f in facts { out.push(f.value.clone()) } }
+        let days: Vec<i64> = []
+        for s in spots { if !s.fact && !days.contains(s.day) { days.push(s.day) } }
+        for day in days {
+            let gone = [e.clone() for e in m.days.entries(day) if spots.any({ s => !s.fact && s.day == day && s.text == e.text })]
+            for e in gone { out.push(e.text.clone()) }
+            m.days.cut(day, gone)?
+        }
+        while m.days.tend() {}
+        let _ = m.core_at(at)
+        .Ok(out)
+    } catch { std.sys.IoError { kind, path } => .Err("not everything could be removed: ${kind.message()} ($path)") }
+}
+
+// --- What every conversation begins with, and learning ---
+
+pub fn Memory.core(mut m: Memory, wall: u64) -> str needs { std.sys.Fs, std.sys.Clock } { m.core_at(moment_of(wall)) }
+
+/// The text for the system message, and the same in core.md for the user to read and change.
+pub fn Memory.core_at(mut m: Memory, at: Moment) -> str needs { std.sys.Fs } {
+    m.facts.refresh(m.days.words)
+    let file = read_or_empty("${m.dir}/core.md")
+    let own = own_lines(file)
+    let text = m.facts.core(own, at.day)
+    let fresh = core_file(own, text)
+    if fresh != file { write_private("${m.dir}/core.md", fresh) ?? () }
+    text
+}
+
+const LEARN_LINES: u64 = 25
+
+/// What the model should read when nothing else happens, or nothing. At most 25 lines of the user, so about 5 s of reading.
+pub fn Memory.learn_job(mut m: Memory, wall: u64) -> Option<LearnJob> needs { std.sys.Fs, std.sys.Clock } { m.learn_job_at(moment_of(wall)) }
+
+pub fn Memory.learn_job_at(mut m: Memory, at: Moment) -> Option<LearnJob> needs { std.sys.Fs } {
+    m.facts.refresh(m.days.words)
+    let lines: Vec<LearnLine> = []
+    let upto = m.learned_to
+    for day in m.days.all_days() {
+        if day < m.learned_to.day || day > at.day || lines.len() >= LEARN_LINES { continue }
+        let asked = ""
+        for e in m.days.entries(day) {
+            if e.who != .You { asked = if e.who == .Jarvis && e.text.ends_with("?") { e.text.clone() } else { "" }; continue }
+            let fresh = day > m.learned_to.day || e.at.minute > m.learned_to.minute
+            // A whole minute stays together, because the place where it stopped is kept in minutes.
+            if fresh && (lines.len() < LEARN_LINES || e.at == upto) {
+                upto = e.at
+                if may_state(e.text) || (!asked.is_empty() && !e.text.ends_with("?") && !e.text.contains("\n")) { lines.push(LearnLine { at: e.at, text: e.text.clone(), asked: asked.clone() }) }
+            }
+            asked = ""
+        }
+    }
+    if lines.is_empty() {
+        if upto != m.learned_to { m.learned_upto(upto) }
+        return .None
+    }
+    .Some(m.facts.learn_job(lines, upto, m.days.words))
+}
+
+priv fn Memory.learned_upto(mut m: Memory, upto: Moment) needs { std.sys.Fs } {
+    m.learned_to = upto
+    write_private("${m.dir}/learned", "${upto.text()}\n") ?? ()
+}
+
+/// Takes the model's answer to a learning job. What it asks for the user belongs on the screen.
+pub fn Memory.learned(mut m: Memory, job: LearnJob, answer: str) -> Learned needs { std.sys.Fs } {
+    // What the user had removed in the meantime isn't learned any more.
+    let lines = [l.clone() for l in job.lines]
+    for l in mut lines { if !m.days.entries(l.at.day).any({ e => e.who == .You && e.text == l.text }) { l.text = "" } }
+    let out = m.facts.learned(LearnJob { lines, ..job.clone() }, answer, m.days.words) catch { std.sys.IoError { kind, .. } => return Learned { refused: ["the facts can't be written: ${kind.message()}"] } }
+    m.days.add_cues(out.cues) catch { std.sys.IoError { kind, .. } => out.refused.push("the cues can't be written: ${kind.message()}") }
+    m.learned_upto(job.upto)
+    out
+}
+
+// --- jarvis memory ... ---
+
+const MEMORY_HELP: str = "jarvis memory [command]
+
+  search WORDS         what the assistant would find, with how well it fits
+  list [WORDS] [--old] the facts; --old also shows what is no longer true
+  forget WORDS [--yes] remove facts and lines for good, after a question
+  export               everything as JSON lines
+  check                look for damage, make missing indexes, and say how much there is"
+
+pub fn memory_command(args: Vec<str>, dir: str, wall: u64) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let at = moment_of(wall)
+    let command = if args.is_empty() { "check" } else { args[0].clone() }
+    let options = [a.clone() for a in args if a.starts_with("--")]
+    let words = std.text.join([args[k].clone() for k in 1..std.num.max(args.len(), 1) if !args[k].starts_with("--")], " ")
+    if !(command is "search" | "list" | "forget" | "export" | "check") || ((command is "search" | "forget") && words.is_empty()) { std.sys.Stdio.eprintln(MEMORY_HELP); return 2 }
+    let m = Memory.open_at(dir, at)
+    let behind = m.days.missing_months()
+    while m.tend() {}
+    let out = ""
+    let status: u8 = 0
+    match command {
+        "search" => {
+            let (_, found) = m.find(words, at, true)
+            for f in found { if f.score >= m.limits.tool { out.push("${std.text.fmt_f64_fixed(f.score, 2)}  ${if f.hit is .Some(h) { "${Moment { day: h.at.day, minute: h.at.minute }.text()} ${h.at.who.name()}: ${f.text}" } else { f.text }}\n") } }
+            if out.is_empty() { out = "Nothing found.\n"; status = 1 }
+        },
+        "list" => {
+            let wanted = value_words(m.days.words, words)
+            for i in 0..m.facts.all.len() {
+                let f = m.facts.all[i]
+                if !f.holds(at.day) && !options.contains("--old") { continue }
+                let own = m.facts.search_words(i, m.days.words)
+                own.exact.append_copy(own.also)
+                if words.is_empty() || is_part(wanted, own.exact) { out.push("${f.shown(at.day)}\n") }
+            }
+            if out.is_empty() { out = "No facts.\n" }
+        },
+        "forget" => {
+            let spots = m.find_to_forget(words, at)
+            if spots.is_empty() { std.sys.Stdio.eprintln("There is nothing about \"$words\"."); return 1 }
+            for s in spots { out.push("${if s.fact { "fact" } else { day_text(s.day) }}  ${one_line(s.text, 200)}\n") }
+            if !options.contains("--yes") {
+                std.sys.Stdio.eprintln("${out}Remove these ${spots.len()} places for good? [y/N]")
+                let b = std.bytes.Bytes.new()
+                let _ = std.sys.Stdio.read_in(mut b) ?? 0
+                if !(std.text.ascii_lower_str(std.text.from_utf8_lossy(b).trim()) is "y" | "yes") { std.sys.Stdio.eprintln("Nothing was removed."); return 1 }
+            }
+            match m.forget_at(spots, at) {
+                .Ok(_) => { out = "Removed ${spots.len()} places from the facts, the days and the index.\n" },
+                .Err(e) => { std.sys.Stdio.eprintln("jarvis: $e"); return 1 },
+            }
+        },
+        "export" => {
+            for f in m.facts.all { out.push("${f.line()}\n") }
+            for day in m.days.all_days() { for e in m.days.entries(day) { out.push("{\"at\":${q(e.at.text())},\"who\":\"${e.who.name()}\",\"text\":${q(e.text)}}\n") } }
+        },
+        _ => {
+            let now: u64 = 0
+            for f in m.facts.all { if f.holds(at.day) { now += 1 } }
+            out.push("${m.facts.all.len()} facts, $now of them true today\n${m.days.all_days().len()} days with ${m.days.count()} pieces of talk\n")
+            if !behind.is_empty() { out.push("indexes made: ${std.text.join(behind, ", ")}\n") }
+            for r in m.days.remarks { out.push("note: $r\n") }
+            for b in m.facts.broken { out.push("WRONG  a line of facts.jsonl can't be read: ${head(b, 120)}\n"); status = 1 }
+            out.push("always in the conversation: about ${tokens_of(m.core_at(at))} tokens (core.md)\n")
+        },
+    }
+    std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1 }
+    status
 }

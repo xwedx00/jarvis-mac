@@ -22,15 +22,16 @@ test "nothing happens when there is enough of everything" {
 
 test "what the owner chose for the time of a build" {
     let stop = Guard { cache: 3264 }
-    assert quiet_seconds(mut stop, 0, 8, 900, 5014, building(.Big), Limits { while_building: "stop" }) == [Act.Use(.None)]
+    assert quiet_seconds(mut stop, 0, 4, 900, 5014, building(.Big), Limits { while_building: "stop" }) == [Act.Use(.None)]
     let small = Guard { cache: 3264 }
-    assert quiet_seconds(mut small, 0, 8, 900, 5014, building(.Big), Limits { while_building: "small" }) == [Act.Use(.Small)]
+    assert quiet_seconds(mut small, 0, 4, 900, 5014, building(.Big), Limits { while_building: "small" }) == [Act.Use(.Small)]
     let none = Guard { cache: 3264 }
-    assert quiet_seconds(mut none, 0, 8, 900, 5014, building(.Big), Limits { while_building: "small", has_small: false }).is_empty()
+    assert quiet_seconds(mut none, 0, 4, 900, 5014, building(.Big), Limits { while_building: "small", has_small: false }).is_empty()
     // The user's words are answered all the same.
     let w = building(.None)
     w.user_waits = true
-    assert quiet_seconds(mut stop, 9, 1, 5000, 0, w, Limits { while_building: "stop" }) == [Act.Calm(7), Act.Cache(260), Act.Use(.Big)]
+    assert quiet_seconds(mut stop, 9, 1, 5000, 0, w, Limits { while_building: "stop" }) == [Act.Calm(7), Act.Use(.Small)]
+    assert quiet_seconds(mut none, 9, 1, 5000, 0, w, Limits { has_small: false }) == [Act.Calm(7), Act.Cache(260), Act.Use(.Big)]
 }
 
 test "switched off it undoes what it did" {
@@ -45,7 +46,7 @@ test "switched off it undoes what it did" {
 test "a server that is needed again, and a large start" {
     let g = Guard { cache: 260 }
     let w = Work { model: .Big, engine: 1, wanted: true, tools: [Tool { pid: 7, name: "vite", kind: .Server, idle_ms: 400_000 }] }
-    assert quiet_seconds(mut g, 0, 12, 450, 2010, w, Limits {}) == [Act.Pause(7)]
+    assert quiet_seconds(mut g, 0, 6, 450, 2010, w, Limits {}) == [Act.Pause(7)]
     assert g.is_paused(7) && g.wake(7) && !g.wake(7)
     let l = Limits {}
     let h = Guard { cache: 3264 }

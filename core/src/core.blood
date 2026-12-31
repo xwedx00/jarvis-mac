@@ -6,7 +6,7 @@ namespace jarvis
 const VERSION: str = "0.1.0"
 
 /// What to do with the engine's answer to a call.
-pub enum Purpose { Nothing, Screen { fd: i32, about: str }, Say { agent: str } }
+pub enum Purpose { Nothing, Screen { fd: i32, about: str }, Say { agent: str }, Letters }
 
 pub struct Core {
     /// `~/.jarvis`, the user's home folder, and the folder of the screen.
@@ -35,18 +35,38 @@ pub struct Core {
     pub speaking: bool = false
     /// Commands that run: their numbers in the engine, and their processes.
     pub shells: Vec<Shell> = []
+    pub journal: Journal = Journal {}
+    pub checks: Vec<Check> = []
+    /// How many helpers the memory has room for.
+    pub most_helpers: u64 = 64
+    /// Whether it is still being found out what `main` has read before a crash.
+    pub looks_back: bool = false
+    pub cards: Vec<Card> = []
+    pub next_card: u64 = 0
+    pub mic: Mic = Mic {}
+    pub awake: Awake = Awake {}
+    pub engine_told: str = "\"state\":\"off\",\"agent\":\"\",\"cache_mib\":0,\"why\":\"\""
+    pub memory: Memory
+    pub forgetting: Vec<(str, Vec<Spot>)> = []
+    pub learning: Option<LearnJob> = .None
+    pub learn_after: u64 = IDLE_MS
+    pub quiet_since: u64 = 0
+    /// Which models for speech the app has ready.
+    pub speech_in: bool = false
+    pub speech_out: bool = false
     pub keeper: Keeper
     pub quitting: bool = false
 }
 
 /// A command that an agent started.
-pub struct Shell { pub id: str, pub agent: str, pub pid: i32, pub text: str, pub began: u64 }
+pub struct Shell { pub id: str, pub agent: str, pub pid: i32, pub text: str, pub began: u64, pub server: bool = false, pub paused: bool = false }
 
 const FROM_LISTENER: u64 = 1
 const FROM_SIGNAL: u64 = 2
 const FROM_SCREEN: u64 = 3
 const FROM_ENGINE: u64 = 4
 const FROM_PROBE: u64 = 5
+const FROM_CHECK: u64 = 6
 
 /// Marks a descriptor in the queue with what it belongs to.
 pub fn mark_of(from: u64, fd: i32) -> u64 { (from << 32) | fd.to_u32().to_u64() }
@@ -71,6 +91,7 @@ pub fn Core.store_agent(c: Core, i: u64) needs { World } { write_private("${c.di
 /// Tells the screen about each agent that changed.
 pub fn Core.tell_agents(mut c: Core) needs { World } {
     for i in 0..c.agents.len() {
+        if c.agents[i].bare { continue }
         let fields = c.agents[i].fields()
         if fields == c.agents[i].told { continue }
         c.agents[i].told = fields.clone()
@@ -79,9 +100,9 @@ pub fn Core.tell_agents(mut c: Core) needs { World } {
 }
 
 pub fn Core.hello(c: Core) -> str {
-    let agents = ["{${a.fields()}}" for a in c.agents]
+    let agents = ["{${a.fields()}}" for a in c.agents if !a.bare]
     let asks = ["{${a.fields()}}" for a in c.asks]
-    "\"version\":\"$VERSION\",\"model\":${q(c.keeper.model)},\"workspace\":${q(c.set.text("workspace"))},\"settings\":${c.set.json()},\"agents\":[${std.text.join(agents, ",")}],\"engine\":{${c.keeper.told}},\"memory\":{},\"asks\":[${std.text.join(asks, ",")}]"
+    "\"version\":\"$VERSION\",\"model\":${q(c.keeper.model)},\"workspace\":${q(c.set.text("workspace"))},\"settings\":${c.set.json()},\"agents\":[${std.text.join(agents, ",")}],\"engine\":{${c.engine_told}},\"memory\":{},\"voice\":{\"speechIn\":${c.speech_in},\"speechOut\":${c.speech_out}},\"mic\":{\"open\":${c.mic.open},\"still\":${c.mic.still}},\"jobs\":[${std.text.join(["{${x.fields()}}" for x in c.journal.jobs], ",")}],\"asks\":[${std.text.join(asks, ",")}]"
 }
 
 // --- The voice. Only `main` has one. ---

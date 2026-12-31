@@ -14,7 +14,7 @@ core/test/run.sh                # check, unit tests, end-to-end tests against a 
 ```
 
 By hand, in `core/`: `blood check`, `blood test [-k NAME]`, `blood build [--dev] jarvis.main -o FILE`, for a Mac `--target macos-arm64`. Without
-clang: `ZIG=/path/to/zig BLOOD_CC=$PWD/tools/zig-clang.sh blood build ...`. One end-to-end test: `test/e2e.py FILE part_of_its_name`.
+clang: `ZIG=/path/to/zig BLOOD_CC=$PWD/tools/zig/clang blood build ...`. One end-to-end test: `test/e2e.py FILE part_of_its_name`.
 
 To look at the screen without a model:
 

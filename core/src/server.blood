@@ -65,7 +65,7 @@ priv fn Core.read_requests(mut c: Core, k: u64) needs { World } {
 priv fn Core.respond(mut c: Core, k: u64, status: u64, kind: str, body: [u8]) {
     let out = "HTTP/1.1 $status ${reason_of(status)}\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n"
     // Text of the model must not be able to load or send anything, whatever the screen does with it.
-    if kind.starts_with("text/html") { out.push("Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n") }
+    if kind.starts_with("text/html") { out.push("Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self' http://localhost:* http://127.0.0.1:*; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n") }
     out.push(if c.conns[k].last { "Connection: close\r\n\r\n" } else { "\r\n" })
     c.conns[k].out.push_str(out)
     c.conns[k].out.push_bytes(body)
@@ -90,7 +90,7 @@ priv fn Core.handle(mut c: Core, k: u64, r: Request) needs { World } {
     if !r.is_ours(c.port) { c.conns[k].last = true; c.refuse(k, 403, "this address or page isn't allowed"); return }
     let get = r.method == "GET"
     let is_page = r.path == "/" || r.path == "/index.html"
-    let is_call = r.path is "/events" | "/state" | "/say" | "/stop" | "/freeze" | "/thaw" | "/answer" | "/settings" | "/heard" | "/level" | "/open" | "/jobs" || r.path.starts_with("/agents/")
+    let is_call = r.path is "/events" | "/state" | "/say" | "/stop" | "/freeze" | "/thaw" | "/answer" | "/settings" | "/heard" | "/level" | "/mic" | "/voice" | "/open" | "/jobs" || r.path.starts_with("/agents/")
     let given = if !r.token.is_empty() { r.token.clone() } else if is_page || r.path is "/events" | "/open" { r.asked("t") } else { "" }
     let known = same_secret(given, c.token)
     // The files of the screen hold nothing secret, and a page can't send a header for its own scripts.
@@ -103,8 +103,8 @@ priv fn Core.handle(mut c: Core, k: u64, r: Request) needs { World } {
     match r.path {
         "/say" => { let to = field_text(body, "to"); let done = c.say_to(if to.is_empty() { "main" } else { to }, field_text(body, "text")); c.done(k, done) },
         "/stop" => { let done = c.stop(field_text(body, "id")); c.done(k, done) },
-        "/freeze" => { let done = c.freeze(field_text(body, "id")); c.done(k, done) },
-        "/thaw" => { let done = c.thaw(field_text(body, "id")); c.done(k, done) },
+        "/freeze" => { let tool = field_text(body, "tool"); let done = if tool.is_empty() { c.freeze(field_text(body, "id")) } else { c.pause_tool(tool, true) }; c.done(k, done) },
+        "/thaw" => { let tool = field_text(body, "tool"); let done = if tool.is_empty() { c.thaw(field_text(body, "id")) } else { c.pause_tool(tool, false) }; c.done(k, done) },
         "/answer" => {
             let key = field_text(body, "key")
             let always = (field_flag(body, "always") ?? false) || key == "always"
@@ -113,7 +113,15 @@ priv fn Core.handle(mut c: Core, k: u64, r: Request) needs { World } {
             c.done(k, if open { .Ok(()) } else { .Err("that question isn't open any more") })
         },
         "/settings" => { let done = c.change_settings(body); c.done(k, done) },
-        "/heard" => { c.tell("heard", "\"text\":${q(field_text(body, "text"))},\"final\":${field_flag(body, "final") ?? false}"); c.done(k, .Ok(())) },
+        "/mic" => { c.set_mic(field_flag(body, "open") ?? false); c.done(k, .Ok(())) },
+        "/voice" => {
+            c.speech_in = field_flag(body, "speechIn") ?? c.speech_in
+            c.speech_out = field_flag(body, "speechOut") ?? c.speech_out
+            c.tell("voice", "\"speechIn\":${c.speech_in},\"speechOut\":${c.speech_out}")
+            c.done(k, .Ok(()))
+        },
+        "/heard" => {
+            if !field_text(body, "text").is_empty() { c.on_sound() }; c.tell("heard", "\"text\":${q(field_text(body, "text"))},\"final\":${field_flag(body, "final") ?? false}"); c.done(k, .Ok(())) },
         "/level" => {
             let who = if field_text(body, "who") == "user" { "user" } else { "jarvis" }
             let v = std.num.clamp(std.json.Cursor.new(body).f64_or("v", 0.0) ?? 0.0, 0.0, 1.0)
@@ -127,6 +135,8 @@ priv fn Core.handle(mut c: Core, k: u64, r: Request) needs { World } {
 priv fn Core.handle_get(mut c: Core, k: u64, r: Request) needs { World } {
     if r.path == "/events" {
         c.conns[k].listens = true
+        // Some clients ask for the end of the connection after every answer. This one has no end.
+        c.conns[k].last = false
         c.conns[k].out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\nretry: 1000\n\n")
         // What isn't sent yet goes to all screens anyway, so this one starts after it.
         c.send_fresh_except(k)
@@ -137,6 +147,15 @@ priv fn Core.handle_get(mut c: Core, k: u64, r: Request) needs { World } {
         return
     }
     if r.path == "/state" { let text = "{${c.hello()}}"; c.respond(k, 200, "application/json", std.bytes.of_str(text)); return }
+    if r.path == "/jobs" { let text = c.jobs_said(); c.respond(k, 200, "application/json", std.bytes.of_str(text)); return }
+    if r.path == "/open" {
+        match c.look_at(r.asked("ref")) {
+            // Whatever it is, it is shown and never run.
+            .Ok(x) => { let kind = if x.0.starts_with("image/") { x.0.clone() } else { "text/plain; charset=utf-8" }; c.respond(k, 200, kind, x.1) },
+            .Err(e) => c.refuse(k, 404, e),
+        }
+        return
+    }
     if r.path == "/settings" { let text = c.set.json(); c.respond(k, 200, "application/json", std.bytes.of_str(text)); return }
     if r.path.starts_with("/agents/") {
         let id = r.path[8..].clone()

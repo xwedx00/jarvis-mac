@@ -1,0 +1,39 @@
+namespace jarvis
+
+test "text, reasoning and usage" {
+    let a = Answer {}
+    let _ = a.take("{\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}")
+    assert a.take("{\"choices\":[{\"delta\":{\"content\":\"Hi \",\"reasoning_content\":null}}]}").text == "Hi "
+    assert a.take("{\"choices\":[{\"delta\":{\"reasoning_content\":\"hm\"}}]}").think == "hm"
+    let _ = a.take("{\"choices\":[{\"delta\":{\"content\":\"you\"}}]}")
+    let _ = a.take("{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}")
+    let _ = a.take("{\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":7}}}")
+    assert !a.complete
+    let _ = a.take("[DONE]")
+    assert a.complete && a.text == "Hi you" && a.finish == "stop" && a.prompt == 10 && a.wrote == 2 && a.reused == .Some(7)
+    let (m, calls) = a.message(1)
+    assert m == "{\"role\":\"assistant\",\"content\":\"Hi you\"}" && calls.is_empty()
+}
+
+test "calls that arrive in pieces" {
+    let a = Answer {}
+    for d in ["{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"x\",\"function\":{\"name\":\"read\",\"arguments\":\"\"}}]}}]}",
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\"}}]}}]}",
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"name\":\"run\",\"arguments\":\"{bad\"}}]}}]}",
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a\\\"}\"}}]}}]}"] { let _ = a.take(d) }
+    let (m, calls) = a.message(3)
+    assert calls == [Asked { key: "c3_0", name: "read", args: "{\"path\":\"a\"}" }, Asked { key: "c3_1", name: "run", args: "{}", broken: "{bad" }]
+    assert is_object(m)
+}
+
+test "an error in the middle" {
+    let a = Answer {}
+    let _ = a.take("{\"error\":{\"message\":\"out of memory\",\"type\":\"server_error\"}}")
+    assert a.fault == "out of memory"
+    let b = Answer {}
+    let _ = b.take("{\"error\":\"plain\"}")
+    assert b.fault == "\"plain\""
+    let c = Answer {}
+    let _ = c.take("{oops")
+    assert !c.fault.is_empty()
+}

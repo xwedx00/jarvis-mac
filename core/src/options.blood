@@ -8,6 +8,7 @@ pub struct Options {
     pub screen: str = ""
     pub print_url: bool = false
     pub doctor: bool = false
+    pub check: bool = false
     pub help: bool = false
     pub version: bool = false
 }
@@ -35,6 +36,7 @@ pub fn read_options(args: Vec<str>) -> Result<Options, str> {
             "--screen" => { o.screen = value },
             "--print-url" => { o.print_url = true },
             "doctor" => { o.doctor = true },
+            "check" => { o.check = true },
             "--version" => { o.version = true },
             "--help" | "-h" | "help" => { o.help = true },
             _ => { return .Err("I don't know `$a`") },
@@ -44,7 +46,7 @@ pub fn read_options(args: Vec<str>) -> Result<Options, str> {
     .Ok(o)
 }
 
-const HELP: str = "jarvis [doctor] [options]
+const HELP: str = "jarvis [command] [options]
 
   --port N            where the screen is served, 4747 unless given
   --home DIR          instead of ~/.jarvis
@@ -52,7 +54,13 @@ const HELP: str = "jarvis [doctor] [options]
   --engine-url URL    use an engine that already runs, and never start or stop one
   --screen DIR        the folder with the interface
   --print-url         print the address with its token
-  doctor              check the setup and say what is missing"
+  --version
+
+  doctor              look whether everything is there
+  check               ask each installed model one question; Jarvis must not run meanwhile
+  models ...          add, choose and remove models
+  settings ...        read and change settings
+  memory ...          search, list and forget what Jarvis knows"
 
 /// `http://127.0.0.1:8080` as an address. Only this computer's own names, because the conversation goes there.
 pub fn engine_address(url: str) -> Result<std.sys.SocketAddr, str> {

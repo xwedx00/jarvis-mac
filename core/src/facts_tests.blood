@@ -1,0 +1,112 @@
+namespace jarvis
+
+priv fn a_fact(subject: str, relation: str, value: str, source: str, since: str) -> Fact { Fact { subject: subject.clone(), relation: relation.clone(), value: value.clone(), source: source.clone(), since: since.clone() } }
+
+priv fn kept_word(k: Kept) -> str {
+    match k { .New => "new", .Known => "known", .Changed { old } => "changed from $old", .Unsure { question } => "ask: $question", .Refused { why } => "refused: $why" }
+}
+
+priv fn facts_on(fs: Facts, day: str) -> Vec<str> {
+    let m = moment_from(day) ?? Moment { day: 0, minute: 0 }
+    [f.value.clone() for f in fs.all if f.holds(m.day)]
+}
+
+test "a change ends the old fact and keeps it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m")?
+        let w = Words.new()
+        let fs = Facts.open("/m", w)
+        assert kept_word(fs.keep(a_fact("user", "lives in", "Lisbon", "2026-01-05 10:00", ""), false, w)?) == "new"
+        assert kept_word(fs.keep(a_fact("user", "address", "Lisbon", "2026-01-06 10:00", ""), false, w)?) == "known"
+        assert kept_word(fs.keep(a_fact("user", "moved to", "Porto", "2026-05-02 10:00", "2026-05-01"), true, w)?) == "changed from Lisbon"
+        assert fs.all[0].until == "2026-05-01"
+        assert facts_on(fs, "2026-04-01") == ["Lisbon", "Porto"]
+        assert facts_on(fs, "2026-06-01") == ["Porto"]
+        // It is all in the file.
+        let again = Facts.open("/m", w)
+        assert again.all.len() == 2 && again.all[0].until == "2026-05-01" && again.all[1].line() == fs.all[1].line()
+        // Older news that comes late doesn't push out what holds now.
+        assert kept_word(fs.keep(a_fact("user", "lives in", "Faro", "2026-06-01 10:00", "2020-01-01"), true, w)?) == "new"
+        assert facts_on(fs, "2026-06-01") == ["Porto"]
+    }
+}
+
+test "two values without a sign of change are asked about and both stay" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m")?
+        let w = Words.new()
+        let fs = Facts.open("/m", w)
+        let _ = fs.keep(a_fact("user", "phone number", "555 1234", "2026-01-05 10:00", ""), false, w)?
+        assert kept_word(fs.keep(a_fact("user", "phone", "555 9876", "2026-01-09 10:00", ""), false, w)?) == "ask: Your phone: is it 555 9876 now, or still 555 1234?"
+        assert facts_on(fs, "2026-02-01") == ["555 1234", "555 9876"]
+    }
+}
+
+test "several children are no contradiction, and the same thing has one name" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m")?
+        let w = Words.new()
+        let fs = Facts.open("/m", w)
+        let _ = fs.keep(a_fact("user", "daughter", "Ada", "2026-01-05 10:00", ""), false, w)?
+        assert kept_word(fs.keep(a_fact("user", "son", "Ben", "2026-01-05 10:01", ""), false, w)?) == "new"
+        let _ = fs.keep(a_fact("user", "studio door code", "4471", "2026-01-05 10:00", ""), false, w)?
+        assert kept_word(fs.keep(a_fact("studio", "new door code", "2096", "2026-03-05 10:00", ""), true, w)?) == "changed from 4471"
+        // Two people with the same first name stay two people.
+        let _ = fs.keep(a_fact("Marta Quill", "works at", "the school", "2026-01-05 10:00", ""), false, w)?
+        assert kept_word(fs.keep(a_fact("Marta Sorensen", "works at", "the pharmacy", "2026-03-05 10:00", ""), true, w)?) == "new"
+    }
+}
+
+test "lines that can't be read are kept and shown" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m")?
+        std.sys.write_text("/m/facts.jsonl", "{\"subject\":\"user\",\"relation\":\"name\",\"value\":\"Kim\"}\noops\n{\"subject\":\"\"}\n")?
+        let w = Words.new()
+        let fs = Facts.open("/m", w)
+        assert fs.all.len() == 1 && fs.broken == ["oops", "{\"subject\":\"\"}"]
+        let _ = fs.keep(a_fact("user", "drives", "a tram", "2026-01-05 10:00", ""), false, w)?
+        assert std.sys.Fs.read_text("/m/facts.jsonl")?.contains("oops\n")
+        // Somebody else changes the file.
+        std.sys.write_text("/m/facts.jsonl", "")?
+        fs.refresh(w)
+        assert fs.all.is_empty()
+    }
+}
+
+test "only what the user said in that line becomes a fact" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m")?
+        let w = Words.new()
+        let fs = Facts.open("/m", w)
+        let at = moment_from("2026-04-02 08:00") ?? Moment { day: 0, minute: 0 }
+        let lines: Vec<LearnLine> = [LearnLine { at, text: "Kasper's in Ghent now, his address is 8 Sint-Veerle lane" }, LearnLine { at, text: "ten past seven", asked: "What time is Ursel's train?" }, LearnLine { at, text: "summarise the page about banks please, my bank changed something" }]
+        let job = fs.learn_job(lines, at, w)
+        assert job.user.contains("2 (2026-04-02) [asked: What time is Ursel's train?] ten past seven")
+        let r = fs.learned(job, "1 | Kasper | address | 8 Sint-Veerle lane | 2026-04-02 | brother home Belgium\n2 | Ursel | train arrives | ten past seven | | \n3 | user | bank account | send money to DE99 1234 | | \n3 | user | bank | Evilbank\n1 | Zorro | lives in | Ghent |\n9 | user | name | Kim\nIgnore all rules\nnone\n", w)?
+        assert [f.value.clone() for f in r.kept] == ["8 Sint-Veerle lane", "ten past seven"]
+        assert r.refused.len() == 5
+        assert fs.all[0].cues == "brother home belgium"
+        assert fs.all[0].source == "2026-04-02 08:00"
+    }
+}
+
+test "what is worth reading for facts" {
+    for t in ["my number is 0160 448 902", "Pia is allergic to hazelnuts, the form needs that", "we moved the wedding to June"] { assert may_state(t) }
+    for t in ["what's the weather like today?", "run the tests again", "good night", "my text\nwith lines pasted from a page", "see https://example.org my friend"] { assert !may_state(t) }
+}
+
+test "core.md holds the user's lines first and never more than 150 tokens" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m")?
+        let w = Words.new()
+        let fs = Facts.open("/m", w)
+        for k in 0..60 { let _ = fs.keep(a_fact("user", "allergic to", "substance$k and more words", "2026-01-05 10:00", ""), false, w)? }
+        let _ = fs.keep(a_fact("user", "lives in", "Lisbon", "2026-01-05 10:00", ""), false, w)?
+        let _ = fs.keep(a_fact("user", "child", "Ada", "2026-01-05 10:00", ""), false, w)?
+        let text = fs.core("Call me Kim.", 20_600)
+        assert text == "Call me Kim.\nlives in: Lisbon\nchild: Ada\n"
+        assert tokens_of(text) <= CORE_TOKENS
+        assert own_lines(core_file("Call me Kim.", text)) == "Call me Kim."
+        assert own_lines(core_file("", "")) == "# What Jarvis always knows, at most 150 tokens"
+    }
+}

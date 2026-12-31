@@ -48,7 +48,8 @@ small.loops | int | 2 | 1 4 | How often Dory runs its shared layers for each tok
 small.loops_low | int | 1 | 1 4 | The same on battery, when hot, or when builds use every core.
 small.last_loop | bool | true | | Keep only the last loop's K/V cache. Saves memory, costs almost no quality.
 small.context | int | 12288 | 2048 262144 | How many tokens the small model can keep in view.
-small.batch | int | 256 | 32 4096 | Tokens that the small model reads at once.
+small.context_building | int | 8192 | 2048 262144 | The same while something is built, to need less memory.
+small.batch | int | 128 | 32 4096 | Tokens that the small model reads at once. More reads faster and needs more memory.
 small.temperature | real | 1.0 | 0 2 | Chance in the small model's answers. NVIDIA recommends 1.0.
 small.top_p | real | 0.95 | 0.05 1 | Only the likeliest words up to this sum. NVIDIA recommends 0.95.
 small.reasoning | bool | true | | The small model thinks before it answers.
@@ -57,7 +58,8 @@ guard.on | bool | true | | Watch over the memory of the Mac. Without it the Mac 
 guard.target_mb | int | 600 | 300 4096 | Memory that is kept available for the rest of the Mac.
 guard.critical_mb | int | 300 | 250 2048 | Below this something is paused at once.
 guard.smallest_cache_mib | int | 260 | 260 65536 | Qwen's memory for experts is never made smaller than this.
-guard.while_building | choice | "slower" | slower small stop | What happens to Qwen while something large is built.
+guard.while_building | choice | "slow" | slow small stop never | While something is built: Qwen gets less memory, Dory takes over, no model works, or nothing gives way until the Mac would freeze.
+guard.crawl_tokens_s | real | 3.0 | 0 50 | When Qwen writes fewer tokens a second than this for 20 s, Dory takes over, if there is room. 0 is never.
 guard.build_priority | bool | true | | Builds give way to the model when every core is busy.
 guard.workers | int | 2 | 1 16 | Workers of a build while a model is at work.
 guard.server_idle_s | int | 300 | 10 86400 | Dev servers that nobody used for so long are paused when memory is short.
@@ -299,7 +301,8 @@ const SETTINGS_HELP: str = "jarvis settings [list [WORD] | get KEY | set KEY VAL
 
 pub fn out_line(text: str) needs { World } { std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) ?? () }
 
-pub fn settings_command(dir: str, args: Vec<str>) -> u8 needs { World } {
+pub fn settings_command(home: str, args: Vec<str>) -> u8 needs { World } {
+    let dir = own_folder(home)
     let json = args.contains("--json")
     let a = [x.clone() for x in args if x != "--json"]
     let wrong: Vec<str> = []

@@ -1,0 +1,66 @@
+namespace jarvis
+
+// Speaking stops the world: while somebody talks, nothing else takes the processor or the memory, so that speech is heard
+// without delay. The model and all commands of agents stand still where they are.
+
+/// So long after the last sound the work goes on, although the microphone is open.
+const SILENCE_MS: u64 = 120_000
+
+pub struct Mic {
+    pub open: bool = false
+    /// Whether everything stands still now, and what was stopped for it.
+    pub still: bool = false
+    pub stopped: Vec<i32> = []
+    /// When something was heard last.
+    pub heard: u64 = 0
+}
+
+pub fn Core.set_mic(mut c: Core, open: bool) needs { World } {
+    c.mic.open = open
+    c.mic.heard = now_ms()
+    if open { c.stand_still() } else { c.move_on() }
+}
+
+/// Something was heard. After a long silence that stops the work again.
+pub fn Core.on_sound(mut c: Core) needs { World } {
+    if !c.mic.open { return }
+    c.mic.heard = now_ms()
+    c.stand_still()
+}
+
+priv fn Core.stand_still(mut c: Core) needs { World } {
+    if c.mic.still { return }
+    c.mic.still = true
+    c.helm.hold_all(true)
+    c.keeper.hold(mut c.poll, true)
+    // A server that the user is looking at goes on.
+    let all = [x.pid for x in c.shells if !x.server]
+    for x in c.checks { if x.pid > 0 { all.push(x.pid) } }
+    for p in all { let _ = signal_group(p, STOP) }
+    c.mic.stopped = all
+    c.tell("mic", "\"open\":true,\"still\":true")
+}
+
+/// Everything goes on, in the opposite order.
+priv fn Core.move_on(mut c: Core) needs { World } {
+    if !c.mic.still { return }
+    c.mic.still = false
+    let stopped = std.mem.replace(mut c.mic.stopped, [])
+    stopped.reverse()
+    for p in stopped { let _ = signal_group(p, CONT) }
+    c.keeper.hold(mut c.poll, false)
+    c.helm.hold_all(false)
+    c.tell("mic", "\"open\":${c.mic.open},\"still\":false")
+}
+
+pub fn Core.tend_mic(mut c: Core) needs { World } { if c.mic.still && now_ms().saturating_sub(c.mic.heard) >= SILENCE_MS { c.move_on() } }
+
+// --- One command alone ---
+
+/// Lets a command of an agent stand still, or go on. It is named by its number, or by what it runs.
+pub fn Core.pause_tool(mut c: Core, tool: str, on: bool) -> Result<(), str> needs { World } {
+    let .Some(k) = (c.shells.find_index { x => x.id == tool || "${x.pid}" == tool || x.text == tool }) else { return .Err("there is no such command") }
+    c.shells[k].paused = on
+    let _ = signal_group(c.shells[k].pid, if on { STOP } else { CONT })
+    .Ok(())
+}

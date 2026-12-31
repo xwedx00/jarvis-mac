@@ -4,7 +4,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 blood=${BLOOD:-$root/.tools/blood/blood}
-if [ -z "${BLOOD_CC:-}" ] && ! command -v clang >/dev/null 2>&1; then BLOOD_CC=$here/../tools/zig-clang.sh; export BLOOD_CC; fi
+if [ -z "${BLOOD_CC:-}" ] && ! command -v clang >/dev/null 2>&1; then BLOOD_CC=$here/../tools/zig/clang; export BLOOD_CC; fi
 cd "$here/.."
 nice -n 10 "$blood" check
 nice -n 10 "$blood" test

@@ -1,0 +1,165 @@
+namespace jarvis
+
+priv fn job(key: str, write: bool) -> Job { Job { id: "", key: key.clone(), text: "look at $key", check: "true", write, folder: "/w" } }
+
+/// A whole life of three jobs. Each step says what it needs, so that it can also be carried on from the middle.
+priv fn live_on(mut j: Journal) {
+    let a = j.add(job("c1", true))
+    let b = j.add(job("c2", true))
+    let c = j.add(job("c3", false))
+    let rounds: u64 = 0
+    while rounds < 40 && !j.jobs.all({ x => x.is_over() }) {
+        rounds += 1
+        if j.next("") is .Some(id) { let _ = j.start(id); continue }
+        for x in j.jobs.clone() {
+            match x.state {
+                .Asking => { let _ = j.answered(x.id, "blue") },
+                .Running => {
+                    if x.id == a && x.asked == 0 { let _ = j.ask(x.id, x.attempt, "main", "which colour?", []); continue }
+                    let _ = j.finish(x.id, x.attempt, "f${x.id}${x.sent_back}", x.id != c, "note of ${x.id}")
+                },
+                .Checking => { let bad = x.id == b && x.sent_back == 0; let _ = j.looked(x.id, x.attempt, !bad, if bad { "the check failed" } else { "" }, if bad { "exit 1" } else { "exit 0" }) },
+                _ => {},
+            }
+        }
+        let (_, ids) = j.post()
+        j.given(ids)
+    }
+    let (_, ids) = j.post()
+    j.given(ids)
+}
+
+priv fn ended_jobs(lines: Vec<str>) -> Vec<str> { [field_text(l, "job") for l in lines if field_text(l, "kind") == "end"] }
+
+test "a crash after every single line, and in the middle of each" {
+    let whole = Journal {}
+    live_on(mut whole)
+    let lines = whole.fresh.clone()
+    assert lines.len() > 15
+    assert [x.state for x in whole.jobs] == [.Returned, .Returned, .Failed]
+    let text = "${std.text.join(lines, "\n")}\n"
+    for cut in 0..text.len() + 1 {
+        if !text.is_char_boundary(cut) { continue }
+        let (j, good) = read_journal(text[..cut])
+        assert good <= cut
+        // Only whole lines count, and all of them do.
+        assert j.seq == text[..cut].count("\n")
+        let before = [l.clone() for l in text[..good].clone().split("\n") if !l.is_empty()]
+        live_on(mut j)
+        assert j.jobs.len() == 3
+        assert [x.state for x in j.jobs] == [.Returned, .Returned, .Failed]
+        assert j.letters.is_empty()
+        // Each job ended once, whatever was done before the crash and after it.
+        let all = before.clone()
+        for l in j.fresh { all.push(l.clone()) }
+        let over = ended_jobs(all)
+        over.sort()
+        assert over == ["j1", "j2", "j3"]
+        // Reading everything again gives the same.
+        let (again, _) = read_journal("${std.text.join(all, "\n")}\n")
+        assert again.jobs == j.jobs
+    }
+}
+
+test "the same call twice" {
+    let j = Journal {}
+    let a = j.add(job("c1", false))
+    assert j.add(job("c1", false)) == a && j.jobs.len() == 1
+    let n = j.start(a)
+    assert j.finish(a, n, "k", true, "x") is .Check
+    assert j.finish(a, n, "k", true, "x") is .Again { .. }
+    assert j.looked(a, n, true, "", "exit 0") is .Returned
+    assert j.looked(a, n, true, "", "exit 0") is .Gone
+    assert j.finish(a, n, "k", true, "x") is .Again { .. }
+    assert j.finish(a, n, "other", true, "x") is .Refused { .. }
+    assert j.letters.len() == 1
+    // The same lines again change nothing.
+    let lines = j.fresh.clone()
+    let jobs = j.jobs.clone()
+    for l in lines { j.apply(l) }
+    assert j.jobs == jobs && j.letters.len() == 1
+}
+
+test "an old attempt that comes back is refused" {
+    let j = Journal {}
+    let a = j.add(job("c1", true))
+    let old = j.start(a)
+    let new = j.start(a)
+    assert new == old + 1
+    assert j.finish(a, old, "k", true, "late") is .Refused { .. }
+    assert j.ask(a, old, "main", "?", []).is_err()
+    assert j.looked(a, old, true, "", "") is .Gone
+    assert j.finish(a, new, "k2", true, "right") is .Check
+    let .Some(x) = j.job(a) else { assert false; return }
+    assert x.note == "right"
+}
+
+test "five results delivered four times make one message" {
+    let j = Journal {}
+    for i in 0..5u64 {
+        let a = j.add(job("c$i", false))
+        let n = j.start(a)
+        for _ in 0..4u64 { let _ = j.finish(a, n, "k", true, "n"); let _ = j.looked(a, n, true, "", "") }
+    }
+    let (text, ids) = j.post()
+    assert ids.len() == 5 && text.count("[jobs]") == 5
+    for _ in 0..4u64 { j.given(ids) }
+    assert j.post().0.is_empty()
+    assert [l.clone() for l in j.fresh if field_text(l, "kind") == "given"].len() == 1
+}
+
+test "one writes in a folder, others look" {
+    let j = Journal {}
+    let a = j.add(job("c1", true))
+    let b = j.add(Job { priority: 1, ..job("c2", true) })
+    let c = j.add(job("c3", false))
+    assert j.next("/w/sub") == .Some(c.clone())
+    assert j.next("") == .Some(b.clone())
+    let _ = j.start(b)
+    assert j.writer_in("/w/x") == .Some(b.clone()) && j.writer_in("/other") == .None
+    assert j.next("") == .Some(c.clone())
+    let _ = j.start(c)
+    assert j.next("") == .None
+    j.give_up(b, "gone")
+    assert j.next("") == .Some(a.clone())
+}
+
+test "a false done goes back twice and then to main" {
+    let j = Journal {}
+    let a = j.add(job("c1", false))
+    let n = j.start(a)
+    for i in 0..2u64 {
+        assert j.finish(a, n, "k$i", true, "done!") is .Check
+        assert j.looked(a, n, false, "the check failed", "exit 1") is .Back { .. }
+    }
+    assert j.finish(a, n, "k9", true, "done!") is .Check
+    assert j.looked(a, n, false, "the check failed", "exit 1") is .Returned
+    let .Some(x) = j.job(a) else { assert false; return }
+    assert x.state == .Failed && !x.checked && j.post().0.contains("NOT done")
+    assert x.fields().contains("\"state\":\"failed\"")
+}
+
+test "nobody asks for ever" {
+    let j = Journal {}
+    let a = j.add(job("c1", false))
+    let n = j.start(a)
+    for _ in 0..10u64 { assert j.ask(a, n, "user", "?", ["x"]).is_ok(); assert j.answered(a, "y"); assert !j.answered(a, "y") }
+    assert j.ask(a, n, "user", "?", []).is_err()
+}
+
+test "a short journal says the same" {
+    let j = Journal {}
+    live_on(mut j)
+    let a = j.add(job("c9", true))
+    let n = j.start(a)
+    let _ = j.ask(a, n, "main", "which?", ["a", "b"])
+    let (s, _) = read_journal(j.short())
+    assert s.jobs == j.jobs && s.letters == j.letters && s.last_job == j.last_job
+    for i in 0..100u64 { let x = j.add(job("m$i", false)); let _ = j.start(x); j.give_up(x, "no"); let (_, ids) = j.post(); j.given(ids) }
+    let (t, _) = read_journal(j.short())
+    // The newest that are over, and all that aren't.
+    assert t.jobs.len() == KEPT_JOBS + 1 && t.last_job == j.last_job && t.job(a).is_some()
+    let next = j.add(job("new", false))
+    let same = t.add(job("new", false))
+    assert next == same
+}

@@ -1,0 +1,74 @@
+namespace jarvis
+
+// `jarvis check`: does each installed model really answer, and does it call a tool? One short question for each.
+
+const QUESTION: str = "{\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":400,\"messages\":[{\"role\":\"system\",\"content\":\"You are being tested. Answer with a call of the tool.\"},{\"role\":\"user\",\"content\":\"What is 17 plus 25? Hand in the sum with the tool.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"hand_in\",\"description\":\"Hands in a sum\",\"parameters\":{\"type\":\"object\",\"properties\":{\"sum\":{\"type\":\"integer\"}},\"required\":[\"sum\"]}}}]"
+
+const ANSWER_MS: u64 = 300_000
+
+pub fn ask_models(p: Prepared, move k: Keeper) -> u8 needs { World } {
+    let set = p.set.clone()
+    let loads: Vec<(Load, str)> = []
+    if k.outside || !k.command.is_empty() { loads.push((.Big, "the engine")) }
+    else {
+        let all = load_models(p.dir)
+        if model_for(all, set, .Big) is .Some(m) { loads.push((.Big, m.name.clone())) }
+        if model_for(all, set, .Small) is .Some(m) { loads.push((.Small, m.name.clone())) }
+    }
+    if loads.is_empty() { out_line("No model is installed. Get one with: jarvis models add qwen4"); return 1 }
+    let bad: u64 = 0
+    try {
+        let poll = std.sys.Poll.open()?
+        k.set_cache(set.number("engine.cache_mib"))
+        for l in loads {
+            let fault = check_one(mut k, mut poll, set, l.0, l.1)
+            if !fault.is_empty() { bad += 1; out_line("FAILED  ${l.1}: $fault") }
+        }
+        k.stop("the check is over")
+        let until = now_ms() + 70_000
+        while !k.is_gone() && now_ms() < until { let _ = k.tend(mut poll, set); std.sys.Clock.sleep(std.time.millis(50)) }
+        k.kill()
+        std.sys.Poll.close(mut poll)?
+    } catch { std.sys.IoError { kind, .. } => { out_line("FAILED  ${kind.message()}"); return 1 } }
+    if bad == 0 { 0 } else { 1 }
+}
+
+/// Loads a model and asks it. Gives back what is wrong, or "".
+priv fn check_one(mut k: Keeper, mut poll: std.sys.Poller, set: Settings, load: Load, name: str) -> str needs { World } {
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let began = now_ms()
+    k.use_model(load, set.number("small.loops"), false, "a check")
+    while !k.is_ready() {
+        let news = k.tend(mut poll, set)
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(50_000_000)) ?? 0
+        if ready.len() > 0 { news.append_move(k.on_event(mut poll)) }
+        for n in news { if n is .Failed(why) | .Down(why) { return why.clone() } }
+    }
+    let loaded = now_ms() - began
+    let mark = 99u64 << 32
+    let addr = k.addr
+    let asked = now_ms()
+    let link = send_request(mut poll, mark, addr, "POST", "/v1/chat/completions", std.bytes.of_str("$QUESTION,\"model\":${q(k.model)}}")) catch { std.sys.IoError { kind, .. } => return "it can't be asked: ${kind.message()}" }
+    let (sse, answer, body) = (Sse {}, Answer {}, std.bytes.Bytes.new())
+    let first: u64 = 0
+    let state: LinkState = .Open
+    while state is .Open && !answer.complete && answer.fault.is_empty() && now_ms() - asked < ANSWER_MS {
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(50_000_000)) ?? 0
+        if !ready.any({ e => e.token.raw == mark }) { continue }
+        body.clear()
+        state = link.step(mut poll, mark, mut body)
+        if link.reply.status != 200 { continue }
+        for data in sse.feed(body) { let _ = answer.take(data); if first == 0 && (!answer.text.is_empty() || !answer.parts.is_empty()) { first = now_ms() } }
+    }
+    link.close(mut poll)
+    let done = now_ms()
+    if !answer.fault.is_empty() { return answer.fault.clone() }
+    if link.reply.status != 200 { return "it answered with status ${link.reply.status}" }
+    if !answer.complete && answer.finish.is_empty() { return "its answer didn't come to an end" }
+    let (_, calls) = answer.message(1)
+    let right = calls.any({ c => c.name == "hand_in" && c.args.contains("42") })
+    let speed = if done > first && first > 0 { (answer.wrote * 10_000 / (done - first)) } else { 0 }
+    if !right { return "it answers, but it didn't call the tool as asked: ${one_line(if calls.is_empty() { answer.text } else { calls[0].args }, 120)}" }
+    out_line("ok  $name: loaded in ${seconds(loaded)} s, first word after ${seconds(first - asked)} s, ${speed / 10}.${speed % 10} tokens a second")
+    ""
+}

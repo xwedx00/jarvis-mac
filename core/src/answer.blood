@@ -1,0 +1,95 @@
+namespace jarvis
+
+// Puts the pieces of an answer of the engine together.
+
+pub struct CallPart { pub index: u64, pub name: str = "", pub args: str = "" }
+
+pub struct Answer {
+    pub text: str = ""
+    pub parts: Vec<CallPart> = []
+    /// Why it ended, as the engine says, or "" while it goes on.
+    pub finish: str = ""
+    pub complete: bool = false
+    pub fault: str = ""
+    pub prompt: u64 = 0
+    /// How many tokens of the prompt it still knew, when it tells.
+    pub reused: Option<u64> = .None
+    pub wrote: u64 = 0
+}
+
+pub struct Piece { pub text: str = "", pub think: str = "" }
+
+/// The words of an error as OpenAI-style servers send it, or "".
+pub fn error_text(raw: [u8]) -> str {
+    let .Some(e) = field_raw(raw, "error") else { return "" }
+    let said = field_text(e, "message")
+    if said.is_empty() { one_line(e, 300) } else { one_line(said, 300) }
+}
+
+/// Takes the data of one event in.
+pub fn Answer.take(mut a: Answer, data: str) -> Piece {
+    if data.trim() == "[DONE]" { a.complete = true; return Piece {} }
+    let fault = error_text(data)
+    if !fault.is_empty() { a.fault = fault; return Piece {} }
+    try { a.read_chunk(std.json.Cursor.new(data))? } catch { std.json.Bad { .. } => { a.fault = "the engine sent something that isn't JSON"; Piece {} } }
+}
+
+priv fn Answer.read_chunk(mut a: Answer, c: std.json.Cursor) -> Piece fails { std.json.Bad } {
+    let piece = Piece {}
+    if c.opt_field("usage")? is .Some(u) && u.kind()? is .Object {
+        a.prompt = u.u64_or("prompt_tokens", 0)?
+        a.wrote = u.u64_or("completion_tokens", 0)?
+        if u.opt_field("prompt_tokens_details")? is .Some(d) && d.kind()? is .Object { a.reused = d.opt_u64("cached_tokens")? }
+    }
+    let .Some(listed) = c.opt_field("choices")? else { return piece }
+    let choices = listed
+    let .Some(first) = choices.next_elem()? else { return piece }
+    if first.opt_str("finish_reason")? is .Some(why) { a.finish = why.clone() }
+    let .Some(delta) = first.opt_field("delta")? else { return piece }
+    piece.text = delta.opt_str("content")? ?? ""
+    piece.think = delta.opt_str("reasoning_content")? ?? ""
+    a.text.push(piece.text)
+    if delta.opt_field("tool_calls")? is .Some(found) && found.kind()? is .Array {
+        let calls = found
+        let at: u64 = 0
+        while calls.next_elem()? is .Some(call) {
+            a.take_call(call, at)?
+            at += 1
+        }
+    }
+    piece
+}
+
+priv fn Answer.take_call(mut a: Answer, call: std.json.Cursor, at: u64) fails { std.json.Bad } {
+    let index = call.u64_or("index", at)?
+    let i = (a.parts.find_index { p => p.index == index }) ?? a.parts.len()
+    if i == a.parts.len() { a.parts.push(CallPart { index }) }
+    let .Some(f) = call.opt_field("function")? else { return }
+    // Some servers send the name again with every piece.
+    if f.opt_str("name")? is .Some(n) && a.parts[i].name.is_empty() { a.parts[i].name = n.clone() }
+    if f.opt_str("arguments")? is .Some(x) { a.parts[i].args.push(x) }
+}
+
+/// A call as the agent runs it. `args` is always an object, because the engine reads it back in the next turn.
+@derive(Eq, Show)
+pub struct Asked { pub key: str, pub name: str, pub args: str, pub broken: str = "" }
+
+/// The message that goes into the conversation, and the calls in it. `turn` makes the names of the calls unique.
+pub fn Answer.message(a: Answer, turn: u64) -> (str, Vec<Asked>) {
+    let calls: Vec<Asked> = []
+    for i in 0..a.parts.len() {
+        let p = a.parts[i]
+        if p.name.is_empty() { continue }
+        let args = p.args.trim()
+        let good = is_object(args)
+        let broken = if good || args.is_empty() { "" } else { one_line(args, 200) }
+        calls.push(Asked { key: "c${turn}_$i", name: p.name.clone(), args: if good { args } else { "{}" }, broken })
+    }
+    (assistant_message(a.text, calls), calls)
+}
+
+pub fn assistant_message(text: str, calls: Vec<Asked>) -> str {
+    if calls.is_empty() { return "{\"role\":\"assistant\",\"content\":${q(text)}}" }
+    let list = ["{\"id\":${q(c.key)},\"type\":\"function\",\"function\":{\"name\":${q(c.name)},\"arguments\":${q(c.args)}}}" for c in calls]
+    "{\"role\":\"assistant\",\"content\":${q(text)},\"tool_calls\":[${std.text.join(list, ",")}]}"
+}

@@ -1,0 +1,93 @@
+namespace jarvis
+
+priv fn put_text(mut b: std.bytes.Bytes, s: str) { b.push_u64_le(s.len()); b.push_str(s) }
+
+/// A head with texts and 32 bit numbers.
+priv fn head_bytes(texts: Vec<(str, str)>, numbers: Vec<(str, u32)>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(0)
+    b.push_u64_le(texts.len() + numbers.len() + 1)
+    put_text(mut b, "tokenizer.ggml.tokens")
+    b.push_u32_le(9); b.push_u32_le(8); b.push_u64_le(3)
+    for t in ["a", "", "long word"] { put_text(mut b, t) }
+    for t in texts { put_text(mut b, t.0); b.push_u32_le(8); put_text(mut b, t.1) }
+    for n in numbers { put_text(mut b, n.0); b.push_u32_le(4); b.push_u32_le(n.1) }
+    b
+}
+
+const PATTERN: str = "M-M-M*-M-M-M*-M-M-M*-M-M-M*-M-M-M*-M-M-M-M*-M-M-M-M-"
+
+priv fn dory_head() -> std.bytes.Bytes {
+    head_bytes([("general.architecture", "dory2"), ("general.type", "model"), ("dory2.layer_pattern", PATTERN), ("tokenizer.chat_template", "é")],
+        [("dory2.block_count", 52), ("dory2.context_length", 262144), ("dory2.embedding_length", 3072), ("dory2.attention.head_count", 24), ("dory2.attention.head_count_kv", 8), ("dory2.attention.key_length", 128), ("dory2.input_layer_count", 14), ("dory2.recurrent_layer_count", 24)])
+}
+
+test "the head of a model's file, at every length" {
+    let b = dory_head()
+    let h = read_head(b)?
+    assert h.arch == "dory2" && h.template == "é" && h.pattern == PATTERN && h.numbers.lookup("block_count") == .Some(52) && h.parts == 1
+    for n in 0..b.len() { let cut = try { let _ = read_head(b.view_of()[..n])?; false } catch { Short { .. } => true, Strange { .. } => false }; assert cut }
+    let no = try { let _ = read_head(std.bytes.of_str("PK\x03\x04 and more"))?; false } catch { Short { .. } => false, Strange { .. } => true }
+    assert no
+}
+
+test "which engine reads what" {
+    let d = describe(read_head(dory_head())?)
+    let .Ok(m) = d else { assert false; return }
+    // Six layers with attention, three of them in the part that is repeated: 4,096 bytes for each and each token.
+    assert m.engine == "llama" && m.family == "dory2" && m.kv_bytes == 6 * 4096 && m.kv_more == 3 * 4096
+    for (blocks, good) in [(40u32, true), (41u32, true), (60u32, false)] {
+        let r = describe(read_head(head_bytes([("general.architecture", "qwen4exp")], [("qwen4exp.block_count", blocks), ("qwen4exp.expert_count", 256), ("qwen4exp.embedding_length", 2048)]))?)
+        assert r.is_ok() == good
+        if r is .Ok(q) { assert q.engine == "smol" && q.family == "qwen4moe" }
+    }
+    assert describe(read_head(head_bytes([("general.architecture", "llama")], [("split.count", 2)]))?).is_err()
+    assert describe(read_head(head_bytes([("general.architecture", "clip"), ("general.type", "mmproj")], []))?).is_err()
+    assert describe(read_head(head_bytes([("general.architecture", "llama")], []))?).is_ok()
+}
+
+test "what somebody may type" {
+    assert read_wanted("bartowski/Qwen4-35B-A3B-GGUF") == Wish.Repo { repo: "bartowski/Qwen4-35B-A3B-GGUF", rev: "main", file: "" }
+    for t in ["o/n:a/b.gguf", "https://huggingface.co/o/n/resolve/main/a/b.gguf?download=true", "https://huggingface.co/o/n/blob/main/a/b.gguf", "hf.co/o/n:a/b.gguf"] { assert read_wanted(t) == Wish.Repo { repo: "o/n", rev: "main", file: "a/b.gguf" } }
+    assert read_wanted("o/n@v2:b.gguf") == Wish.Repo { repo: "o/n", rev: "v2", file: "b.gguf" }
+    assert read_wanted("https://example.org/m.gguf?x=1") == Wish.Address("https://example.org/m.gguf?x=1") && read_wanted("~/m.gguf") == Wish.File("~/m.gguf")
+    for t in ["", "x", "http://example.org/m.gguf", "https://example.org/m.zip", "../n:b.gguf x", "o/..:b.gguf", "o/n:../../b.gguf", "o/n;rm:b.gguf"] { assert (read_wanted(t) is .Nothing(_)) || (read_wanted(t) is .File(_)) }
+    assert read_wanted("dory") is .Repo { file: "Dory2.0-4B-LoopSafeV3-2p0GB.gguf", .. }
+    assert known().len() == 7 && !known().any({ k => k.sha256.len() != 64 || k.bytes < 2_000_000_000 })
+}
+
+test "the file that is taken when only the repository was named" {
+    let tree = "[{\"path\":\"m-IQ1_M.gguf\",\"size\":5,\"lfs\":{\"oid\":\"ab\",\"size\":7}},{\"path\":\"m-IQ1_M-00001-of-00002.gguf\",\"size\":5},{\"path\":\"README.md\",\"size\":1},{\"path\":\"mmproj-F16.gguf\",\"size\":2},{\"path\":\"x/m-Q8_0.gguf\",\"size\":9}]"
+    let files = read_tree(tree)?
+    assert files.len() == 4 && choices(files).len() == 2
+    let .Some(f) = best(files) else { assert false; return }
+    assert f.path == "m-IQ1_M.gguf" && f.bytes == 7 && f.sha256 == "ab"
+}
+
+test "Dory's template and command" {
+    let bad = "{%- set args_value = args_value | tojson | safe if args_value is mapping or (args_value is sequence and args_value is not string) else args_value | string %}"
+    let .Some(good) = cured_template(bad) else { assert false; return }
+    assert good.contains("if args_value is boolean or args_value is none or args_value is mapping or (") && cured_template(good).is_none()
+    let s = Settings {}
+    let m = Model { name: "dory", family: "dory2", file: "/m/d.gguf", bytes: 2184753088, kv_bytes: 24576, kv_more: 12288, context: 262144, args: ["--chat-template-file", "/m/d.jinja"] }
+    let c = std.text.join(m.command("/j", s, 8080, Manner { loops: 2 }), " ")
+    assert c.starts_with("/j/bin/dory/llama-server -m /m/d.gguf") && c.contains("--override-kv dory2.num_loops=int:2,dory2.recurrent_kv_cache_mode=str:last_loop --chat-template-file /m/d.jinja") && c.contains("--temp 1.0 ") && c.contains("--top-p 0.95 ")
+    let mb = m.needs_mb(s, false)
+    assert mb > 2600 && mb < 2800 && mb - m.needs_mb(s, true) == 96
+    let q = Model { name: "q", file: "/m/q.gguf", engine: "smol" }
+    assert std.text.join(q.command("/j", s, 8080, Manner { cache: 260 }), " ").contains("--cache-mib 3264") && q.command("/j", s, 8080, Manner { cache: 260 }).contains("--cache-now-mib") && !q.command("/j", s, 8080, Manner {}).contains("--cache-now-mib")
+    let all: Vec<Model> = [m.clone(), Model { name: "q", family: "qwen4moe", file: "/m/q.gguf", engine: "smol" }]
+    let l = limits_for(all, s, false)
+    assert l.has_big && l.has_small && l.small_mb == mb
+    assert s.merge("{\"model.big\":\"gone\",\"small.enabled\":false}").is_ok()
+    assert !limits_for(all, s, false).has_big && !limits_for(all, s, false).has_small
+    assert loops_for(s, Readings {}, false) == 2 && loops_for(s, Readings { battery: true }, false) == 1 && loops_for(s, Readings {}, true) == 4
+}
+
+test "the list survives being written" {
+    let m = Model { name: "a \"b\"", family: "dory2", file: "/x y", source: "o/n:f", sha256: "ab", bytes: 7, engine: "llama", args: ["--x", "ü"], kv_bytes: 1, kv_more: 2, context: 3 }
+    let back = read_models("{\"models\":[${m.json()},{\"name\":\"\"}]}")?
+    assert back.len() == 1 && back[0].json() == m.json()
+}

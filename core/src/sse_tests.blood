@@ -1,0 +1,34 @@
+namespace jarvis
+
+priv const STREAM: str = ": hello\r\n\r\ndata: {\"a\":\"ä€😀\"}\r\n\r\nevent: x\ndata:one\ndata: two\n\nid: 4\rdata: three\r\rdata: [DONE]\n\n"
+
+test "events come out whole wherever the pieces are cut" {
+    let bytes = std.bytes.of_str(STREAM)
+    for size in 1..bytes.len() + 1 {
+        let s = Sse {}
+        let got: Vec<str> = []
+        let at: u64 = 0
+        while at < bytes.len() {
+            let end = std.num.min(at + size, bytes.len())
+            for e in s.feed(bytes.view_of()[at..end]) { got.push(e.clone()) }
+            at = end
+        }
+        assert got == ["{\"a\":\"ä€😀\"}", "one\ntwo", "three", "[DONE]"]
+    }
+}
+
+test "two cuts at every pair of places" {
+    let bytes = std.bytes.of_str(STREAM)
+    for a in 0..bytes.len() {
+        for b in a..bytes.len() {
+            let s = Sse {}
+            let n = s.feed(bytes.view_of()[..a]).len() + s.feed(bytes.view_of()[a..b]).len() + s.feed(bytes.view_of()[b..]).len()
+            assert n == 4
+        }
+    }
+}
+
+test "an event without its empty line is not told" {
+    let s = Sse {}
+    assert s.feed(std.bytes.of_str("data: half\n")).is_empty()
+}

@@ -46,6 +46,8 @@ pub struct Work {
     pub wanted: bool = false
     /// Whether these are words of the user.
     pub user_waits: bool = false
+    /// Tokens a second in the last seconds, 0 when nothing was written.
+    pub speed: f64 = 0.0
     /// The memory that a tool is known to need which waits for its start.
     pub next_mb: u64 = 0
 }
@@ -62,7 +64,9 @@ pub struct Limits {
     pub small_mb: u64 = 2750
     pub has_big: bool = true
     pub has_small: bool = true
-    pub while_building: str = "slower"
+    pub while_building: str = "slow"
+    /// Below this many tokens a second Qwen crawls.
+    pub crawl: f64 = 3.0
     pub build_priority: bool = true
     pub workers: u64 = 2
     pub server_idle_ms: u64 = 300_000
@@ -77,7 +81,7 @@ pub fn limits_of(s: Settings) -> Limits {
         least_cache: std.num.min(s.number("guard.smallest_cache_mib"), s.number("engine.cache_mib")), most_cache: s.number("engine.cache_mib"),
         has_small: s.flag("small.enabled"), while_building: s.text("guard.while_building"), build_priority: s.flag("guard.build_priority"),
         workers: s.number("guard.workers"), server_idle_ms: s.number("guard.server_idle_s") * 1000, freeze: s.flag("guard.freeze_helpers"),
-        pause: s.flag("guard.pause_tools"), disk_mb: s.number("guard.disk_mb"),
+        pause: s.flag("guard.pause_tools"), disk_mb: s.number("guard.disk_mb"), crawl: s.real("guard.crawl_tokens_s"),
     }
 }
 
@@ -162,8 +166,6 @@ const MINUTE: u64 = 60_000
 /// may be more, because then the Mac is about to freeze.
 const FOR_COMFORT: u64 = 3
 const MOST_CHANGES: u64 = 6
-/// With less cache than this Qwen crawls. A guess until it was measured on the Mac.
-const CRAWL_MIB: u64 = 900
 /// On a full disk macOS can't swap, and then programs die.
 const DISK_FULL_MB: u64 = 700
 /// Available memory in which macOS itself begins to stutter.
@@ -287,7 +289,7 @@ priv fn Guard.look(mut g: Guard, r: Readings, w: Work, l: Limits) -> Now {
     g.quiet = held(g.quiet, now, working == 0 && !g.paused.any({ p => p.cause == .Room && !p.stuck }))
     g.unwanted = held(g.unwanted, now, !w.wanted && !w.user_waits)
     g.answered = held(g.answered, now, !w.user_waits)
-    g.crawls = held(g.crawls, now, w.model == .Big && !w.changing && g.cache <= CRAWL_MIB && w.wanted)
+    g.crawls = held(g.crawls, now, w.model == .Big && !w.changing && w.speed > 0.0 && w.speed < l.crawl)
     Now { now, avail, lack, room: avail.saturating_sub(target), urgent, engine, working, builds }
 }
 
@@ -322,7 +324,9 @@ priv fn Guard.choose(mut g: Guard, r: Readings, w: Work, l: Limits, m: Now) -> P
     if w.user_waits && w.model == .None && !w.changing { return g.wake_up(w, l, m) }
     // Enough was changed. Only what would freeze the Mac counts now.
     if g.changes.len() >= MOST_CHANGES && r.available_mb >= FLOOR_MB { return Plan {} }
-    if m.lack > 64 || m.urgent {
+    // The owner wants the model to stay fast. Only what would freeze the Mac still changes something.
+    let never = l.while_building == "never" && m.builds > 0
+    if m.urgent || (m.lack > 64 && !never) {
         let d = g.make_room(r, w, l, m, 0)
         if !d.acts.is_empty() || m.urgent { return d }
     }
@@ -336,8 +340,8 @@ priv fn Guard.choose(mut g: Guard, r: Readings, w: Work, l: Limits, m: Now) -> P
     if m.builds > 0 && !w.user_waits && l.while_building == "stop" && w.model != .None && lasted(g.building, m.now, 3000) { return g.change_model(.None, w, l, m, "the model rests while something is built, as you have set") }
     // Loading Dory takes everything that Qwen had, and a little more when Qwen was small.
     let fits_small = l.has_small && w.model == .Big && m.avail + m.engine >= l.small_mb + l.critical + 200 && g.falling < 20 && m.now >= g.no_small
-    if fits_small && m.builds > 0 && !w.user_waits && ((l.while_building == "small" && lasted(g.building, m.now, 3000)) || lasted(g.crawls, m.now, 20_000)) {
-        return g.change_model(.Small, w, l, m, "a build needs the memory; the small model answers meanwhile")
+    if fits_small && m.builds > 0 && !w.user_waits && ((l.while_building == "small" && lasted(g.building, m.now, 3000)) || (!never && lasted(g.crawls, m.now, 20_000))) {
+        return g.change_model(.Small, w, l, m, "something is built and the large model would only crawl; the small one works meanwhile")
     }
     if w.wanted && lasted(g.busy, m.now, 3000) {
         let acts = g.calm_builds(w, l)
@@ -373,6 +377,8 @@ priv fn cache_for(avail: u64, l: Limits) -> u64 { std.num.clamp(avail.saturating
 priv fn Guard.wake_up(mut g: Guard, w: Work, l: Limits, m: Now) -> Plan {
     let big_least = l.big_mb + l.least_cache
     let acts = g.calm_builds(w, l)
+    // While something is built, Qwen would only crawl. That is what the small model is for.
+    if m.builds > 0 && l.has_small && m.now >= g.no_small && m.avail >= l.small_mb + l.critical + 100 { return g.then(move acts, g.change_model(.Small, w, l, m, "you spoke while something is built; the small model answers")) }
     if l.has_big && m.avail >= big_least + l.critical {
         return g.then(move acts, g.change_model(.Big, w, l, m, "you spoke; the model wakes up"))
     }
@@ -551,6 +557,7 @@ priv fn Guard.recover(mut g: Guard, w: Work, l: Limits, m: Now) -> Plan {
     }
     let forbidden = m.builds > 0 && l.while_building == "stop"
     if w.model == .None && !forbidden && (w.wanted || m.working == 0) {
+        if m.builds > 0 && l.has_small && w.wanted && m.now >= g.no_small && m.avail >= l.small_mb + l.critical + 200 { return g.change_model(.Small, w, l, m, "something is built; the small model works meanwhile") }
         if l.has_big && m.avail >= l.big_mb + l.least_cache + l.target { return g.change_model(.Big, w, l, m, "there is room again; the model wakes up") }
         if l.has_small && w.wanted && m.avail >= l.small_mb + l.target { return g.change_model(.Small, w, l, m, "there is room for the small model") }
         return Plan {}

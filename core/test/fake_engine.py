@@ -4,7 +4,7 @@
     fake_engine.py --port 8080 [--dir DIR]
 
 It answers by rules, first match wins. A rule: {"when": regex for the last message, "agent": "main"|"helper"|null,
-"once": bool, "text": ..., "calls": [{"name", "args"}], "think": ..., "wait": seconds before the first word,
+"all", "not": regexes for the whole conversation, "once": bool, "text": ..., "calls": [{"name", "args"}], "think": ..., "wait": seconds before the first word,
 "slow": seconds per piece, "die_after": pieces, "error_after": pieces, "status": code}. Rules are read from DIR/rules.json for each
 request, used ones are noted in DIR/used.json, and every request body is added to DIR/requests.jsonl.
 Without rules it plays a small conversation. Speed depends on the memory it was given, as with the real engine.
@@ -13,7 +13,7 @@ import argparse, json, os, re, signal, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 FULL = 3264
-state = {"cache": FULL, "want": None, "pause_ms": 0, "asked": 0}
+state = {"cache": FULL, "want": None, "pause_ms": 0, "asked": 0, "hold": False}
 one_at_a_time = threading.Lock()
 folder = None
 
@@ -48,6 +48,8 @@ def rule_for(body):
         if r.get("once", True) and i in used: continue
         if r.get("agent") and r["agent"] != ("helper" if helper else "main"): continue
         if not re.search(r.get("when", ""), said, re.S): continue
+        whole = json.dumps(body["messages"])
+        if "all" in r and not re.search(r["all"], whole) or "not" in r and re.search(r["not"], whole): continue
         with open(os.path.join(folder, "used.json"), "w") as f: json.dump(used + [i], f)
         return r
     return {"text": "I have no rule for that."}
@@ -58,6 +60,7 @@ def demo(body):
     low = said.lower()
     helper = any(t["function"]["name"] == "finish" for t in body.get("tools", []))
     came_back = body["messages"][-1]["role"] == "tool"
+    if "17 plus 25" in said: return {"text": "", "calls": [{"name": "hand_in", "args": {"sum": 42}}]}
     if helper:
         if came_back: return {"text": "", "calls": [{"name": "finish", "args": {"ok": True, "note": "I read the folder. Everything the job asked for is there, and nothing was changed."}}]}
         return {"text": "I'll look at the folder first.", "calls": [{"name": "shell", "args": {"command": "ls -la; sleep 2; echo looked"}}]}
@@ -91,13 +94,14 @@ class Handler(BaseHTTPRequestHandler):
         self.answer(404, {"error": {"message": "not found"}})
 
     def memory(self):
-        return {"cache_mib": state["cache"], "pending": state["want"] is not None, "footprint_mib": 1750 + state["cache"], "pause_ms": state["pause_ms"]}
+        return {"cache_mib": state["cache"], "pending": state["want"] is not None, "footprint_mib": 1750 + state["cache"], "pause_ms": state["pause_ms"], "hold": state["hold"], "still": state["hold"]}
 
     def do_POST(self):
         raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         if self.path == "/v1/memory":
             d = json.loads(raw)
             if "pause_ms" in d: state["pause_ms"] = max(0, min(5000, int(d["pause_ms"])))
+            if "hold" in d: state["hold"] = bool(d["hold"])
             if "cache_mib" in d:
                 state["want"] = max(260, min(FULL, int(d["cache_mib"])))
                 if one_at_a_time.acquire(blocking=False):
@@ -147,6 +151,7 @@ class Handler(BaseHTTPRequestHandler):
         for n, p in enumerate(pieces):
             if n == r.get("die_after"): os._exit(9)
             if n == r.get("error_after"): return self.data(json.dumps({"error": {"message": "out of memory", "type": "server_error"}}))
+            while state["hold"]: time.sleep(0.005)
             self.piece(p)
             apply_memory()
             time.sleep(r["slow"] if "slow" in r else 0.0 if folder else speed())

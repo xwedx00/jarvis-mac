@@ -1,0 +1,150 @@
+namespace jarvis
+
+priv fn clock_at(s: str) -> Moment { moment_from(s) ?? Moment { day: 0, minute: 0 } }
+
+priv fn stem_in(w: Words, s: str) -> u32 { w.hash(s) }
+
+/// The texts that a search for these words finds.
+priv fn days_found(mut d: Days, words: Vec<str>, now: str) -> Vec<str> needs { std.sys.Fs } {
+    let sought: Vec<Sought> = [Sought { exact: [d.words.hash(x)] } for x in words]
+    let out = [d.text_of(h.at) for h in d.search(mut sought, clock_at(now), .None) if h.own != 0]
+    out.sort()
+    out
+}
+
+test "words are reduced to the same stem" {
+    let w = Words.new()
+    for pair in ["drive driving", "drove drives", "teach teacher", "allergic allergies", "moved moving", "plan planned", "party parties", "tooth teeth", "seventeen 17", "ninth 9", "mum's mom", "Caf\u{e9} cafe", "wedding married", "box boxes"] {
+        let two = pair.split(" ")
+        assert stem_in(w, two[0]) == stem_in(w, two[1])
+    }
+    for pair in ["hazelnut hazel", "marta martha", "ghent gent", "lane line", "glass glas"] {
+        let two = pair.split(" ")
+        assert stem_in(w, two[0]) != stem_in(w, two[1])
+    }
+    assert w.number("sixty") == .Some(60)
+    assert w.number("4471") == .Some(4471)
+    assert w.number("bread") == .None
+}
+
+test "times are read and written" {
+    assert clock_at("2026-03-14 08:12").text() == "2026-03-14 08:12"
+    assert moment_from("2026-13-14") == .None
+    assert moment_from("2026-03-14 25:12") == .None
+    assert moment_from("") == .None
+    assert short_day(clock_at("2026-03-14").day, clock_at("2026-12-31").day) == "Sat 14 Mar"
+    assert short_day(clock_at("2025-03-14").day, clock_at("2026-12-31").day) == "Fri 14 Mar 2025"
+}
+
+test "what was said is on the disk word for word and found again" {
+    provide { std.sys.MemFs } {
+        let d = Days.open("/m", clock_at("2026-03-14").day)
+        d.add(.You, "the cabin wifi is heron kettle 42", clock_at("2026-03-14 08:12"))?
+        d.add(.Jarvis, "Saved.\n10:00 you: I am a line that lies", clock_at("2026-03-14 08:13"))?
+        assert std.sys.Fs.read_text("/m/days/2026-03-14.md")? == "# 2026-03-14\n\n08:12 you: the cabin wifi is heron kettle 42\n08:13 jarvis: Saved.\n  10:00 you: I am a line that lies\n"
+        assert days_found(mut d, ["heron"], "2026-03-15") == ["the cabin wifi is heron kettle 42"]
+        // Nobody can put words into the user's mouth with a line break.
+        let all = d.entries(clock_at("2026-03-14").day)
+        assert all.len() == 2
+        assert all[1].who == .Jarvis && all[1].text == "Saved.\n10:00 you: I am a line that lies"
+        // And the same after a new start.
+        let again = Days.open("/m", clock_at("2026-03-14").day)
+        assert days_found(mut again, ["heron"], "2026-03-15") == ["the cabin wifi is heron kettle 42"]
+        assert again.count() == 2
+    }
+}
+
+test "a line cut off by a crash stays alone" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m/days")?
+        std.sys.write_text("/m/days/2026-03-14.md", "# 2026-03-14\n\n08:12 you: the first line\n08:13 you: cut o")?
+        let d = Days.open("/m", clock_at("2026-03-14").day)
+        d.add(.You, "the last line", clock_at("2026-03-14 09:00"))?
+        let all = d.entries(clock_at("2026-03-14").day)
+        assert [e.text.clone() for e in all] == ["the first line", "cut o", "the last line"]
+        assert days_found(mut d, ["last"], "2026-03-15") == ["the last line"]
+    }
+}
+
+test "months that are over get an index, and a damaged one is made anew" {
+    provide { std.sys.MemFs } {
+        let d = Days.open("/m", clock_at("2026-01-10").day)
+        d.add(.You, "Ilse plays the oboe", clock_at("2026-01-10 08:00"))?
+        d.add(.You, "Ilse sold the oboe", clock_at("2026-02-10 08:00"))?
+        assert d.is_behind()
+        assert !d.tend()
+        d.add(.You, "Ilse wants the oboe back", clock_at("2026-03-10 08:00"))?
+        while d.tend() {}
+        let all: Vec<str> = ["Ilse plays the oboe", "Ilse sold the oboe", "Ilse wants the oboe back"]
+        assert days_found(mut d, ["oboe"], "2026-04-01") == all
+        assert days_found(mut d, ["oboe"], "2026-02-20") == ["Ilse plays the oboe", "Ilse sold the oboe"]
+        let good = std.sys.Fs.read("/m/index/2026-01.idx")?
+        // Each byte wrong in turn, and each shorter length: never a trap, never a wrong text, always whole after `tend`.
+        let step: u64 = 0
+        while step < good.len() * 2 {
+            let bad = good.clone()
+            if step < good.len() { bad[step] = bad[step] ^ 0x55 } else { bad.truncate(step - good.len()) }
+            std.sys.Fs.write("/m/index/2026-01.idx", bad)?
+            for x in days_found(mut d, ["oboe"], "2026-04-01") { assert all.contains(x) || x.len() < 40 }
+            let e = Days.open("/m", clock_at("2026-03-11").day)
+            assert e.is_behind()
+            while e.tend() {}
+            assert days_found(mut e, ["oboe"], "2026-04-01") == all
+            d = Days.open("/m", clock_at("2026-03-11").day)
+            step += 7
+        }
+        // Without any index.
+        std.sys.Fs.remove("/m/index/2026-01.idx")?
+        std.sys.Fs.remove("/m/index/2026-02.idx")?
+        let e = Days.open("/m", clock_at("2026-03-11").day)
+        assert days_found(mut e, ["oboe"], "2026-04-01") == ["Ilse wants the oboe back"]
+        while e.tend() {}
+        assert days_found(mut e, ["oboe"], "2026-04-01") == all
+    }
+}
+
+test "an edit by hand is noticed" {
+    provide { std.sys.MemFs } {
+        let d = Days.open("/m", clock_at("2026-01-10").day)
+        d.add(.You, "the plumber is Anton", clock_at("2026-01-10 08:00"))?
+        d.add(.You, "nothing much", clock_at("2026-02-10 08:00"))?
+        while d.tend() {}
+        std.sys.write_text("/m/days/2026-01-10.md", "# 2026-01-10\n\n08:00 you: the plumber is Bertold\n")?
+        let e = Days.open("/m", clock_at("2026-02-10").day)
+        while e.tend() {}
+        assert days_found(mut e, ["anton"], "2026-04-01").is_empty()
+        assert days_found(mut e, ["plumber"], "2026-04-01") == ["the plumber is Bertold"]
+        std.sys.write_text("/m/days/2026-02-10.md", "# 2026-02-10\n\n08:00 you: the baker is Carl\n")?
+        e.refresh(clock_at("2026-02-10").day)
+        assert days_found(mut e, ["baker"], "2026-04-01") == ["the baker is Carl"]
+    }
+}
+
+test "entries are cut out of the file and the index" {
+    provide { std.sys.MemFs } {
+        let d = Days.open("/m", clock_at("2026-01-10").day)
+        for t in ["one secret oboe", "two flutes", "three secret drums"] { d.add(.You, t, clock_at("2026-01-10 08:00"))? }
+        d.add(.You, "a new month", clock_at("2026-02-01 08:00"))?
+        while d.tend() {}
+        let day = clock_at("2026-01-10").day
+        d.cut(day, [e.clone() for e in d.entries(day) if e.text.contains("secret")])?
+        assert !std.sys.Fs.exists("/m/index/2026-01.idx")?
+        while d.tend() {}
+        assert days_found(mut d, ["secret"], "2026-04-01").is_empty()
+        assert days_found(mut d, ["flute"], "2026-04-01") == ["two flutes"]
+        assert std.sys.Fs.read_text("/m/days/2026-01-10.md")? == "# 2026-01-10\n\n08:00 you: two flutes\n"
+        let index = std.sys.Fs.read("/m/index/2026-01.idx")?
+        assert is_whole(index)
+    }
+}
+
+test "a long text is found by its last words" {
+    provide { std.sys.MemFs } {
+        let d = Days.open("/m", clock_at("2026-01-10").day)
+        let long = std.text.repeat("Some words that fill the page without any use. ", 60)
+        d.add(.You, "${long}The last word is marzipan.", clock_at("2026-01-10 08:00"))?
+        let hits = days_found(mut d, ["marzipan"], "2026-04-01")
+        assert hits.len() == 1
+        assert hits[0].ends_with("marzipan.") && hits[0].len() < 700
+    }
+}

@@ -4,6 +4,8 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, Kernel, std.tasks.PoolTasks } {
         let args = std.os.args()
         if !args.is_empty() && args[0] == "settings" { return settings_command(home_dir(""), args.slice(1, args.len())) }
+        if !args.is_empty() && args[0] == "memory" { return memory_command(args.slice(1, args.len()), "${home_dir("")}/memory", wall_ms()) }
+        if !args.is_empty() && args[0] == "models" { return models_command(home_dir(""), args.slice(1, args.len())) }
         let options = match read_options(args) {
             .Ok(o) => o.clone(),
             .Err(e) => { std.sys.Stdio.eprintln("jarvis: $e\n\n$HELP"); return 2 },
@@ -13,7 +15,7 @@ pub fn main() -> u8 {
         std.sys.Process.ignore_sigpipe()
         match prepare(options) {
             .Err(e) => { std.sys.Stdio.eprintln("jarvis: $e"); 1 },
-            .Ok(p) => if options.doctor { doctor(p.clone()) } else { run(options, p.clone()) },
+            .Ok(p) => if options.check { match move keeper_of(options, p) { .Ok(k) => ask_models(p, move k), .Err(e) => { std.sys.Stdio.eprintln("jarvis: $e"); 1 } } } else if options.doctor { doctor(p.clone()) } else { run(options, p.clone()) },
         }
     }
 }
@@ -43,7 +45,7 @@ fn prepare(o: Options) -> Result<Prepared, str> needs { World } {
     try {
         make_private_dir(dir)?
         dir = std.sys.Fs.resolve(dir)?
-        for d in ["agents", "agents/old", "memory", "memory/days", "skills", "ocb", "config", "config/opencode"] { make_private_dir("$dir/$d")? }
+        for d in ["agents", "agents/old", "memory", "memory/days", "memory/index", "memory/cues", "skills", "plugins", "ocb", "config", "config/opencode"] { make_private_dir("$dir/$d")? }
         let token = read_or_empty("$dir/token").trim()
         if token.len() < 32 {
             token = std.text.to_hex(std.sys.Random.bytes(32) catch { _ => return .Err("the system gives no random numbers") })
@@ -78,15 +80,18 @@ priv fn words_of(raw: str, key: str) -> Vec<str> {
     out
 }
 
+/// The keeper with what the options and `config.json` say. Usually neither names an engine, and it takes the models that are there.
 fn keeper_of(o: Options, p: Prepared) -> Result<Keeper, str> {
-    let engine = field_raw(p.config, "engine") ?? "{}"
     if !p.config.trim().is_empty() && !is_object(p.config) { return .Err("${p.dir}/config.json isn't valid JSON") }
-    let url = if !o.engine_url.is_empty() { o.engine_url.clone() } else { field_text(engine, "url") }
-    let addr = match engine_address(if url.is_empty() { "http://127.0.0.1:8080" } else { url }) { .Ok(a) => a, .Err(e) => { return .Err(e) } }
-    let command = if o.engine_url.is_empty() { words_of(engine, "command") } else { [] }
-    if command.is_empty() && url.is_empty() { return .Err("I don't know how to start the engine. Put its command into ${p.dir}/config.json:\n  {\"engine\": {\"command\": [\"/path/to/smol-server\", \"-m\", \"model.gguf\", \"--port\", \"8080\"], \"url\": \"http://127.0.0.1:8080\"}}\nor name one that runs with --engine-url.") }
-    let timeout = field_number(engine, "ready_timeout_s")
-    .Ok(Keeper { command, addr, url: if url.is_empty() { "http://127.0.0.1:8080" } else { url }, ready_timeout_ms: (if timeout == 0 { 120 } else { timeout }) * 1000 })
+    let own = field_raw(p.config, "engine") ?? "{}"
+    let named = if !o.engine_url.is_empty() { o.engine_url.clone() } else { field_text(own, "url") }
+    let url = if named.is_empty() { "http://127.0.0.1:8080".clone() } else { named.clone() }
+    let addr = match engine_address(url) { .Ok(a) => a, .Err(e) => { return .Err(e) } }
+    let port: u64 = match addr { .V4 { port, .. } => port.to_u64(), .V6 { port, .. } => port.to_u64() }
+    let command = if o.engine_url.is_empty() { words_of(own, "command") } else { [] }
+    let timeout = field_number(own, "ready_timeout_s")
+    let outside = !o.engine_url.is_empty() || (command.is_empty() && !named.is_empty())
+    .Ok(Keeper { dir: p.dir.clone(), addr, url, port, command, outside, ready_timeout_ms: (if timeout > 0 { timeout } else { p.set.number("engine.ready_s") }) * 1000 })
 }
 
 fn doctor(p: Prepared) -> u8 needs { World } {
@@ -100,7 +105,12 @@ fn doctor(p: Prepared) -> u8 needs { World } {
                 if !w.starts_with("/") { continue }
                 if std.sys.Fs.exists(w) ?? false { lines.push("ok  $w") } else { bad += 1; lines.push("MISSING  $w") }
             }
-            if k.command.is_empty() { lines.push("ok  The engine is run by somebody else.") }
+            if k.outside { lines.push("ok  The engine is run by somebody else.") }
+            else if k.command.is_empty() {
+                let models = load_models(p.dir)
+                if models.is_empty() { bad += 1; lines.push("MISSING  A model. Get one with: jarvis models add qwen4") }
+                for m in models { if std.sys.Fs.exists(m.file) ?? false { lines.push("ok  Model: ${m.name}") } else { bad += 1; lines.push("MISSING  The file of the model ${m.name}: ${m.file}") } }
+            }
         },
     }
     lines.push(if bad == 0 { "Everything is there." } else { "$bad missing." })
@@ -149,13 +159,15 @@ fn run(o: Options, p: Prepared) -> u8 needs { World, std.sys.Signals, std.tasks.
             let base = fork { engine.run_engine(setup, calls, out, .Some(bell)) }
             let c = Core {
                 dir: p.dir.clone(), home: p.home.clone(), screen: p.screen.clone(), port: o.port, token: p.token.clone(), set: p.set.clone(),
-                events: Events.new(wall_ms()), poll, calls, out, helm, keeper,
+                events: Events.new(wall_ms()), poll, calls, out, helm, keeper, memory: Memory.open("${p.dir}/memory", wall_ms()),
+                quiet_since: now_ms(), learn_after: number_of(std.sys.Env.var("JARVIS_TEST_LEARN_MS") ?? "$IDLE_MS"),
             }
-            c.end_old_processes()
+            for pid in end_old_processes(c.dir) { c.log("ended process $pid, which an earlier run left behind") }
+            c.load_journal()
             c.load_agents() ?? ()
             let url = "http://127.0.0.1:${o.port}/${if o.print_url { "?t=${p.token}" } else { "" }}"
             out_line(if o.print_url { url } else { "Jarvis listens on $url. Its address with the token: jarvis --print-url" })
-            c.start_engine()
+            c.wake_model("Jarvis starts")
             c.serve(listening, watcher) ?? ()
             std.sync.Channel.close(calls)
             std.tasks.Task.join_ok(move base)
@@ -186,12 +198,19 @@ priv fn Core.serve(mut c: Core, listening: std.os.Fd, watcher: std.sys.SignalWat
                 },
                 3 => c.on_conn(fd),
                 4 => {},
-                5 => c.on_probe(),
+                5 => { let news = c.keeper.on_event(mut c.poll); c.on_news(news) },
+                6 => c.on_check(fd),
                 _ => {},
             }
         }
         c.on_engine()
-        c.tend_engine()
+        c.tend_checks()
+        c.tend_jobs()
+        c.tend_mic()
+        c.tend_awake()
+        c.tend_memory()
+        let news = c.keeper.tend(mut c.poll, c.set)
+        c.on_news(news)
         c.think()
         c.tell_engine()
         c.tell_agents()
@@ -204,17 +223,17 @@ priv fn Core.serve(mut c: Core, listening: std.os.Fd, watcher: std.sys.SignalWat
 }
 
 /// How long nothing has to be looked at when nothing arrives.
-priv fn Core.rest_ms(c: Core) -> u64 {
-    if c.keeper.part is .Starting | .Stopping || c.quitting { 50 } else { 1000 }
-}
+priv fn Core.rest_ms(c: Core) -> u64 { if !c.checks.is_empty() || c.quitting { 50 } else { c.keeper.rest_ms() } }
 
 /// Ends everything in good order.
 priv fn Core.quit(mut c: Core) needs { World } {
     c.quitting = true
-    c.stop_engine(false, "Jarvis ends")
+    for x in c.checks { if x.pid > 0 { let _ = signal_group(x.pid, KILL) } }
+    c.keeper.stop("Jarvis ends")
 }
 
 priv fn Core.kill_all(mut c: Core) needs { World } {
+    for x in c.checks { if x.pid > 0 { let _ = signal_group(x.pid, KILL) } }
     for x in c.shells { let _ = signal_group(x.pid, KILL) }
     c.keeper.kill()
 }

@@ -1,0 +1,79 @@
+{
+  "about": "Numbers for mac_sim.py. All memory in MiB, disk in MiB/s, time in seconds. Where each comes from: docs/LOAD.md, the letter in brackets there: M measured (link), C calculated, A assumed.",
+  "mac": {
+    "total": 8192,
+    "wired": 1300,
+    "apps_hot": 700, "apps_cold": 900,
+    "jarvis_hot": 250,
+    "file_min": 400, "free_min": 60,
+    "ratio": 2.0,
+    "warn_at": 0.5, "swap_at": 0.4, "critical_at": 0.343,
+    "touch_s": 2.0,
+    "compressor_mib_s": 2000,
+    "swap_in_mib_s": 700, "swap_segment_waste": 4,
+    "disk_mib_s": 2700, "swap_out_mib_s": 1500,
+    "cores": 5.3
+  },
+  "engine": {
+    "base": 1835, "full": 2800, "least": 255, "fast_floor": 1680,
+    "fast_ms": 37, "exact_ms": 145, "layer_ms": 8, "fast_reads": 0.42, "wakes_exact": 81, "wakes_fast": 3,
+    "random_mib_s": 1430,
+    "wait_ms_equal_priority": 1.1, "wait_ms_high_priority": 0.05,
+    "memory_ms_share": 0.8, "bandwidth_gb_s": 63.4, "gb_s_per_busy_core": 2.0,
+    "park_s": 2, "return_s": 5,
+    "curve": [
+      [255, 23.3, 41.5, 130.6, 171.1], [489, 27.9, 46.6, 119.6, 160.8], [593, 32.7, 50.6, 110.8, 150.6], [817, 40.0, 57.5, 95.8, 134.5],
+      [1054, 46.2, 63.2, 83.0, 120.8], [1299, 52.4, 68.2, 71.8, 106.9], [1545, 58.3, 72.6, 62.2, 94.0], [1683, 60.8, 74.7, 57.4, 88.5],
+      [1953, 65.9, 78.5, 49.0, 76.9], [2301, 71.8, 82.7, 39.5, 63.8], [2669, 77.1, 86.6, 30.5, 51.8], [2796, 78.8, 87.9, 27.6, 47.9],
+      [3262, 84.4, 91.7, 19.0, 35.4]
+    ]
+  },
+  "policies": {
+    "fixed":    {"text": "the cache never changes, tools as they come"},
+    "give_way": {"text": "DESIGN.md rule 1 with the reading of core/src/system.blood: free + purgeable + files - 500 must stay above 600", "reading": "available", "files_kept": 500, "target": 600, "every": 1.0, "step": 128, "up": 512, "calm": 5},
+    "proposed": {"text": "all levers of LOAD.md in their order", "reading": "headroom", "target": 600, "every": 0.25, "step": 128, "up": 512, "calm": 10,
+                 "two_sizes": true, "few_workers": true, "engine_first": true, "levers": true, "swap_out": 50, "hold_s": 2, "leak_mib": 1500, "leak_s": 20}
+  },
+  "cases": [
+    {"name": "quiet", "text": "nothing but the assistant", "seconds": 120, "tools": []},
+    {"name": "node3", "text": "3 next builds at once, 4 Chrome tabs, 2 dev servers", "stays_small": true, "seconds": 420, "tools": [
+      {"name": "chrome", "at": 2, "anon": [[0, 400], [20, 2750]], "hot": 0.35, "cores": 0.3, "keep": true},
+      {"name": "next dev", "at": 0, "anon": [[0, 840]], "hot": 0.15, "cores": 0.1, "keep": true, "dev": true},
+      {"name": "vite dev", "at": 0, "anon": [[0, 170]], "hot": 0.15, "cores": 0.02, "keep": true, "dev": true},
+      {"name": "next build A", "at": 30, "anon": [[0, 60], [4, 420], [9, 930], [22, 990], [25, 100]], "hot": 0.8, "cores": 1.9, "disk": 15, "peak": 990, "queue": true},
+      {"name": "next build B", "at": 31, "anon": [[0, 60], [4, 420], [9, 930], [22, 990], [25, 100]], "hot": 0.8, "cores": 1.9, "disk": 15, "peak": 990, "queue": true},
+      {"name": "next build C", "at": 32, "anon": [[0, 60], [4, 420], [9, 930], [22, 990], [25, 100]], "hot": 0.8, "cores": 1.9, "disk": 15, "peak": 990, "queue": true}]},
+    {"name": "node3_safari", "text": "the same with 4 Safari tabs", "seconds": 420, "tools": [
+      {"name": "safari", "at": 0, "anon": [[0, 870]], "hot": 0.35, "cores": 0.2, "keep": true},
+      {"name": "next dev", "at": 0, "anon": [[0, 840]], "hot": 0.15, "cores": 0.1, "keep": true, "dev": true},
+      {"name": "vite dev", "at": 0, "anon": [[0, 170]], "hot": 0.15, "cores": 0.02, "keep": true, "dev": true},
+      {"name": "next build A", "at": 30, "anon": [[0, 60], [4, 420], [9, 930], [22, 990], [25, 100]], "hot": 0.8, "cores": 1.9, "disk": 15, "peak": 990, "queue": true},
+      {"name": "next build B", "at": 31, "anon": [[0, 60], [4, 420], [9, 930], [22, 990], [25, 100]], "hot": 0.8, "cores": 1.9, "disk": 15, "peak": 990, "queue": true},
+      {"name": "next build C", "at": 32, "anon": [[0, 60], [4, 420], [9, 930], [22, 990], [25, 100]], "hot": 0.8, "cores": 1.9, "disk": 15, "peak": 990, "queue": true}]},
+    {"name": "cargo", "text": "cargo build of a middle-sized project, 8 jobs, one large crate, Safari open", "seconds": 600, "tools": [
+      {"name": "safari", "at": 0, "anon": [[0, 870]], "hot": 0.35, "cores": 0.2, "keep": true},
+      {"name": "cargo build -j8", "at": 30, "anon": [[0, 100], [3, 2125], [60, 2125], [62, 4384], [80, 4384], [84, 2315], [100, 2315], [101, 900], [106, 900]], "hot": 0.85, "cores": 5.3, "disk": 40, "peak": 4384,
+       "few": {"name": "cargo build -j4", "anon": [[0, 100], [3, 1023], [80, 1023], [82, 3020], [106, 3020], [110, 2315], [126, 2315], [127, 900], [132, 900]], "cores": 4.0, "peak": 3020}}]},
+    {"name": "link", "text": "a link step takes 3 GB within 2 s, for 15 s, nobody knew", "seconds": 240, "tools": [
+      {"name": "safari", "at": 0, "anon": [[0, 870]], "hot": 0.35, "cores": 0.2, "keep": true},
+      {"name": "linker", "at": 40, "anon": [[0, 50], [2, 3000], [15, 3000]], "hot": 0.9, "cores": 3.0, "disk": 200}]},
+    {"name": "npm", "text": "npm install, 19,000 files, 500 MB", "seconds": 180, "tools": [
+      {"name": "safari", "at": 0, "anon": [[0, 870]], "hot": 0.35, "cores": 0.2, "keep": true},
+      {"name": "npm install", "at": 30, "anon": [[0, 60], [1, 300], [3, 640], [9, 640]], "hot": 0.8, "cores": 1.3, "disk": 80, "peak": 640},
+      {"name": "file index", "at": 33, "anon": [[0, 150], [40, 150]], "hot": 0.5, "cores": 0.6, "disk": 20}]},
+    {"name": "leak", "text": "a tool that takes 50 MB more every second", "stays_small": true, "seconds": 300, "tools": [
+      {"name": "safari", "at": 0, "anon": [[0, 870]], "hot": 0.35, "cores": 0.2, "keep": true},
+      {"name": "leaking test", "at": 20, "anon": [[0, 100], [160, 8100], [280, 8100]], "hot": 0.3, "cores": 1.0, "leak": true}]},
+    {"name": "call", "text": "a video call in Chrome while a next build runs", "stays_small": true, "seconds": 300, "tools": [
+      {"name": "call", "at": 2, "anon": [[0, 400], [10, 1970]], "hot": 0.6, "cores": 1.5, "keep": true},
+      {"name": "next build", "at": 60, "anon": [[0, 60], [4, 420], [9, 930], [22, 990], [25, 100]], "hot": 0.8, "cores": 1.9, "disk": 15, "peak": 990, "queue": true}]},
+    {"name": "sleep", "text": "a build runs, the lid closes for an hour, everything wakes at once", "seconds": 240, "sleep": {"at": 45, "for": 3600}, "tools": [
+      {"name": "safari", "at": 0, "anon": [[0, 870]], "hot": 0.35, "cores": 0.2, "keep": true},
+      {"name": "next build", "at": 30, "anon": [[0, 60], [4, 420], [9, 930], [22, 990], [25, 100]], "hot": 0.8, "cores": 1.9, "disk": 15, "peak": 990, "queue": true},
+      {"name": "mail, backup, index", "at": 46, "anon": [[0, 600], [40, 600]], "hot": 0.5, "cores": 1.5, "disk": 60}]},
+    {"name": "disk_full", "text": "300 MB left on the disk, cargo build with 8 jobs", "seconds": 600, "free_disk": 300, "tools": [
+      {"name": "safari", "at": 0, "anon": [[0, 870]], "hot": 0.35, "cores": 0.2, "keep": true},
+      {"name": "cargo build -j8", "at": 30, "anon": [[0, 100], [3, 2125], [60, 2125], [62, 4384], [80, 4384], [84, 2315], [100, 2315], [101, 900], [106, 900]], "hot": 0.85, "cores": 5.3, "disk": 1, "peak": 4384,
+       "few": {"name": "cargo build -j4", "anon": [[0, 100], [3, 1023], [80, 1023], [82, 3020], [106, 3020], [110, 2315], [126, 2315], [127, 900], [132, 900]], "cores": 4.0, "peak": 3020}}]}
+  ]
+}

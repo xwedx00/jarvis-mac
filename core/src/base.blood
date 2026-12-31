@@ -5,7 +5,7 @@ namespace jarvis
 
 /// The settings that the engine reads, in OpenCode's form.
 pub fn base_settings(engine_url: str, effort: str, context: u64) -> str {
-    let free = "{\"*\":\"allow\",\"~/.ssh/**\":\"ask\",\"~/.jarvis/**\":\"ask\"}"
+    let free = "{\"*\":\"allow\",\"~/.ssh/**\":\"ask\",\"~/.jarvis/**\":\"ask\",\".git/**\":\"ask\",\"**/.git/**\":\"ask\"}"
     "{\"model\":\"jarvis/local\",\"snapshot\":false,\"compaction\":{\"auto\":false},\"provider\":{\"jarvis\":{\"name\":\"This Mac\",\"npm\":\"@ai-sdk/openai-compatible\",\"options\":{\"baseURL\":${q("$engine_url/v1")},\"apiKey\":\"local\"},\"models\":{\"local\":{\"name\":\"Local\",\"limit\":{\"context\":$context,\"output\":8192},\"options\":{\"reasoningEffort\":${q(effort)}}}}}},\"permission\":{\"*\":\"allow\",\"bash\":\"ask\",\"external_directory\":\"ask\",\"read\":$free,\"edit\":$free}}"
 }
 
@@ -49,6 +49,7 @@ priv fn Core.on_reply(mut c: Core, number: u64, status: u64, body: str) needs { 
             if status < 400 { return }
             if c.agent_at(agent) is .Some(i) { c.fail_agent(i, field_text(body, "message")) }
         },
+        .Letters => c.on_letters_seen(body),
         .Screen { fd, about } => c.on_transcript(fd, about, status, body),
     }
 }
@@ -62,7 +63,7 @@ pub fn Core.fail_agent(mut c: Core, i: u64, why: str) needs { World } {
     c.agents[i].words = false
     c.store_agent(i)
     c.tell("error", "\"text\":${q(why)},\"id\":${q(c.agents[i].id)}")
-    if c.agents[i].is_main() { c.end_speech() }
+    if c.agents[i].is_main() { c.end_speech() } else { c.job_broke(i, "Its helper broke down: $why") }
 }
 
 priv fn Core.on_event(mut c: Core, kind: str, found: Option<view std.json.Value>) needs { World } {
@@ -86,6 +87,7 @@ priv fn Core.on_event(mut c: Core, kind: str, found: Option<view std.json.Value>
         "session.text.delta" | "session.reasoning.delta" => {
             let delta = text_in(d, "delta")
             let thinks = kind == "session.reasoning.delta"
+            if c.agents[i].bare { if !thinks { c.agents[i].text.push(delta) }; return }
             c.tell("text", "\"id\":${q(id)},\"delta\":${q(delta)}${if thinks { ",\"think\":true" } else { "" }}")
             if thinks { return }
             c.agents[i].text.push(delta)
@@ -122,7 +124,7 @@ priv fn Core.on_event(mut c: Core, kind: str, found: Option<view std.json.Value>
         "session.execution.interrupted" => c.on_rest(i, "stopped"),
         "session.execution.failed" => {
             let why = if d.get_view("error") is .Some(e) { text_in(e, "message") } else { "it failed" }
-            c.on_rest(i, "")
+            c.on_rest(i, "stopped")
             c.fail_agent(i, why)
         },
         _ => {},
@@ -141,6 +143,7 @@ priv fn Core.on_step_ended(mut c: Core, i: u64, d: std.json.Value) needs { World
     } else { (0, 0, 0) }
     c.agents[i].tokens = read + reused + wrote
     c.agents[i].words = false
+    if c.agents[i].bare { return }
     c.tell("turn", "\"id\":${q(c.agents[i].id)},\"read\":$read,\"reused\":${if reused == 0 { "null" } else { "$reused" }},\"wrote\":$wrote,\"read_ms\":${first.saturating_sub(c.agents[i].began)},\"write_ms\":${now.saturating_sub(first)}")
 }
 
@@ -163,6 +166,9 @@ priv fn Core.on_tool_ended(mut c: Core, i: u64, ok: bool, d: std.json.Value) nee
     if !ok && d.get_view("error") is .Some(e) { note = one_line(text_in(e, "message"), 160) }
     c.tell("tool", "\"id\":${q(id)},\"call\":${q(run.call)},\"name\":${q(run.name)},\"phase\":\"end\",\"ok\":$good,\"ms\":${now_ms().saturating_sub(run.began)},\"note\":${q(note)}")
     if c.agents[i].runs.is_empty() { c.agents[i].doing = .InLine }
+    if run.name == "use" { c.agents[i].outside = true }
+    if good && run.name is "write" | "edit" { c.note_deed("changed ${field_text(run.args, "path")}") }
+    if run.name == "run" { c.note_deed("ran `${field_text(run.args, "command")}`: ${if note.is_empty() { "done" } else { note }}") }
 }
 
 const DIFF_LINES: u64 = 200
@@ -182,6 +188,8 @@ priv fn Core.tell_diff(mut c: Core, id: str, call: str, f: std.json.Value) -> st
         if rows.len() < DIFF_LINES { rows.push("[\"$sign\",${q(head(text, 500))}]") }
     }
     let path = if text_in(f, "path").is_empty() { text_in(f, "file") } else { text_in(f, "path") }
+    if c.agent_at(id) is .Some(i) && !c.agents[i].files.contains(path) { c.agents[i].files.push(path.clone()) }
+    if id == "main" && gone == 0 && rows.len() > 0 { c.show_card(Card { key: path.clone(), kind: "result", title: leaf(path), text: "$added lines", open: .Some(Look { what: "file", ref: path.clone() }) }) }
     c.tell("diff", "\"id\":${q(id)},\"call\":${q(call)},\"path\":${q(path)},\"add\":$added,\"del\":$gone,\"lines\":[${std.text.join(rows, ",")}]")
     "+$added -$gone"
 }
@@ -195,13 +203,14 @@ priv fn Core.on_rest(mut c: Core, i: u64, why: str) needs { World } {
     c.agents[i].why = why.clone()
     c.agents[i].last = wall_ms()
     c.store_agent(i)
-    if c.agents[i].is_main() { c.end_speech() }
+    if c.agents[i].bare { c.learned(i, why.is_empty()); return }
+    if c.agents[i].is_main() { c.note_answer(i); c.end_speech() } else { c.helper_rests(i, why) }
 }
 
 priv fn Core.on_shell(mut c: Core, kind: str, d: std.json.Value) needs { World } {
     if kind != "shell.created" {
         let id = text_in(d, "id")
-        for s in c.shells { if s.id == id { c.forget_process(s.pid) } }
+        for s in c.shells { if s.id == id { forget_process(c.dir, s.pid) } }
         c.shells.retain { s => s.id != id }
         return
     }
@@ -209,8 +218,10 @@ priv fn Core.on_shell(mut c: Core, kind: str, d: std.json.Value) needs { World }
     let pid = ocb.num_at(info, "pid").to_i32()
     let sid = if info.get_view("metadata") is .Some(m) { text_in(m, "sessionID") } else { "" }
     if pid <= 1 { return }
-    c.shells.push(Shell { id: text_in(info, "id"), agent: if c.agent_of(sid) is .Some(i) { c.agents[i].id.clone() } else { "" }, pid, text: text_in(info, "command"), began: now_ms() })
-    c.note_process(pid)
+    let server = if info.get_view("metadata") is .Some(m) { ocb.flag_at(m, "background") } else { false }
+    if c.mic.still && !server { let _ = signal_group(pid, STOP); c.mic.stopped.push(pid) }
+    c.shells.push(Shell { server, id: text_in(info, "id"), agent: if c.agent_of(sid) is .Some(i) { c.agents[i].id.clone() } else { "" }, pid, text: text_in(info, "command"), began: now_ms() })
+    note_process(c.dir, pid)
     // The user spoke just before it began: their words don't wait for it.
     if c.agent_of(sid) is .Some(i) && c.agents[i].speaks_up { c.call("post", "/api/session/$sid/background", "", .Nothing) }
 }
@@ -227,6 +238,7 @@ priv fn Core.on_permission(mut c: Core, d: std.json.Value) needs { World } {
     if c.set.text("mode") == "auto" && strict.is_empty() { c.call("post", "/api/session/$sid/permission/$request/reply", "{\"decision\":\"once\"}", .Nothing); return }
     let save = ocb.texts_at(d, "save")
     let always = if strict.is_empty() && !save.is_empty() && !(action == "external_directory") { "${std.text.join(["`$s`" for s in save], ", ")} in ${c.agents[i].workspace}" } else { "" }
+    if action == "external_directory" { c.agents[i].outside = true }
     let title = if !strict.is_empty() { strict } else { match action { "shell" | "bash" => "Run a command", "edit" => "Change a file", "read" => "Read a file", "external_directory" => "Go outside the workspace", _ => "Use $action" } }
     let options: Vec<Choice> = [Choice { key: "yes", text: "Yes" }, Choice { key: "no", text: "No" }]
     if !always.is_empty() { options.push(Choice { key: "always", text: "Always", why: always.clone() }) }
@@ -253,6 +265,8 @@ pub fn Core.answer(mut c: Core, n: u64, d: Decision) -> bool needs { World } {
     let k = c.asks.find_index({ a => a.n == n }) ?? return false
     let a = c.asks.remove(k) ?? return false
     c.tell("asked", "\"ask\":$n,\"yes\":${d.yes},\"key\":${q(d.key)},\"text\":${q(d.text)}")
+    if a.call.starts_with("forget:") { if c.agent_at(a.agent) is .Some(i) { c.agents[i].doing = .Tool; c.forget_now(i, a.call[7..].clone(), d.yes) }; return true }
+    if a.call.starts_with("check:") { let id = a.call[6..].clone(); if d.yes { c.run_check(id) } else { c.end_check(id, false, "", "The user didn't let the check run.") }; return true }
     let i = c.agent_at(a.agent) ?? return true
     let sid = c.agents[i].sid.clone()
     if c.agents[i].doing == .Asking { c.agents[i].doing = .Tool }
@@ -265,6 +279,7 @@ pub fn Core.answer(mut c: Core, n: u64, d: Decision) -> bool needs { World } {
     }
     let chosen = a.options.find_index({ o => !d.key.is_empty() && o.key == d.key })
     let words = if chosen is .Some(o) { "${a.options[o].text}${if d.text.is_empty() || d.text == a.options[o].text { "" } else { ". ${d.text}" }}" } else { d.text.clone() }
+    if a.call.starts_with("job:") { c.answer_job(a.call[4..].clone(), if words.is_empty() { "The user gave no answer." } else { "The user answers: $words" }); return true }
     c.helm.answer(sid, a.call, if words.is_empty() { engine.Outcome { text: "The user gave no answer.", failed: true } } else { engine.Outcome { text: "The user answers: $words" } })
     true
 }
@@ -274,6 +289,10 @@ pub fn Core.answer(mut c: Core, n: u64, d: Decision) -> bool needs { World } {
 priv fn Core.on_host_call(mut c: Core, x: engine.HelmCall) needs { World } {
     let i = c.agent_of(x.sid) ?? return
     match x.name {
+        "recall" => c.recall_tool(i, x),
+        "helper" => c.helper_tool(i, x),
+        "finish" => c.finish_tool(i, x),
+        "ask" if !c.agents[i].job.is_empty() => c.ask_from_helper(i, x),
         "ask" => {
             let text = field_text(x.args, "text").trim()
             if text.is_empty() { c.helm.answer(x.sid, x.call, engine.Outcome { text: "`text` is missing.", failed: true }); return }
@@ -285,7 +304,9 @@ priv fn Core.on_host_call(mut c: Core, x: engine.HelmCall) needs { World } {
     }
 }
 
-priv fn options_of(args: str) -> Vec<Choice> {
+pub fn Core.host_answer(c: Core, x: engine.HelmCall, ok: bool, text: str) { c.helm.answer(x.sid, x.call, engine.Outcome { text: text.clone(), failed: !ok }) }
+
+pub fn options_of(args: str) -> Vec<Choice> {
     let out: Vec<Choice> = []
     if (try std.json.Value.parse(args)).ok() is .Some(v) { for o in ocb.texts_at(v, "options") { if out.len() < 6 { out.push(Choice { key: "${out.len() + 1}", text: one_line(o, 200) }) } } }
     out
@@ -306,13 +327,14 @@ pub fn Core.think(mut c: Core) needs { World } {
         who.push(i)
         ready.push(Waiting { since: w.since, words: a.words, main: a.is_main(), priority: a.priority, loaded, in_a_row: if loaded { c.in_a_row } else { 0 } })
     }
+    if c.mic.still { return }
     let k = choose(ready, c.set.number("scheduler.turns_in_a_row")) ?? return
     if !holder.is_empty() {
         // The user's words don't wait for a helper.
         if ready[k].words && c.agent_of(holder) is .Some(h) && !c.agents[h].words && !c.agents[h].is_main() { c.call("post", "/api/session/$holder/cut", "", .Nothing) }
         return
     }
-    if !c.keeper.is_ready() { if c.keeper.part == .Off { c.start_engine() }; return }
+    if !c.keeper.is_ready() { if c.keeper.load() == .None && !c.quitting { c.wake_model("somebody wants an answer") }; return }
     let id = c.agents[who[k]].id.clone()
     if c.loaded != id { c.loaded = id; c.in_a_row = 0 }
     c.in_a_row += 1
@@ -322,5 +344,5 @@ pub fn Core.think(mut c: Core) needs { World } {
 /// A turn failed. The engine gets a new start once, unless it only refused what it was given.
 priv fn Core.engine_trouble(mut c: Core, why: str) needs { World } {
     c.log("a turn failed: $why")
-    if c.keeper.part == .Ready { c.stop_engine(true, "starts anew: $why") }
+    if c.keeper.part == .Ready { c.keeper.restart("starts anew: $why") }
 }

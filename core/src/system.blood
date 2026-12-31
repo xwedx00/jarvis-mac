@@ -60,6 +60,12 @@ pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sy
     std.sys.AtomicFile.commit(move f)?
 }
 
+/// The program's folder as one true path, made when it isn't there yet.
+pub fn own_folder(dir: str) -> str needs { World } {
+    make_private_dir(dir) ?? ()
+    std.sys.Fs.resolve(dir) ?? dir.clone()
+}
+
 pub fn make_private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(path)?
     let fd = std.sys.Fs.open(path, .Read)?

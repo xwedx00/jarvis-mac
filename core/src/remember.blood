@@ -1,0 +1,81 @@
+namespace jarvis
+
+// The memory at work: what is written down of a day, what is put in front of the user's words, and learning while nothing
+// else happens. How the memory finds things is in `recall.blood`.
+
+/// So long nobody has said or done anything before the model reads the day's talk.
+const IDLE_MS: u64 = 300_000
+const LEARNER: str = "learner"
+
+/// The words of the user with what the memory knows about them.
+pub fn Core.with_hint(mut c: Core, text: str) -> str needs { World } {
+    let hint = c.memory.hint(text, wall_ms())
+    let _ = c.memory.note(.You, text, wall_ms())
+    hint
+}
+
+/// Notes the end of an answer. `outside` says that it may repeat what a stranger wrote.
+pub fn Core.note_answer(mut c: Core, i: u64) needs { World } {
+    let text = c.agents[i].text.trim()
+    if !text.is_empty() { let _ = c.memory.note(if c.agents[i].outside { .Read } else { .Jarvis }, head(text, 4000), wall_ms()) }
+}
+
+/// Notes what was done, in one line and without any output.
+pub fn Core.note_deed(mut c: Core, what: str) needs { World } { let _ = c.memory.note(.Did, one_line(what, 200), wall_ms()) }
+
+pub fn Core.recall_tool(mut c: Core, i: u64, x: engine.HelmCall) needs { World } {
+    let r = c.memory.recall(x.args, wall_ms())
+    if r.forget.is_empty() { c.host_answer(x, r.ok, r.text); return }
+    c.agents[i].doing = .Asking
+    c.forgetting.push((x.call.clone(), r.forget.clone()))
+    c.open_ask(Ask { n: 0, agent: c.agents[i].id.clone(), call: "forget:${x.call}", kind: .Allow, title: "Forget this for good?", detail: r.text.clone(), options: [Choice { key: "yes", text: "Yes, forget it" }, Choice { key: "no", text: "No" }] })
+}
+
+/// The user's word about forgetting.
+pub fn Core.forget_now(mut c: Core, i: u64, call: str, yes: bool) needs { World } {
+    let k = c.forgetting.find_index({ f => f.0 == call }) ?? return
+    let (_, spots) = c.forgetting.remove(k) ?? return
+    let sid = c.agents[i].sid.clone()
+    if !yes { c.helm.answer(sid, call, engine.Outcome { text: "The user said no. Everything stays.", failed: true }); return }
+    match c.memory.forget(spots, wall_ms()) {
+        .Ok(_) => {
+            // The conversation itself still holds it, so the next words begin a new one.
+            c.agents[i].stale = true
+            c.helm.answer(sid, call, engine.Outcome { text: "It is gone from the memory." })
+        },
+        .Err(e) => c.helm.answer(sid, call, engine.Outcome { text: e.clone(), failed: true }),
+    }
+}
+
+/// Work on the memory for quiet moments: a slice of the index, and learning from the day.
+pub fn Core.tend_memory(mut c: Core) needs { World } {
+    let busy = c.mic.open || c.quitting || c.agents.any({ a => a.busy && a.id != LEARNER }) || !c.checks.is_empty()
+    if busy { c.quiet_since = now_ms(); return }
+    if c.memory.tend() { return }
+    let now = now_ms()
+    if now.saturating_sub(c.quiet_since) < c.learn_after || !c.keeper.is_ready() || c.learning.is_some() { return }
+    c.quiet_since = now
+    let .Some(job) = c.memory.learn_job(wall_ms()) else { return }
+    // A session of its own that nobody sees, with nothing but this one question.
+    let a = Agent { id: LEARNER.clone(), sid: new_sid(), name: "Learning", workspace: c.set.text("workspace"), system: job.system.clone(), bare: true, priority: 99 }
+    let user = job.user.clone()
+    c.learning = .Some(move job)
+    c.agents.retain { x => x.id != LEARNER }
+    c.agents.push(a)
+    let i = c.agents.len() - 1
+    c.open_session(i)
+    c.prompt(i, user)
+}
+
+/// The model has read the day. The program believes only what the user really said.
+pub fn Core.learned(mut c: Core, i: u64, ok: bool) needs { World } {
+    let .Some(job) = std.mem.take(mut c.learning) else { return }
+    if ok {
+        let got = c.memory.learned(job, c.agents[i].text)
+        for ask in got.asks { let text = ask.clone(); c.show_card(Card { key: "learned:$ask", kind: "need", title: "Which is right?", text }) }
+    }
+    let sid = c.agents[i].sid.clone()
+    std.sys.Fs.remove("${c.dir}/agents/$LEARNER.json") ?? ()
+    c.call("delete", "/api/session/$sid", "", .Nothing)
+    c.agents[i].over = true
+}

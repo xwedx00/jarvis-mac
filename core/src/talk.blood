@@ -11,12 +11,12 @@ pub fn Core.open_session(mut c: Core, i: u64) needs { World } {
     c.store_agent(i)
 }
 
-pub fn Core.give_profile(c: Core, i: u64) { c.helm.set_profile(engine.Profile { sid: c.agents[i].sid.clone(), system: c.agents[i].system.clone(), tools: tools_of(!c.agents[i].is_main()) }) }
+pub fn Core.give_profile(c: Core, i: u64) { c.helm.set_profile(engine.Profile { sid: c.agents[i].sid.clone(), system: c.agents[i].system.clone(), tools: if c.agents[i].bare { [] } else { tools_of(!c.agents[i].is_main(), c.agents[i].may_write) } }) }
 
 pub fn new_sid() -> str needs { World } { "ses_${wall_ms()}${std.text.to_hex(std.sys.Random.bytes(6) ?? [])}" }
 
-pub fn Core.system_for(c: Core, helper: bool, workspace: str) -> str needs { World } {
-    system_text(helper, Setting { workspace: workspace.clone(), system: if std.os.linux() { "Linux" } else { "macOS" }, date: "${weekday()}, ${today()}", core: read_or_empty("${c.dir}/memory/core.md"), connected: [] })
+pub fn Core.system_for(mut c: Core, helper: bool, workspace: str) -> str needs { World } {
+    system_text(helper, Setting { workspace: workspace.clone(), system: if std.os.linux() { "Linux" } else { "macOS" }, date: "${weekday()}, ${today()}", core: c.memory.core(wall_ms()), connected: [] })
 }
 
 /// Begins a new conversation of `main`. The old one stays with the engine's sessions.
@@ -30,22 +30,23 @@ pub fn Core.new_main(mut c: Core) needs { World } {
 priv fn Core.is_stale(c: Core, i: u64) -> bool needs { World } {
     let a = c.agents[i]
     if !a.is_main() || a.busy { return false }
-    if a.ended || a.workspace != c.set.text("workspace") { return true }
+    if a.ended || a.stale || a.workspace != c.set.text("workspace") { return true }
     if a.turns == 0 { return false }
     if a.tokens > c.set.number("conversation.new_after_tokens") || (a.failed && a.why.contains("context")) { return true }
     wall_ms() > a.last + c.set.number("conversation.new_after_hours") * 3_600_000
 }
 
 /// Hands words to an agent's session.
-pub fn Core.prompt(mut c: Core, i: u64, text: str) needs { World } {
+pub fn Core.prompt(mut c: Core, i: u64, text: str, before: str = "") needs { World } {
     c.agents[i].failed = false
+    c.agents[i].over = false
     c.agents[i].why = ""
     c.agents[i].last = wall_ms()
     if c.agents[i].doing == .Idle { c.agents[i].doing = .InLine }
     c.agents[i].busy = true
     c.store_agent(i)
     let (id, sid) = (c.agents[i].id.clone(), c.agents[i].sid.clone())
-    c.call("post", "/api/session/$sid/prompt", "{\"text\":${q(text)}}", .Say { agent: id })
+    c.call("post", "/api/session/$sid/prompt", "{\"text\":${q(text)}${if before.is_empty() { "" } else { ",\"before\":${q(before)}" }}}", .Say { agent: id })
 }
 
 /// Words of the user for an agent.
@@ -66,7 +67,9 @@ pub fn Core.say_to(mut c: Core, id: str, words: str) -> Result<(), str> needs { 
     let sid = c.agents[i].sid.clone()
     c.helm.hold(sid, false)
     let (doing, was_busy) = (c.agents[i].doing, c.agents[i].busy)
-    c.prompt(i, text)
+    c.agents[i].outside = false
+    let hint = if id == "main" { c.with_hint(text) } else { "" }
+    c.prompt(i, text, hint)
     if !was_busy { return .Ok(()) }
     if doing == .Asking {
         // Its question is closed, and the model hears why.
@@ -91,6 +94,7 @@ pub fn Core.stop(mut c: Core, id: str) -> Result<(), str> needs { World } {
     c.halt(i)
     c.agents[i].ended = true
     c.agents[i].why = "ended by you"
+    if id != "main" { c.job_broke(i, "The user ended it."); c.agents[i].over = true; c.store_agent(i) }
     .Ok(())
 }
 
@@ -137,13 +141,31 @@ pub fn Core.load_agents(mut c: Core) needs { World } fails { std.sys.IoError } {
     for e in std.sys.Fs.list("${c.dir}/agents")? {
         if !e.name.ends_with(".json") { continue }
         let a = agent_from(read_or_empty("${c.dir}/agents/${e.name}")) ?? continue
-        if "${a.id}.json" != e.name || (!a.busy && !a.is_main()) { std.sys.Fs.rename("${c.dir}/agents/${e.name}", "${c.dir}/agents/old/${wall_ms()}-${e.name}") ?? (); continue }
+        let known = c.journal.job(a.job) is .Some(x) && !x.is_over()
+        if "${a.id}.json" != e.name || (!known && !a.is_main()) { std.sys.Fs.rename("${c.dir}/agents/${e.name}", "${c.dir}/agents/old/${wall_ms()}-${e.name}") ?? (); continue }
         a.busy_here = !a.busy
         c.agents.push(a)
         let i = c.agents.len() - 1
+        if !c.agents[i].is_main() { c.resume_job(i) }
         c.give_profile(i)
         if !c.agents[i].busy { continue }
         if c.set.flag("resume") { c.go_on(i) } else { c.hold_agent(i, "Jarvis was started anew") }
     }
     if c.agent_at("main").is_none() { c.new_main() }
+    c.revive_jobs()
+    // A letter may have reached `main` just before the end, without a line about it.
+    if !c.journal.letters.is_empty() {
+        c.looks_back = true
+        let sid = if c.agent_at("main") is .Some(m) { c.agents[m].sid.clone() } else { "" }
+        c.call("get", "/api/session/$sid/inbox", "", .Letters)
+        c.call("get", "/api/session/$sid/message", "", .Letters)
+    }
+}
+
+/// What `main` has read or will read, after a restart. Letters that are in it aren't brought again.
+pub fn Core.on_letters_seen(mut c: Core, body: str) needs { World } {
+    let seen = [l.id.clone() for l in c.journal.letters if loose_words(body).contains(l.id)]
+    c.journal.given(seen)
+    c.write_journal()
+    if !c.asked.any({ a => a.1 is .Letters }) { c.looks_back = false }
 }

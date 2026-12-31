@@ -1,0 +1,320 @@
+namespace jarvis
+
+// Jobs at work: the journal decides, and this file does what it says. A line is always on disk before anything is done
+// about it.
+
+/// A check of a helper's work that runs, or waits for a yes.
+pub struct Check {
+    pub job: str
+    pub attempt: u64
+    /// The call of `finish` that waits for it, or "" after a restart.
+    pub call: str
+    pub pid: i32 = 0
+    pub fd: i32 = -1
+    pub out: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub began: u64 = 0
+    pub late: bool = false
+}
+
+const CHECK_MS: u64 = 300_000
+
+/// Writes what the journal has decided, and tells the screen about each job that changed.
+pub fn Core.write_journal(mut c: Core) needs { World } {
+    let lines = c.journal.take_fresh()
+    if lines.is_empty() { return }
+    append_private("${c.dir}/journal.jsonl", lines) catch { std.sys.IoError { kind, .. } => c.tell("error", "\"text\":${q("The journal can't be written: ${kind.message()}")}") }
+    let changed: Vec<str> = []
+    for l in lines.split("\n") { let id = field_text(l, "job"); if !id.is_empty() && !changed.contains(id) { changed.push(id) } }
+    for id in changed { if c.journal.job(id) is .Some(x) { c.tell("job", x.fields()); if x.is_over() { c.tell_result(x) } } }
+}
+
+pub fn Core.load_journal(mut c: Core) needs { World } {
+    let path = "${c.dir}/journal.jsonl"
+    let text = read_or_empty(path)
+    let (j, good) = read_journal(text)
+    c.journal = j
+    if text.len() > 5_242_880 { write_private(path, std.bytes.of_str(c.journal.short())) ?? () }
+    else if good < text.len() { write_private(path, std.bytes.of_str(text[..good])) ?? () }
+}
+
+/// What the user should see of a job that is over.
+priv fn Core.tell_result(mut c: Core, x: Job) needs { World } {
+    let kind = if x.state == .Failed { "bad" } else if x.checked { "good" } else { "result" }
+    let text = if x.note.is_empty() { x.evidence.clone() } else { x.note.clone() }
+    let open: Option<Look> = if x.evidence.is_empty() { .None } else { .Some(Look { what: "log", ref: "job:${x.id}" }) }
+    c.show_card(Card { key: "job:${x.id}", job: x.id.clone(), kind, title: one_line(x.text, 80), text, open })
+}
+
+// --- What `main` can do ---
+
+pub fn Core.helper_tool(mut c: Core, i: u64, x: engine.HelmCall) needs { World } {
+    let text = field_text(x.args, "job").trim()
+    if text.is_empty() { c.host_answer(x, false, "`job` is missing."); return }
+    let id = field_text(x.args, "id")
+    if !id.is_empty() { let (ok, said) = c.go_on_with(id, text); c.host_answer(x, ok, said); return }
+    let made = c.journal.add(Job {
+        id: "", key: "${x.sid}/${x.call}", text: head(text, 4000), check: field_text(x.args, "check").trim(), write: field_flag(x.args, "write") ?? false,
+        folder: c.agents[i].workspace.clone(), priority: 5,
+    })
+    c.write_journal()
+    c.host_answer(x, true, "$made is given to a helper. Its result comes to you by itself.")
+}
+
+/// Words of `main` for a job: an answer, a correction, or more to think of.
+priv fn Core.go_on_with(mut c: Core, id: str, text: str) -> (bool, str) needs { World } {
+    let .Some(x) = c.journal.job(id) else { return (false, "There is no job $id.") }
+    if x.state == .Asking && x.ask_to == "user" { return (false, "$id is waiting for the user's answer.") }
+    if x.state == .Asking {
+        c.answer_job(id, "main answers: $text")
+        return (true, "$id has your answer.")
+    }
+    if x.state is .Queued { return (false, "$id hasn't begun yet.") }
+    if x.is_over() {
+        if c.agent_at(x.agent()).is_none() { return (false, "The helper of $id is gone. Give a new job.") }
+        if x.write && c.journal.writer_in(x.folder) is .Some(w) { return (false, "$w is writing in the same folder. Wait until it is over.") }
+        let n = c.journal.start(id)
+        c.write_journal()
+        let i = c.agent_at(x.agent()) ?? return (false, "The helper of $id is gone.")
+        c.agents[i].attempt = n
+        c.prompt(i, "[jobs] main sends you back to the job: $text\nCall `finish` again when it is done.")
+        return (true, "$id goes on.")
+    }
+    let i = c.agent_at(x.agent()) ?? return (false, "The helper of $id is gone.")
+    c.prompt(i, "[jobs] main adds: $text")
+    (true, "$id will read it with its next turn.")
+}
+
+// --- What a helper can do ---
+
+pub fn Core.job_of(c: Core, i: u64) -> Option<Job> { c.journal.job(c.agents[i].job) }
+
+/// `ask` of a helper.
+pub fn Core.ask_from_helper(mut c: Core, i: u64, x: engine.HelmCall) needs { World } {
+    let (text, to) = (field_text(x.args, "text").trim(), if field_text(x.args, "to") == "user" { "user" } else { "main" })
+    if text.is_empty() { c.host_answer(x, false, "`text` is missing."); return }
+    let id = c.agents[i].job.clone()
+    match c.journal.ask(id, c.agents[i].attempt, to, text, [o.text.clone() for o in options_of(x.args)]) {
+        .Err(e) => { c.host_answer(x, false, e); return },
+        .Ok(_) => {},
+    }
+    c.write_journal()
+    c.agents[i].waits_on = x.call.clone()
+    c.agents[i].doing = .Asking
+    if to == "user" { c.ask_for_job(id) }
+}
+
+/// Shows the user the question of a job.
+priv fn Core.ask_for_job(mut c: Core, id: str) needs { World } {
+    let .Some(x) = c.journal.job(id) else { return }
+    let options: Vec<Choice> = []
+    for o in x.ask_options { options.push(Choice { key: "${options.len() + 1}", text: o.clone() }) }
+    c.open_ask(Ask { n: 0, agent: x.agent(), call: "job:$id", kind: if options.is_empty() { .Tell } else { .Choose }, title: x.ask_text.clone(), detail: "Asked by the helper for: ${one_line(x.text, 100)}", options, free: true })
+}
+
+/// The answer to a job's question, from whoever was asked.
+pub fn Core.answer_job(mut c: Core, id: str, text: str) needs { World } {
+    if !c.journal.answered(id, text) { return }
+    c.write_journal()
+    let i = c.agent_at("a${id[1..]}") ?? return
+    let call = std.mem.replace(mut c.agents[i].waits_on, "")
+    if call.is_empty() { c.prompt(i, "[jobs] $text"); return }
+    c.agents[i].doing = .Tool
+    c.helm.answer(c.agents[i].sid, call, engine.Outcome { text: text.clone() })
+}
+
+/// `finish` of a helper: nobody believes it before the program has looked.
+pub fn Core.finish_tool(mut c: Core, i: u64, x: engine.HelmCall) needs { World } {
+    let id = c.agents[i].job.clone()
+    let said = c.journal.finish(id, c.agents[i].attempt, "${x.sid}/${x.call}", field_flag(x.args, "ok") ?? false, field_text(x.args, "note"))
+    c.write_journal()
+    match said {
+        .Refused { why } => c.host_answer(x, false, why),
+        .Again { text } => { c.host_answer(x, true, text); c.let_go(i) },
+        .Check => c.begin_check(id, x.call),
+    }
+}
+
+/// A helper that is done says nothing more.
+priv fn Core.let_go(mut c: Core, i: u64) needs { World } {
+    let sid = c.agents[i].sid.clone()
+    c.agents[i].over = true
+    c.call("post", "/api/session/$sid/interrupt", "", .Nothing)
+}
+
+priv fn Core.begin_check(mut c: Core, id: str, call: str) needs { World } {
+    let .Some(x) = c.journal.job(id) else { return }
+    c.checks.push(Check { job: id.clone(), attempt: x.attempt, call: call.clone(), began: now_ms() })
+    let left = [one_line(s.text, 80) for s in c.shells if s.agent == x.agent()]
+    if !left.is_empty() { c.end_check(id, false, "these commands still run: ${std.text.join(left, "; ")}. End them, or wait for them.", ""); return }
+    if x.check.is_empty() { c.end_check(id, false, "", ""); return }
+    // The model wrote the check, so it needs leave like any other command.
+    let strict = never_free(x.check, x.folder, c.home)
+    let free = strict.is_empty() && (c.set.text("mode") == "auto" || c.check_is_allowed(x))
+    if free { c.run_check(id); return }
+    let options: Vec<Choice> = [Choice { key: "yes", text: "Yes" }, Choice { key: "no", text: "No", why: "The job stays unchecked." }]
+    c.open_ask(Ask { n: 0, agent: x.agent(), call: "check:$id", kind: .Allow, title: if strict.is_empty() { "Run the check of a helper's work" } else { strict }, detail: x.check.clone(), options })
+}
+
+/// A check that does nothing but look at whether files are there needs no leave.
+priv fn Core.check_is_allowed(c: Core, x: Job) -> bool {
+    let line = read_line(x.check)
+    !line.hidden && line.parts.all({ p => p.program() is "true" | "false" | "test" | "[" && p.targets.is_empty() && p.settings.is_empty() })
+}
+
+pub fn Core.run_check(mut c: Core, id: str) needs { World } {
+    let k = c.checks.find_index({ x => x.job == id }) ?? return
+    let .Some(x) = c.journal.job(id) else { return }
+    let child = start(Start { argv: ["/bin/sh", "-c", x.check.clone()], env: ["TERM=dumb", "NO_COLOR=1", "GIT_TERMINAL_PROMPT=0", "CI=1"], cwd: x.folder.clone() }) catch { std.os.Errno { .. } => { c.end_check(id, false, "the check can't be started", ""); return } }
+    std.sys.Poll.register(mut c.poll, child.out, std.sys.Token { raw: mark_of(FROM_CHECK, child.out) }, std.sys.Interest.of(.Readable)) ?? ()
+    note_process(c.dir, child.pid)
+    c.checks[k].pid = child.pid
+    c.checks[k].fd = child.out
+    c.checks[k].began = now_ms()
+}
+
+pub fn Core.on_check(mut c: Core, fd: i32) needs { World } {
+    let k = c.checks.find_index({ x => x.fd == fd }) ?? return
+    match read_pipe(fd, mut c.checks[k].out) {
+        .Nothing => {},
+        .Some => { let n = c.checks[k].out.len(); if n > 65_536 { c.checks[k].out.consume(n - 32_768) } },
+        .Ended => { std.sys.Poll.deregister(mut c.poll, fd) ?? (); std.sys.close_raw(fd); c.checks[k].fd = -1 },
+    }
+}
+
+/// Looks after checks that run.
+pub fn Core.tend_checks(mut c: Core) needs { World } {
+    for id in [x.job.clone() for x in c.checks if x.pid > 0] {
+        let k = c.checks.find_index({ x => x.job == id }) ?? continue
+        let pid = c.checks[k].pid
+        let exit = reap(pid)
+        if exit is .None {
+            if now_ms().saturating_sub(c.checks[k].began) > CHECK_MS { c.checks[k].late = true; let _ = signal_group(pid, KILL) }
+            continue
+        }
+        if c.checks[k].fd >= 0 { c.on_check(c.checks[k].fd) }
+        if c.checks.find_index({ x => x.job == id }) is .Some(n) && c.checks[n].fd >= 0 { let fd = c.checks[n].fd; std.sys.Poll.deregister(mut c.poll, fd) ?? (); std.sys.close_raw(fd); c.checks[n].fd = -1 }
+        let _ = signal_group(pid, KILL)
+        forget_process(c.dir, pid)
+        let said = tail(plain_output(std.text.from_utf8_lossy(c.checks[k].out)).trim(), 800)
+        let how = match exit { .Some(.Code { code }) => "exit $code", .Some(.Signal { number }) => "ended by signal $number", _ => "ended" }
+        let passed = exit is .Some(.Code { code: 0 })
+        let fault = if c.checks[k].late { "the check took more than ${CHECK_MS / 1000} s" } else if passed { "" } else { "the check failed" }
+        c.end_check(id, passed, fault, "$how${if said.is_empty() { "" } else { "\n$said" }}")
+    }
+}
+
+/// What the check of a job showed.
+pub fn Core.end_check(mut c: Core, id: str, passed: bool, fault: str, evidence: str) needs { World } {
+    let k = c.checks.find_index({ x => x.job == id }) ?? return
+    let x = c.checks.remove(k) ?? return
+    let changed = if c.agent_at("a${id[1..]}") is .Some(i) { c.agents[i].files.clone() } else { [] }
+    let all = "$evidence${if changed.is_empty() { "" } else { "${if evidence.is_empty() { "" } else { "\n" }}Changed: ${std.text.join(changed, ", ")}" }}"
+    let looked = c.journal.looked(id, x.attempt, passed, fault, all)
+    c.write_journal()
+    let i = c.agent_at("a${id[1..]}") ?? return
+    match looked {
+        .Back { text } => { if x.call.is_empty() { c.prompt(i, text) } else { c.helm.answer(c.agents[i].sid, x.call, engine.Outcome { text, failed: true }) } },
+        .Returned | .Gone => { if !x.call.is_empty() { c.helm.answer(c.agents[i].sid, x.call, engine.Outcome { text: "Handed in." }) }; c.let_go(i) },
+    }
+}
+
+// --- Handing out ---
+
+/// Starts jobs while there is room for helpers, and brings `main` its letters.
+pub fn Core.tend_jobs(mut c: Core) needs { World } {
+    if c.quitting { return }
+    let working = c.journal.jobs.count({ x => x.state is .Running | .Asking | .Checking })
+    let main_writes = if c.agent_at("main") is .Some(m) && c.agents[m].runs.any({ r => r.name is "write" | "edit" }) { c.agents[m].workspace.clone() } else { "" }
+    if working < c.set.number("max_agents") && c.may_help(working) && c.journal.next(main_writes) is .Some(id) { c.start_job(id) }
+    c.deliver()
+}
+
+/// Whether the memory has room for one more helper.
+priv fn Core.may_help(c: Core, working: u64) -> bool { working < c.most_helpers }
+
+priv fn Core.start_job(mut c: Core, id: str) needs { World } {
+    let .Some(x) = c.journal.job(id) else { return }
+    let n = c.journal.start(id)
+    c.write_journal()
+    let a = Agent {
+        id: x.agent(), sid: new_sid(), parent: "main", name: "Helper ${id[1..]}", task: x.text.clone(), workspace: x.folder.clone(), system: c.system_for(true, x.folder), job: id.clone(),
+        attempt: n, may_write: x.write, priority: x.priority, last: wall_ms(),
+    }
+    c.agents.push(a)
+    let i = c.agents.len() - 1
+    c.open_session(i)
+    c.prompt(i, c.job_words(x))
+}
+
+priv fn Core.job_words(c: Core, x: Job) -> str {
+    "Job ${x.id}: ${x.text}${if x.check.is_empty() { "" } else { "\nThe check that will be run: ${x.check}" }}\n${if x.write { "You may change files." } else { "Only look: change no files." }}"
+}
+
+/// Brings `main` all its letters at once when it has nothing else to do.
+priv fn Core.deliver(mut c: Core) needs { World } {
+    let m = c.agent_at("main") ?? return
+    if !c.journal.letters.is_empty() && !c.agents[m].busy && !c.agents[m].held && !c.looks_back {
+        let (text, ids) = c.journal.post()
+        c.prompt(m, text)
+        c.journal.given(ids)
+        c.write_journal()
+    }
+}
+
+/// A helper's session has come to rest. When its job isn't over, that wasn't the end.
+pub fn Core.helper_rests(mut c: Core, i: u64, why: str) needs { World } {
+    let .Some(x) = c.job_of(i) else { return }
+    if x.is_over() { c.agents[i].over = true; return }
+    if x.state != .Running || c.agents[i].held { return }
+    if why == "stopped" { return }
+    c.agents[i].silent += 1
+    if c.agents[i].silent > 2 {
+        // It said something, but it doesn't know how to hand it in.
+        let said = c.agents[i].text.clone()
+        let _ = c.journal.finish(x.id, c.agents[i].attempt, "silent", true, said)
+        c.write_journal()
+        c.begin_check(x.id, "")
+        return
+    }
+    c.prompt(i, "[jobs] Your job isn't over until you call `finish`. Go on, or hand in what you have.")
+}
+
+/// The helper of a job broke down, or the user ended it.
+pub fn Core.job_broke(mut c: Core, i: u64, why: str) needs { World } {
+    let id = c.agents[i].job.clone()
+    if id.is_empty() { return }
+    c.checks.retain { x => x.job != id || x.pid > 0 }
+    c.drop_ask("job:$id")
+    c.drop_ask("check:$id")
+    c.journal.give_up(id, why)
+    c.write_journal()
+}
+
+/// After a restart: each job that was under way gets a new attempt in the same session.
+pub fn Core.resume_job(mut c: Core, i: u64) needs { World } {
+    let .Some(x) = c.job_of(i) else { return }
+    c.agents[i].may_write = x.write
+    c.agents[i].priority = x.priority
+    if x.is_over() { c.agents[i].over = true; c.agents[i].busy = false; return }
+    if x.state == .Asking {
+        c.agents[i].attempt = x.attempt
+        c.agents[i].busy = false
+        if x.ask_to == "user" { c.ask_for_job(x.id) }
+        return
+    }
+    if x.state == .Checking { c.agents[i].attempt = x.attempt; c.agents[i].busy = false; c.begin_check(x.id, ""); return }
+    c.agents[i].attempt = c.journal.start(x.id)
+    c.write_journal()
+}
+
+/// Jobs whose helper was never made, because the program ended in between, start again from the beginning.
+pub fn Core.revive_jobs(mut c: Core) needs { World } {
+    for x in c.journal.jobs.clone() {
+        if !(x.state is .Running | .Asking | .Checking) || c.agent_at(x.agent()).is_some() { continue }
+        c.start_job(x.id)
+    }
+}
+
+pub fn Core.jobs_said(c: Core) -> str {
+    "{\"jobs\":[${std.text.join(["{${x.fields()},\"text\":${q(x.text)},\"check\":${q(x.check)},\"write\":${x.write},\"note\":${q(x.note)},\"evidence\":${q(x.evidence)}}" for x in c.journal.jobs], ",")}]}"
+}

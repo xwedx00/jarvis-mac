@@ -1,0 +1,48 @@
+namespace jarvis
+
+// The keeper's news for the rest of the program.
+
+pub fn Core.on_news(mut c: Core, news: Vec<News>) needs { World } {
+    for n in news {
+        match n {
+            .Ready(name) => { c.loaded = ""; c.tell("guard", "\"level\":\"free\",\"action\":\"ready\",\"why\":${q("$name is ready")}") },
+            .Down(why) => { c.loaded = ""; c.log(why) },
+            .Failed(why) => c.engine_failed(why),
+            .Gone => { c.loaded = "" },
+        }
+    }
+}
+
+/// Nobody can work without a model, so all who would now are told.
+priv fn Core.engine_failed(mut c: Core, why: str) needs { World } {
+    c.log(why)
+    c.loaded = ""
+    let any = false
+    for i in 0..c.agents.len() {
+        if !c.agents[i].busy || c.agents[i].doing != .InLine { continue }
+        let sid = c.agents[i].sid.clone()
+        c.call("post", "/api/session/$sid/interrupt", "", .Nothing)
+        c.fail_agent(i, why)
+        any = true
+    }
+    if !any { c.tell("error", "\"text\":${q(why)}") }
+    if load_models(c.dir).is_empty() && c.keeper.command.is_empty() && !c.keeper.outside {
+        c.show_card(Card { key: "model", kind: "need", title: "Jarvis has no model yet", text: "Choose one to download. The large one, Qwen 4, needs about 22 GB on the disk; the small one, Dory, about 3 GB.", open: .Some(Look { what: "url", ref: "/#models" }) })
+    }
+}
+
+pub fn Core.wake_model(mut c: Core, why: str) {
+    c.keeper.set_cache(c.set.number("engine.cache_mib"))
+    c.keeper.use_model(.Big, 0, false, why)
+}
+
+/// Tells the screen how the engine is, when that changed.
+pub fn Core.tell_engine(mut c: Core) needs { World } {
+    let agent = ""
+    let state = match c.keeper.part { .Off | .Stopping => "off", .Starting => "starting", .Ready => "ready" }
+    if c.keeper.is_ready() { for a in c.agents { if a.doing is .Thinking | .Writing { agent = a.id.clone(); state = if a.doing == .Writing { "writing" } else { "reading" } } } }
+    let fields = "\"state\":\"$state\",\"agent\":${q(agent)},\"model\":${q(c.keeper.model)},\"cache_mib\":${c.keeper.cache},\"why\":${q(c.keeper.why)}"
+    if fields == c.engine_told { return }
+    c.engine_told = fields.clone()
+    c.tell("engine", fields)
+}

@@ -1,0 +1,22 @@
+namespace jarvis
+
+// A Mac falls asleep in the middle of work when nobody touches it. `caffeinate` keeps it awake for as long as it runs.
+
+/// So long nothing has to have happened before it may sleep again.
+const DROWSY_MS: u64 = 5_000
+
+pub struct Awake { pub pid: i32 = 0, pub needed: u64 = 0 }
+
+pub fn Core.tend_awake(mut c: Core) needs { World } {
+    let program = std.sys.Env.var("JARVIS_TEST_CAFFEINATE") ?? (if std.os.target() is .MacOs { "/usr/bin/caffeinate" } else { "" })
+    if program.is_empty() { return }
+    let now = now_ms()
+    let at_work = !c.quitting && (c.agents.any({ a => a.busy && !a.held && a.doing != .Asking }) || c.checks.any({ x => x.pid > 0 }) || !c.shells.is_empty())
+    if at_work && (c.set.rule("system.keep_awake").is_none() || c.set.flag("system.keep_awake")) { c.awake.needed = now }
+    if c.awake.pid != 0 && reap(c.awake.pid) is .Some(_) { c.awake.pid = 0 }
+    let wanted = c.awake.needed != 0 && now.saturating_sub(c.awake.needed) < DROWSY_MS && !c.quitting
+    if wanted && c.awake.pid == 0 {
+        // It ends by itself when this program does, also after a crash.
+        if (try start(Start { argv: [program, "-i", "-w", "${std.sys.Process.pid()}"], log: "/dev/null" })).ok() is .Some(k) { c.awake.pid = k.pid }
+    } else if !wanted && c.awake.pid != 0 { let _ = signal_group(c.awake.pid, TERM) }
+}

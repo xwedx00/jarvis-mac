@@ -1,0 +1,41 @@
+namespace jarvis
+
+// What the user should see: the finished thing, what went well, what went wrong. Never how it was made.
+
+@derive(Eq, Show)
+pub struct Look { pub what: str, pub ref: str }
+
+pub struct Card {
+    /// What it is about. A later card about the same takes its place.
+    pub key: str
+    pub id: str = ""
+    pub job: str = ""
+    pub kind: str
+    pub title: str
+    pub text: str = ""
+    pub open: Option<Look> = .None
+}
+
+const KEPT_CARDS: u64 = 50
+
+pub fn Core.show_card(mut c: Core, move k: Card) needs { World } {
+    let old = if c.cards.find_index({ x => x.key == k.key }) is .Some(i) { let id = c.cards[i].id.clone(); let _ = c.cards.remove(i) ?? return; id } else { "" }
+    c.next_card += 1
+    k.id = "k${c.next_card}"
+    let open = if k.open is .Some(o) { ",\"open\":{\"what\":\"${o.what}\",\"ref\":${q(o.ref)}}" } else { "" }
+    c.tell("card", "\"id\":\"${k.id}\",\"job\":${q(k.job)},\"kind\":\"${k.kind}\",\"title\":${q(k.title)},\"text\":${q(head(k.text, 2000))}$open${if old.is_empty() { "" } else { ",\"replaces\":\"$old\"" }}")
+    c.cards.push(k)
+    if c.cards.len() > KEPT_CARDS { let _ = c.cards.remove(0) ?? return }
+}
+
+/// The content of something that a card opens. Only what a card or a job names can be read this way.
+pub fn Core.look_at(c: Core, ref: str) -> Result<(str, Vec<u8>), str> needs { World } {
+    if ref.starts_with("job:") {
+        let .Some(x) = c.journal.job(ref[4..].clone()) else { return .Err("there is no such job") }
+        return .Ok(("text/plain; charset=utf-8", std.bytes.of_str("${x.text}\n\n${x.note}\n\n${if x.check.is_empty() { "" } else { "$$ ${x.check}\n" }}${x.evidence}\n")))
+    }
+    if !c.cards.any({ k => k.open is .Some(o) && o.ref == ref }) { return .Err("no card shows that") }
+    let st = std.sys.Fs.stat(ref) ?? return .Err("it isn't there any more")
+    if !(st.kind is .File) || st.len > 5_242_880 { return .Err("it can't be shown here") }
+    .Ok((type_of(ref), std.sys.Fs.read(ref) ?? []))
+}
